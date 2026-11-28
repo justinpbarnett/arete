@@ -227,7 +227,34 @@ export function prompts() {
     hash: (path = "") => `#prompts${path ? `/${String(path).split("/").filter(Boolean).map(encodeURIComponent).join("/")}` : ""}`,
   };
 }
-export function adws() { return { title: "ADWs", subtitle: "Agent development workflows", queue: "ADWs", focus: "Canvas", extra: "Properties" }; }
+export function adws() {
+  const base = (name) => `/api/v1/config/adw/${encodeURIComponent(name)}`;
+  return {
+    title: "ADWs",
+    subtitle: "Agent development workflows",
+    queue: "ADWs",
+    focus: "Canvas",
+    extra: "Properties",
+    list: "/api/v1/config/adw",
+    item: (name) => base(name),
+    library: "/api/v1/config/library/adw",
+    stats: (name) => `${base(name)}/stats`,
+    versions: (name) => `${base(name)}/versions`,
+    draft: (name) => `${base(name)}/draft`,
+    check: (name) => `${base(name)}/check`,
+    activate: (name) => `${base(name)}/activate`,
+    rollback: (name) => `${base(name)}/rollback`,
+    ask: (name) => `${base(name)}/ask`,
+    drafts: "/api/v1/drafts?kind=adw",
+    draftDiscard: (id) => `/api/v1/drafts/${encodeURIComponent(id)}/discard`,
+    prompts: "/api/v1/config/prompt",
+    prompt: (name) => `/api/v1/config/prompt/${encodeURIComponent(name)}`,
+    models: "/api/v1/config/models",
+    settings: "/api/v1/settings",
+    runs: "/api/v1/runs",
+    hash: (name = "", ...rest) => `#adws${name ? `/${[name, ...rest].filter(Boolean).map(encodeURIComponent).join("/")}` : ""}`,
+  };
+}
 export function insights() { return { title: "Insights", subtitle: "Work over time", queue: "Charts", focus: "Chart" }; }
 const settingsTitles = {
   health: "Health", credentials: "Credentials", connectors: "Connectors", devices: "Devices",

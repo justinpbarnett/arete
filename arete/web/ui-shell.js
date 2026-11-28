@@ -20,6 +20,7 @@ import { SessionBox } from "./ui-sessions.js";
 import { RunFocus, RunQueue, RunSubtitle } from "./ui-run.js";
 import { TopBar } from "./ui-topbar.js";
 import { PromptAuxiliary, PromptCrumbs, PromptFocus, PromptQueue, PromptSubtitle } from "./ui-prompts.js";
+import { AdwAuxiliary, AdwFocus, AdwQueue, AdwSubtitle } from "./ui-adws.js";
 import { browserPaired, clientNotice, staleWrite } from "./ui-notice.js";
 import { ConsoleDock, consoleOpen } from "./ui-console.js";
 
@@ -104,6 +105,7 @@ const runPage = () => ({ title: "Runs", subtitle: html`<${RunSubtitle} />`, queu
 const triagePage = () => ({ title: "Triage", subtitle: html`<${TriageSubtitle} />`, queue: "Queue", focus: "Focus" });
 const intakePage = (now) => ({ title: "Intake", subtitle: html`<${IntakeSubtitle} now=${now} />`, queue: "Intake", focus: "Focus" });
 const promptsPage = (view) => ({ ...data.prompts(), subtitle: html`<${PromptSubtitle} view=${view} />` });
+const adwsPage = () => ({ ...data.adws(), subtitle: html`<${AdwSubtitle} />` });
 
 function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
   switch (route.screen) {
@@ -130,6 +132,11 @@ function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
         hasAux ? html`<${PromptAuxiliary} route=${route} view=${prompts} />` : null,
       ];
     }
+    case "adws": return [
+      html`<${AdwQueue} route=${route} retry=${retry} />`,
+      html`<${AdwFocus} route=${route} snapshot=${snapshot} retry=${retry} />`,
+      html`<${AdwAuxiliary} route=${route} snapshot=${snapshot} />`,
+    ];
     case "insights": return [html`<${InsightsQueue} route=${route} />`, html`<${InsightsFocus} route=${route} />`];
     case "settings": return [html`<${SettingsQueue} route=${route} />`, html`<${SettingsFocus} route=${route} resources=${resources} now=${now} retry=${retry} />`];
     default: return [html`<${NotPorted} screen=${route.screen} />`, null];
@@ -145,8 +152,9 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
       : route.screen === "triage" ? triagePage()
         : route.screen === "intake" ? intakePage(now)
           : route.screen === "prompts" ? promptsPage(prompts)
-            : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
-              : data[route.screen](route);
+            : route.screen === "adws" ? adwsPage()
+              : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
+                : data[route.screen](route);
   const [queue, focus, auxiliary] = panels({ route, snapshot, resources, now, retry, runs, prompts });
   const parent = route.screen === "triage" && route.path[0]
     ? ["#triage", "Back to triage"]
