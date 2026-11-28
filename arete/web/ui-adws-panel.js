@@ -4,6 +4,7 @@ import { compatiblePinCandidates, extractCheckFindings, formatCheckNotice } from
 import { retryLabelText } from "./ui-canvas-wires.js";
 import { prepareWrite, sendWrite } from "./ui-write.js";
 import { failed, notice, staleWrite, succeeded } from "./ui-notice.js";
+import { isSafeKey } from "./ui-safe.js";
 
 const DRAFT_ROUTE = "/draft";
 const ASK_ROUTE = "/ask";
@@ -144,6 +145,7 @@ export function applyFieldEditToGraph(graph, { kind, targetId, field, rawValue }
   }
 
   if (kind === "fixed") {
+    if (!isSafeKey(field)) return null;
     const node = next.nodes.find((n) => n.id === targetId);
     if (!node) return null;
     const prev = fixedValueOf(node, field);
@@ -155,9 +157,10 @@ export function applyFieldEditToGraph(graph, { kind, targetId, field, rawValue }
   }
 
   if (kind === "param") {
+    if (!isSafeKey(field)) return null;
     const node = next.nodes.find((n) => n.id === targetId);
     if (!node) return null;
-    const prev = node.params?.[field] ?? node[field] ?? "";
+    const prev = Object.hasOwn(node.params ?? {}, field) ? node.params[field] : (Object.hasOwn(node, field) ? node[field] : "");
     if (String(prev ?? "") === value) return null;
     node.params = { ...(node.params ?? {}) };
     if (value === "") delete node.params[field];

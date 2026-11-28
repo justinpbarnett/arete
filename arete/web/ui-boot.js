@@ -1,5 +1,6 @@
 import { h, render } from "./vendor-preact.js";
 import { signal, effect, batch } from "./vendor-signals.js";
+import { safeHashPath } from "./ui-safe.js";
 import { Shell } from "./ui-shell.js";
 import { current, listen, resolveAskHash } from "./ui-router.js";
 import { visit } from "./ui-data.js";
@@ -165,6 +166,7 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 navigator.serviceWorker?.addEventListener("message", (event) => {
-  if (typeof event.data?.triage === "string") location.hash = event.data.triage;
-  else if (typeof event.data?.ask === "string") location.hash = `#ask/${encodeURIComponent(event.data.ask)}`;
+  const triage = safeHashPath(event.data?.triage);
+  if (triage && triage.startsWith("#triage")) location.hash = triage;
+  else if (typeof event.data?.ask === "string" && event.data.ask) location.hash = `#ask/${encodeURIComponent(event.data.ask)}`;
 });

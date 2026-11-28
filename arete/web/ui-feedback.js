@@ -2,6 +2,7 @@ import { pairingHelp } from "./browser-auth.js";
 import { notice, mode } from "./ui-keys.js";
 import { postBody } from "./ui-write.js";
 import { webFetch } from "./ui-request.js";
+import { finiteNumber, safeHttpsUrl, stripUnsafeKeys } from "./ui-safe.js";
 
 const KEPT = "arete.feedback";
 const SAVE_MS = 600;
@@ -93,16 +94,6 @@ function money(n) {
   return value > 0 && value < 0.005 ? "<$0.01" : `$${value.toFixed(2)}`;
 }
 
-function safeHttpsUrl(href) {
-  if (typeof href !== "string" || !href || /[\u0000-\u0020\u007f]/.test(href)) return null;
-  try {
-    const parsed = new URL(href);
-    return parsed.protocol === "https:" ? parsed.href : null;
-  } catch {
-    return null;
-  }
-}
-
 function link(href, text) {
   const safe = safeHttpsUrl(href);
   return safe ? el("a", { href: safe, rel: "noopener noreferrer", target: "_blank", text }) : document.createTextNode(text);
@@ -175,7 +166,8 @@ function keepHere(unsaved) {
 
 function keptHere() {
   try {
-    return JSON.parse(localStorage.getItem(KEPT));
+    const parsed = JSON.parse(localStorage.getItem(KEPT));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? stripUnsafeKeys(parsed) : null;
   } catch {
     return null;
   }
@@ -370,19 +362,19 @@ function sayEvidence(state, sentence) {
 }
 
 function drawText() {
-  const sending = draft?.outgoing;
+  const sending = draft?.outgoing ?? {};
   const written = Boolean(draft?.text?.trim());
-  box("sending-title").textContent = written ? sending.title : "";
-  box("sending-text").textContent = written ? sending.body : "Nothing written yet.";
-  box("sending-source").textContent = !written ? "" : sending.source === "writer" ? "Written by the writer from your words." : sending.note;
+  box("sending-title").textContent = written ? (sending.title ?? "") : "";
+  box("sending-text").textContent = written ? (sending.body ?? "") : "Nothing written yet.";
+  box("sending-source").textContent = !written ? "" : sending.source === "writer" ? "Written by the writer from your words." : (sending.note ?? "");
 }
 
 function checkRow(check) {
   const words = el("div", { class: "fb-words" }, el("strong", { text: check.title }), " ", el("span", { text: check.reason || "Not run yet." }));
   if (check.stale) words.append(" ", el("em", { text: "Stale, Submit runs it again." }));
-  if (check.detail.version) words.append(el("br"), el("span", { class: "muted", text: `Vision: ${check.detail.path}, version ${check.detail.version}` }));
-  for (const match of check.detail.matches ?? []) {
-    words.append(el("br"), link(match.url, `#${match.number} ${match.title}`), el("span", { class: "muted", text: ` · ${match.state} · chance ${match.chance.toFixed(2)}` }));
+  if (check.detail?.version) words.append(el("br"), el("span", { class: "muted", text: `Vision: ${check.detail.path}, version ${check.detail.version}` }));
+  for (const match of check.detail?.matches ?? []) {
+    words.append(el("br"), link(match.url, `#${match.number} ${match.title}`), el("span", { class: "muted", text: ` · ${match.state} · chance ${finiteNumber(match.chance, 0).toFixed(2)}` }));
   }
   return el("li", {}, chip(CHIPS[check.result]) ?? el("span", { class: "fb-chip", text: check.result === "running" ? "Running" : "Not run" }), " ", words);
 }
@@ -404,7 +396,7 @@ function drawChecks(next) {
     next?.inspect_cost_usd > 0 ? `Evidence inspection cost so far: ${money(next.inspect_cost_usd)}` : "",
   ].filter(Boolean).join(" · ");
   box("ready").textContent = next && checks.some((c) => c.result !== "none") ? next.summary : "";
-  if (next && !next.vision.version && checks.some((c) => c.result !== "none")) box("ready").append(" ", next.vision.setting);
+  if (next && !next.vision?.version && checks.some((c) => c.result !== "none")) box("ready").append(" ", next.vision?.setting ?? "");
 }
 
 function pollChecks() {
@@ -466,7 +458,7 @@ function stagedItem(row) {
 function inspectionLine(found) {
   if (!found) return "";
   if (!found.inspected) return `Not inspected: ${found.why}`;
-  const flags = found.flags.map((f) => FLAGS[f] || f).join(", ");
+  const flags = (found.flags ?? []).map((f) => FLAGS[f] || f).join(", ");
   return `Inspected by ${found.model}: ${flags ? `shows ${flags}` : "nothing sensitive found"}. Saw: ${found.saw}`;
 }
 
@@ -530,7 +522,7 @@ function uploadItem(item) {
     if (!pending.includes(item)) return;
     item.state = "sending";
     drawList();
-    const path = `/api/capture/evidence?name=${encodeURIComponent(item.name)}&source=${item.source}&seconds=${item.seconds ?? ""}`;
+    const path = `/api/capture/evidence?name=${encodeURIComponent(item.name)}&source=${encodeURIComponent(item.source ?? "")}&seconds=${encodeURIComponent(item.seconds ?? "")}`;
     try {
       const answered = await call(path, item.blob);
       noteLimits(answered.limits);

@@ -1,6 +1,8 @@
 import { Component, h } from "./vendor-preact.js";
 import htm from "./vendor-htm.js";
 import * as data from "./ui-data.js";
+import { computeWordDiff as sharedWordDiff } from "./ui-diff.js";
+import { safeHashPath } from "./ui-safe.js";
 import { webFetch } from "./ui-request.js";
 import { prepareWrite, sendWrite } from "./ui-write.js";
 import { failed, notice, succeeded } from "./ui-notice.js";
@@ -38,48 +40,12 @@ export function textareaRows(text, minRows = 2, cols = 48) {
   return Math.max(minRows, Math.min(18, total));
 }
 
-function lcs(a, b) {
-  const n = a.length;
-  const m = b.length;
-  const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
-  for (let i = n - 1; i >= 0; i -= 1) {
-    for (let j = m - 1; j >= 0; j -= 1) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
-  }
-  const ops = [];
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) { ops.push(["=", a[i]]); i += 1; j += 1; }
-    else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push(["-", a[i]]); i += 1; }
-    else { ops.push(["+", b[j]]); j += 1; }
-  }
-  while (i < n) { ops.push(["-", a[i]]); i += 1; }
-  while (j < m) { ops.push(["+", b[j]]); j += 1; }
-  return ops;
-}
-
 export function computeWordDiff(aiDraft, edited) {
-  const ops = lcs(String(aiDraft || "").split(/(\s+)/), String(edited || "").split(/(\s+)/));
-  const collapse = (mark) => {
-    const filtered = ops.filter(([op]) => op === "=" || op === mark).map(([op, tok]) => [op, tok]);
-    for (let i = 1; i < filtered.length - 1; i += 1) {
-      if (filtered[i][0] === "=" && /^\s+$/.test(filtered[i][1])
-          && filtered[i - 1][0] === mark && filtered[i + 1][0] === mark) {
-        filtered[i][0] = mark;
-      }
-    }
-    const runs = [];
-    for (const [op, tok] of filtered) {
-      if (!tok) continue;
-      const last = runs[runs.length - 1];
-      if (last && last[0] === op) last[1] += tok;
-      else runs.push([op, tok]);
-    }
-    return runs;
+  const diff = sharedWordDiff(aiDraft ?? "", edited ?? "");
+  return {
+    removed: diff.beforeRuns.map((run) => [run.op, run.text]),
+    added: diff.afterRuns.map((run) => [run.op, run.text]),
   };
-  return { removed: collapse("-"), added: collapse("+") };
 }
 
 export function WordDiff({ aiDraft, edited }) {
@@ -529,7 +495,7 @@ function waitingEntryOf(raw) {
   if (raw && typeof raw === "object") {
     const kind = raw.kind || "run";
     const id = String(raw.id || "");
-    const href = kind === "outbox" ? data.outboxHash(id) : data.runHash(id);
+    const href = safeHashPath(kind === "outbox" ? data.outboxHash(id) : data.runHash(id), "");
     return { kind, id, href, state: raw.state || (kind === "outbox" ? "FAILED" : "PAUSED"), text: raw.text || "" };
   }
   const text = String(raw || "");
@@ -562,7 +528,7 @@ class ContinueRenderer extends Component {
     const name = d.name || (String(item.subject || "").startsWith("secret:") ? item.subject.split("/").slice(1).join("/") : "");
     const scope = d.scope || "global";
     const checkOk = d.last_check?.ok === true;
-    const fixRoute = d.fix?.route || "#settings/credentials";
+    const fixRoute = safeHashPath(d.fix?.route, "#settings/credentials");
     const fixLabel = d.fix?.label || "Settings › Credentials";
     const waitingRaw = Array.isArray(d.waiting) ? d.waiting
       : Array.isArray(d.group?.items) ? d.group.items

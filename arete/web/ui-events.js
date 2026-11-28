@@ -240,7 +240,7 @@ export function openEvents(update) {
 
   if (channel) {
     channel.onmessage = ({ data }) => {
-      if (lifetime.signal.aborted) return;
+      if (lifetime.signal.aborted || !data || typeof data !== "object") return;
       if (data.kind === "hello") {
         announce();
         if (leader) send({ kind: "transport", transport });
@@ -268,7 +268,7 @@ export function openEvents(update) {
       listen();
     },
     select(id) {
-      run = /^[\w][\w.-]*$/.test(id) ? id : "";
+      run = typeof id === "string" && /^[\w][\w.-]*$/.test(id) ? id : "";
       subscribe(tab, run);
       announce();
     },

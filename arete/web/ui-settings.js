@@ -846,9 +846,9 @@ function StubSection({ id, title }) {
   return html`<section class="set-panel set-stub" aria-label=${title}>
     <p class="set-line">${title} is planned for ${issue}.</p>
     <div class="set-acts">
-      <a class="set-link" href="/#settings">Configuration in classic</a>
-      <a class="set-link" href="/#health">Health controls in classic</a>
-      <a class="set-link" href="/#incidents">Incidents in classic</a>
+      <a class="set-link" href="#settings/health">Health & overview</a>
+      <a class="set-link" href="#triage">Triage</a>
+      <a class="set-link" href="#floor">Floor</a>
     </div>
   </section>`;
 }

@@ -9,6 +9,7 @@ import { Fault, Loading } from "./ui-states.js";
 import { registerSettingsQueueCreate, registerSettingsSection, resolveSection } from "./ui-settings.js";
 import { SettingsTableFrame, registerCreatePicker, registerSettingsForm } from "./ui-settings-frame.js";
 import { describeConfigError, encodeToml, parseToml, readJson, saveConfigItem, wrapConfigError } from "./ui-settings-tables.js";
+import { safeDecodeURIComponent } from "./ui-safe.js";
 
 const html = htm.bind(h);
 
@@ -74,7 +75,7 @@ export function openTargetCreateForm(section) {
   const attempt = () => {
     pendingCreateTimer = null;
     if (typeof globalThis.document === "undefined") return;
-    const rawSection = decodeURIComponent((globalThis.location?.hash || "").replace(/^#settings\/?/, "").split("/")[0] || "");
+    const rawSection = safeDecodeURIComponent((globalThis.location?.hash || "").replace(/^#settings\/?/, "").split("/")[0] || "");
     const [activeSection] = resolveSection(rawSection);
     if (rawSection && activeSection !== section) return;
     const selector = `[data-list="settings-${section}"] button[data-act="new"]`;

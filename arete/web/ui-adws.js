@@ -9,6 +9,7 @@ import { notice, staleWrite, succeeded, failed } from "./ui-notice.js";
 import { pushUndo } from "./ui-undo.js";
 import { deleteConfigWithUndo, prepareWrite, sendWrite } from "./ui-write.js";
 import { webFetch } from "./ui-request.js";
+import { isSafeKey, safeSetProp } from "./ui-safe.js";
 import { Empty, Fault, Gate, Loading } from "./ui-states.js";
 import { createCanvasView } from "./ui-canvas.js";
 import { SVG_NS, computeGraphLayout, renderNodesLayer, stepEntryOf, triggerEntryOf, triggerGlyph } from "./ui-canvas-nodes.js";
@@ -174,7 +175,7 @@ function parseTomlValue(raw) {
       if (eq < 0) continue;
       const key = pair.slice(0, eq).trim().replace(/^["']|["']$/g, "");
       const val = parseTomlValue(pair.slice(eq + 1));
-      if (key) out[key] = val;
+      safeSetProp(out, key, val);
     }
     return out;
   }
@@ -192,7 +193,7 @@ export function parseAdwToml(text) {
     if (eq < 0) return;
     const key = rawLine.slice(0, eq).trim().replace(/^["']|["']$/g, "");
     const val = parseTomlValue(rawLine.slice(eq + 1));
-    if (key) target[key] = val;
+    safeSetProp(target, key, val);
   };
 
   const openBrackets = (s) => {
@@ -225,26 +226,40 @@ export function parseAdwToml(text) {
       continue;
     }
     if (cleaned.startsWith("[[") && cleaned.endsWith("]]")) {
-      const path = cleaned.slice(2, -2).trim().split(".").map((p) => p.trim());
+      const path = cleaned.slice(2, -2).trim().split(".").map((p) => p.trim()).filter(Boolean);
+      if (!path.length || path.some((seg) => !isSafeKey(seg))) {
+        current = Object.create(null);
+        continue;
+      }
       let ctx = root;
       for (let i = 0; i < path.length - 1; i += 1) {
         const seg = path[i];
-        if (Array.isArray(ctx[seg]) && ctx[seg].length) ctx = ctx[seg][ctx[seg].length - 1];
-        else { ctx[seg] ??= {}; ctx = ctx[seg]; }
+        if (Object.hasOwn(ctx, seg) && Array.isArray(ctx[seg]) && ctx[seg].length) ctx = ctx[seg][ctx[seg].length - 1];
+        else {
+          if (!Object.hasOwn(ctx, seg) || !ctx[seg] || typeof ctx[seg] !== "object") ctx[seg] = {};
+          ctx = ctx[seg];
+        }
       }
       const last = path[path.length - 1];
-      if (!Array.isArray(ctx[last])) ctx[last] = [];
+      if (!Object.hasOwn(ctx, last) || !Array.isArray(ctx[last])) ctx[last] = [];
       const entry = {};
       ctx[last].push(entry);
       current = entry;
       continue;
     }
     if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
-      const path = cleaned.slice(1, -1).trim().split(".").map((p) => p.trim());
+      const path = cleaned.slice(1, -1).trim().split(".").map((p) => p.trim()).filter(Boolean);
+      if (!path.length || path.some((seg) => !isSafeKey(seg))) {
+        current = Object.create(null);
+        continue;
+      }
       let ctx = root;
       for (const seg of path) {
-        if (Array.isArray(ctx[seg]) && ctx[seg].length) ctx = ctx[seg][ctx[seg].length - 1];
-        else { ctx[seg] ??= {}; ctx = ctx[seg]; }
+        if (Object.hasOwn(ctx, seg) && Array.isArray(ctx[seg]) && ctx[seg].length) ctx = ctx[seg][ctx[seg].length - 1];
+        else {
+          if (!Object.hasOwn(ctx, seg) || !ctx[seg] || typeof ctx[seg] !== "object") ctx[seg] = {};
+          ctx = ctx[seg];
+        }
       }
       current = ctx;
       continue;
@@ -438,7 +453,7 @@ export function parseAdwGraph(tomlText, adwName = "", library = null, fallbackTr
     if (!tr || typeof tr !== "object" || !tr.id) return;
     const params = { ...(tr.params && typeof tr.params === "object" ? tr.params : {}) };
     for (const [k, v] of Object.entries(tr)) {
-      if (!["id", "kind", "source", "ref", "name", "label", "x", "y", "params", "rule"].includes(k)) {
+      if (isSafeKey(k) && !["id", "kind", "source", "ref", "name", "label", "x", "y", "params", "rule"].includes(k)) {
         params[k] = v;
       }
     }
@@ -552,7 +567,7 @@ export function serializeAdwGraph(graph) {
     lines.push(`y = ${Math.round(tr.y ?? 0)}`);
     const extraParams = {};
     for (const [k, v] of Object.entries(tr.params ?? {})) {
-      if (v == null || v === "") continue;
+      if (!isSafeKey(k) || v == null || v === "") continue;
       if (["every", "cron", "event", RUNNER_KEY].includes(k) && tr[k]) continue;
       if (TRIGGER_ALLOWED_KEYS.has(k) && !["id", "kind", "source", "ref", "label", "name", "rule", "x", "y", "params"].includes(k)) {
         lines.push(`${k} = ${tomlLit(v)}`);
@@ -585,7 +600,7 @@ export function serializeAdwGraph(graph) {
     lines.push(`y = ${Math.round(n.y ?? 0)}`);
     const cleanInputs = {};
     for (const [k, v] of Object.entries(n.inputs ?? {})) {
-      if (v != null && v !== "") cleanInputs[k] = v;
+      if (isSafeKey(k) && v != null && v !== "") cleanInputs[k] = v;
     }
     if (n.kind === "step" && Number.isInteger(n.tries) && n.tries >= 1) {
       cleanInputs.tries = n.tries;

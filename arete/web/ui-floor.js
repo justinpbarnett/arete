@@ -3,6 +3,7 @@ import { effect, signal } from "./vendor-signals.js";
 import htm from "./vendor-htm.js";
 import { webFetch } from "./ui-request.js";
 import { onStreamEvent } from "./ui-live.js";
+import { isSafeKey, stripUnsafeKeys } from "./ui-safe.js";
 import { Menu } from "./ui-menu.js";
 import { actions, dispatch } from "./ui-actions.js";
 import { register as registerPalette } from "./ui-palette.js";
@@ -140,12 +141,13 @@ function extractPatchFields(event) {
   const patch = {};
   if (fields && typeof fields === "object") {
     for (const [key, val] of Object.entries(fields)) {
+      if (!isSafeKey(key)) continue;
       patch[key] = val && typeof val === "object"
         ? ("new" in val ? val.new : "after" in val ? val.after : val)
         : val;
     }
   } else if (event?.data && typeof event.data === "object") {
-    Object.assign(patch, event.data);
+    Object.assign(patch, stripUnsafeKeys(event.data));
   }
   return patch;
 }
@@ -388,9 +390,9 @@ function updateAndonForInbox(state, event) {
   const data = event?.data ?? {};
   const raw = data.id ?? event?.subject ?? "";
   const id = String(raw).replace(/^inbox:/, "");
-  if (!id) return state;
+  if (!isSafeKey(id)) return state;
   const prevMap = state.inbox ?? {};
-  const prevItem = prevMap[id];
+  const prevItem = Object.hasOwn(prevMap, id) ? prevMap[id] : undefined;
   const nextState = event.kind === "inbox.resolved"
     ? "resolved"
     : String(data.state ?? (event.kind === "inbox.raised" ? "open" : prevItem?.state ?? "open"));
@@ -679,7 +681,7 @@ export async function loadLineSteps(lineId, signal) {
   const nextSteps = { ...(floorState.peek().stepsByRun ?? {}) };
   let changed = false;
   for (const [rid, steps] of results) {
-    if (Array.isArray(steps)) {
+    if (isSafeKey(rid) && Array.isArray(steps)) {
       nextSteps[rid] = steps;
       changed = true;
     }
@@ -713,7 +715,7 @@ export async function loadFloor(signal) {
   const inbox = {};
   if (Array.isArray(inboxRes.data?.items)) {
     for (const item of inboxRes.data.items) {
-      if (item?.id) inbox[item.id] = item;
+      if (isSafeKey(item?.id)) inbox[item.id] = item;
     }
   } else {
     Object.assign(inbox, prev.inbox);

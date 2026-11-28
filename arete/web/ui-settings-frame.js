@@ -7,6 +7,7 @@ import { pushUndo } from "./ui-undo.js";
 import { failed, notice, succeeded } from "./ui-notice.js";
 import { Empty } from "./ui-states.js";
 import { registerSettingsSection } from "./ui-settings.js";
+import { isSafeKey } from "./ui-safe.js";
 
 const html = htm.bind(h);
 
@@ -76,7 +77,7 @@ export function createSettingsTable(options = {}) {
     stale: {},
   };
   for (const [key, values] of Object.entries(options.selected ?? {})) {
-    state.facets[key] = [...values];
+    if (isSafeKey(key)) state.facets[key] = [...values];
   }
 
   const emit = () => {
@@ -148,7 +149,8 @@ export function createSettingsTable(options = {}) {
       update({ sort });
     },
     pick(key, value) {
-      const current = state.facets[key] ?? [];
+      if (!isSafeKey(key)) return;
+      const current = Object.hasOwn(state.facets, key) ? state.facets[key] : [];
       const next = current.includes(value) ? current.filter((v) => v !== value) : [...current, value];
       update({ facets: { ...state.facets, [key]: next } });
     },
@@ -194,11 +196,12 @@ export function createSettingsTable(options = {}) {
       return next ?? null;
     },
     markStale(id, error) {
+      if (!isSafeKey(id)) return;
       const detail = error?.message || "This item changed. Refresh before trying again.";
       update({ stale: { ...state.stale, [id]: { message: detail, current: error?.current ?? null } } });
     },
     clearStale(id) {
-      if (!Object.hasOwn(state.stale, id)) return;
+      if (!isSafeKey(id) || !Object.hasOwn(state.stale, id)) return;
       const next = { ...state.stale };
       delete next[id];
       update({ stale: next });

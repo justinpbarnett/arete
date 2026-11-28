@@ -134,19 +134,21 @@ export function renderWiresLayer(graph, layout, library, { selectedNode = "", se
   const wiresGroup = el("g", { class: "adw-wires-layer" });
   const hitsGroup = el("g", { class: "adw-hits-layer" });
   const labelsGroup = el("g", { class: "adw-labels-layer" });
-  const edges = graph?.edges ?? [];
+  const edges = (Array.isArray(graph?.edges) ? graph.edges : []).filter(Boolean);
   const ordered = [
     ...edges.filter((e) => e.kind === "data"),
     ...edges.filter((e) => e.kind === "pass"),
     ...edges.filter((e) => e.kind !== "data" && e.kind !== "pass"),
   ].filter((e) => route[e.id]);
 
-  const nodeBoxes = (graph?.nodes ?? []).map((n) => {
-    const p = pos[n.id];
-    return { x: p.x + K.NW / 2, y: p.y + p.h / 2, w: K.NW + 12, h: p.h + 6 };
-  });
+  const nodeBoxes = (graph?.nodes ?? [])
+    .filter((n) => n && pos[n.id])
+    .map((n) => {
+      const p = pos[n.id];
+      return { x: p.x + K.NW / 2, y: p.y + p.h / 2, w: K.NW + 12, h: p.h + 6 };
+    });
 
-  const wireMids = {};
+  const wireMids = Object.create(null);
   const records = [];
   const CW = 6.6;
   const TH = 13;

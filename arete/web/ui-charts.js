@@ -1,3 +1,5 @@
+import { finiteNumber } from "./ui-safe.js";
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -15,8 +17,8 @@ function svgEl(tag, attrs = {}, text = null) {
 }
 
 function makeSvg(w, h, label) {
-  const width = Math.max(160, Math.floor(Number(w) || 320));
-  const height = Math.max(80, Math.floor(Number(h) || 220));
+  const width = Math.max(160, Math.min(4096, Math.floor(finiteNumber(w, 320))));
+  const height = Math.max(80, Math.min(4096, Math.floor(finiteNumber(h, 220))));
   return svgEl("svg", {
     class: "ui-chart-svg",
     width,
@@ -100,25 +102,28 @@ function computeBand(values) {
 }
 
 function appendBarPlot(parent, o) {
-  const { ox = 0, oy = 0, w, h, values, days } = o;
+  const { ox = 0, oy = 0, w, h, days } = o;
+  const values = (Array.isArray(o.values) ? o.values : []).map((v) => Math.max(0, finiteNumber(v, 0)));
+  const band = Array.isArray(o.band) && Number.isFinite(o.band[0]) && Number.isFinite(o.band[1]) ? o.band : null;
+  const ref = o.ref != null && Number.isFinite(Number(o.ref)) ? Number(o.ref) : null;
   const left = o.left ?? 36;
-  const refWidth = o.ref != null && o.refLabel ? Math.ceil(String(o.refLabel).length * 6.2) + 12 : 8;
+  const refWidth = ref != null && o.refLabel ? Math.ceil(String(o.refLabel).length * 6.2) + 12 : 8;
   const right = o.right ?? refWidth;
   const top = o.top ?? 10;
   const bottom = days?.length ? 18 : 6;
   const pw = Math.max(20, w - left - right);
   const ph = Math.max(20, h - top - bottom);
   const n = Math.max(1, values.length);
-  const peak = Math.max(0, ...values, o.ref || 0, o.band ? o.band[1] : 0);
-  const max = o.max || niceMax(peak);
-  const yOf = (v) => oy + top + ph - (Math.max(0, v) / max) * ph;
+  const peak = Math.max(0, ...values, ref || 0, band ? band[1] : 0);
+  const max = Number.isFinite(o.max) && o.max > 0 ? o.max : niceMax(peak);
+  const yOf = (v) => oy + top + ph - (Math.max(0, finiteNumber(v, 0)) / max) * ph;
   const bw = pw / n;
   const gap = bw > 6 ? 2 : 1;
   const fmt = o.fmt || formatNum;
 
-  if (o.band && o.band[1] > o.band[0]) {
-    const bandTop = yOf(o.band[1]);
-    const bandBot = yOf(o.band[0]);
+  if (band && band[1] > band[0]) {
+    const bandTop = yOf(band[1]);
+    const bandBot = yOf(band[0]);
     const rect = svgEl("rect", {
       class: "band",
       x: (ox + left).toFixed(1),
@@ -126,7 +131,7 @@ function appendBarPlot(parent, o) {
       width: pw.toFixed(1),
       height: Math.max(1, bandBot - bandTop).toFixed(1),
     });
-    rect.appendChild(svgEl("title", {}, `normal ${fmt(o.band[0])} to ${fmt(o.band[1])}`));
+    rect.appendChild(svgEl("title", {}, `normal ${fmt(band[0])} to ${fmt(band[1])}`));
     parent.appendChild(rect);
   }
 
@@ -171,8 +176,8 @@ function appendBarPlot(parent, o) {
     parent.appendChild(g);
   });
 
-  if (o.ref != null && o.ref > 0) {
-    const ry = yOf(o.ref);
+  if (ref != null && ref > 0) {
+    const ry = yOf(ref);
     parent.appendChild(svgEl("line", {
       class: "ref",
       x1: (ox + left).toFixed(1),
@@ -203,17 +208,18 @@ function appendLinePlot(parent, o) {
   const pw = Math.max(20, w - left - right);
   const ph = Math.max(20, h - top - bottom);
   const n = Math.max(1, days.length);
-  const allVals = lines.flatMap((se) => se.values.filter((v) => typeof v === "number" && Number.isFinite(v)));
-  const refVals = (o.refs || []).map((r) => r.v).filter((v) => Number.isFinite(v));
-  const peak = Math.max(0, ...allVals, ...refVals, o.band ? o.band[1] : 0);
-  const max = o.max || niceMax(peak);
-  const yOf = (v) => oy + top + ph - (Math.max(0, v) / max) * ph;
+  const band = Array.isArray(o.band) && Number.isFinite(o.band[0]) && Number.isFinite(o.band[1]) ? o.band : null;
+  const allVals = lines.flatMap((se) => (Array.isArray(se.values) ? se.values : []).filter((v) => typeof v === "number" && Number.isFinite(v)));
+  const refVals = (o.refs || []).map((r) => r.v).filter((v) => typeof v === "number" && Number.isFinite(v));
+  const peak = Math.max(0, ...allVals, ...refVals, band ? band[1] : 0);
+  const max = Number.isFinite(o.max) && o.max > 0 ? o.max : niceMax(peak);
+  const yOf = (v) => oy + top + ph - (Math.max(0, finiteNumber(v, 0)) / max) * ph;
   const xOf = (i) => ox + left + (n === 1 ? pw / 2 : (i / (n - 1)) * pw);
   const fmt = o.fmt || formatNum;
 
-  if (o.band && o.band[1] > o.band[0]) {
-    const bandTop = yOf(o.band[1]);
-    const bandBot = yOf(o.band[0]);
+  if (band && band[1] > band[0]) {
+    const bandTop = yOf(band[1]);
+    const bandBot = yOf(band[0]);
     parent.appendChild(svgEl("rect", {
       class: "band",
       x: (ox + left).toFixed(1),
@@ -329,7 +335,7 @@ function appendLinePlot(parent, o) {
 export function drawThroughput(series, width, height = 280) {
   const dates = Array.isArray(series?.dates) ? series.dates : [];
   const lineEntries = Object.entries(series?.lines ?? {});
-  const w = Math.max(200, Math.floor(Number(width) || 400));
+  const w = Math.max(200, Math.min(4096, Math.floor(finiteNumber(width, 400))));
   if (!lineEntries.length || !dates.length) {
     const svg = makeSvg(w, height, "Throughput by line");
     svg.appendChild(svgEl("text", { class: "empty-msg", x: 12, y: 28 }, "No lines with throughput data yet."));
@@ -342,14 +348,14 @@ export function drawThroughput(series, width, height = 280) {
   const headerH = 16;
   const noteH = 18;
   const cellW = Math.max(80, Math.floor((w - (cols - 1) * colGap) / cols));
-  const cellH = Math.max(76, Math.floor((Math.max(height, rows * 92 + noteH) - noteH - (rows - 1) * rowGap) / rows));
+  const cellH = Math.max(76, Math.floor((Math.max(finiteNumber(height, 280), rows * 92 + noteH) - noteH - (rows - 1) * rowGap) / rows));
   const totalH = rows * cellH + (rows - 1) * rowGap + noteH;
   const max = niceMax(
     Math.max(
       0,
       ...lineEntries.flatMap(([, item]) => [
-        ...(Array.isArray(item?.counts) ? item.counts : []),
-        item?.band?.p90 ?? 0,
+        ...(Array.isArray(item?.counts) ? item.counts.map((v) => Math.max(0, finiteNumber(v, 0))) : []),
+        Math.max(0, finiteNumber(item?.band?.p90, 0)),
       ]),
     ),
   );
@@ -393,11 +399,11 @@ export function drawThroughput(series, width, height = 280) {
 }
 
 export function drawShipped(series, width, height = 240) {
-  const w = Math.max(200, Math.floor(Number(width) || 400));
-  const byDay = Array.isArray(series?.by_day) ? series.by_day : [];
+  const w = Math.max(200, Math.min(4096, Math.floor(finiteNumber(width, 400))));
+  const byDay = (Array.isArray(series?.by_day) ? series.by_day : []).filter((d) => d && typeof d === "object");
   const dates = byDay.length ? byDay.map((d) => d.day) : (Array.isArray(series?.dates) ? series.dates : []);
-  const values = byDay.length ? byDay.map((d) => Number(d.shipped) || 0) : (Array.isArray(series?.counts) ? series.counts : []);
-  const failed = byDay.length ? byDay.map((d) => Number(d.failed) || 0) : [];
+  const values = byDay.length ? byDay.map((d) => Math.max(0, finiteNumber(d.shipped, 0))) : (Array.isArray(series?.counts) ? series.counts.map((v) => Math.max(0, finiteNumber(v, 0))) : []);
+  const failed = byDay.length ? byDay.map((d) => Math.max(0, finiteNumber(d.failed, 0))) : [];
   const svg = makeSvg(w, height, "Shipped a day");
   if (!dates.length) {
     svg.appendChild(svgEl("text", { class: "empty-msg", x: 12, y: 28 }, "No shipped runs in range."));
@@ -444,11 +450,12 @@ export function drawCycle(series, width, height = 240) {
 }
 
 export function drawFlow(series, width, height = 180) {
-  const w = Math.max(200, Math.floor(Number(width) || 400));
-  let stages = Array.isArray(series?.flow) ? series.flow : (Array.isArray(series?.stages) ? series.stages : []);
+  const w = Math.max(200, Math.min(4096, Math.floor(finiteNumber(width, 400))));
+  let stages = (Array.isArray(series?.flow) ? series.flow : (Array.isArray(series?.stages) ? series.stages : [])).filter((s) => s && typeof s === "object");
   if (!stages.length && Array.isArray(series?.statuses)) {
-    const byStatus = new Map(series.statuses.map((s) => [s.status, Number(s.runs) || 0]));
-    const totalRuns = series.statuses.reduce((acc, s) => acc + (Number(s.runs) || 0), 0);
+    const validStatuses = series.statuses.filter((s) => s && typeof s === "object");
+    const byStatus = new Map(validStatuses.map((s) => [s.status, Math.max(0, finiteNumber(s.runs, 0))]));
+    const totalRuns = validStatuses.reduce((acc, s) => acc + Math.max(0, finiteNumber(s.runs, 0)), 0);
     const pr = (byStatus.get("pr") || 0) + (byStatus.get("merged") || 0) + (byStatus.get("done") || 0);
     const merged = (byStatus.get("merged") || 0) + (byStatus.get("done") || 0);
     stages = [
@@ -469,11 +476,11 @@ export function drawFlow(series, width, height = 180) {
   const left = 68;
   const right = 88;
   const barArea = Math.max(40, w - left - right);
-  const maxCount = Math.max(1, ...stages.map((s) => Number(s.count) || 0));
+  const maxCount = Math.max(1, ...stages.map((s) => Math.max(0, finiteNumber(s.count, 0))));
 
   stages.forEach((stage, i) => {
-    const count = Number(stage.count) || 0;
-    const prev = i > 0 ? Number(stages[i - 1].count) || 0 : 0;
+    const count = Math.max(0, finiteNumber(stage.count, 0));
+    const prev = i > 0 ? Math.max(0, finiteNumber(stages[i - 1].count, 0)) : 0;
     const y = top + i * rowH;
     const bw = Math.max(count > 0 ? 2 : 0, (count / maxCount) * barArea);
     const g = svgEl("g");
@@ -511,9 +518,9 @@ export function drawFlow(series, width, height = 180) {
 }
 
 export function drawFaults(series, width, height = 240) {
-  const w = Math.max(200, Math.floor(Number(width) || 400));
+  const w = Math.max(200, Math.min(4096, Math.floor(finiteNumber(width, 400))));
   const dates = Array.isArray(series?.dates) ? series.dates : [];
-  const counts = Array.isArray(series?.counts) ? series.counts : [];
+  const counts = Array.isArray(series?.counts) ? series.counts.map((v) => Math.max(0, finiteNumber(v, 0))) : [];
   const svg = makeSvg(w, height, "Faults");
   if (!dates.length) {
     svg.appendChild(svgEl("text", { class: "empty-msg", x: 12, y: 28 }, "No fault steps in range."));
@@ -584,8 +591,10 @@ export function drawStepGrid(series, width, height = 340) {
     }, run ? shortRun(run.run) : "—"));
     steps.forEach((stepName, c) => {
       const cx = labelW + c * cellW;
-      const status = run ? (run.cells?.[stepName] || "skipped") : "skipped";
-      const [cellCls, glyphCls, glyph] = glyphMap[status] || glyphMap.skipped;
+      const cells = run?.cells;
+      const rawStatus = cells && typeof cells === "object" && Object.hasOwn(cells, stepName) ? cells[stepName] : "";
+      const status = run ? (rawStatus || "skipped") : "skipped";
+      const [cellCls, glyphCls, glyph] = Object.hasOwn(glyphMap, status) ? glyphMap[status] : glyphMap.skipped;
       const g = svgEl("g");
       g.appendChild(svgEl("rect", {
         class: cellCls,
@@ -646,9 +655,9 @@ function addFillPatterns(defs, prefix, count) {
 }
 
 export function drawModelMix(series, width, height = 260) {
-  const w = Math.max(200, Math.floor(Number(width) || 400));
+  const w = Math.max(200, Math.min(4096, Math.floor(finiteNumber(width, 400))));
   const dates = Array.isArray(series?.dates) ? series.dates : [];
-  const models = Array.isArray(series?.models) ? series.models : [];
+  const models = (Array.isArray(series?.models) ? series.models : []).filter((m) => m && typeof m === "object");
   const svg = makeSvg(w, height, "Model mix");
   if (!dates.length || !models.length) {
     svg.appendChild(svgEl("text", { class: "empty-msg", x: 12, y: 28 }, "No model token usage in range."));
@@ -662,11 +671,11 @@ export function drawModelMix(series, width, height = 260) {
 
   const legendItems = models.map((m, idx) => ({
     name: String(m.model || "unknown"),
-    total: (Number(m.tokens_in) || 0) + (Number(m.tokens_out) || 0),
+    total: Math.max(0, finiteNumber(m.tokens_in, 0)) + Math.max(0, finiteNumber(m.tokens_out, 0)),
     patId: patIds[idx],
     perDay: dates.map((_, dIdx) => {
       const cell = m.days?.[dIdx];
-      return (Number(cell?.tokens_in) || 0) + (Number(cell?.tokens_out) || 0);
+      return Math.max(0, finiteNumber(cell?.tokens_in, 0)) + Math.max(0, finiteNumber(cell?.tokens_out, 0));
     }),
   }));
 
@@ -790,14 +799,17 @@ export function drawCost(series, width, height = 240) {
 }
 
 export function drawNeedsYou(series, width, height = 310) {
-  const w = Math.max(200, Math.floor(Number(width) || 400));
+  const w = Math.max(200, Math.min(4096, Math.floor(finiteNumber(width, 400))));
   const dates = Array.isArray(series?.dates) ? series.dates : [];
-  const raised = Array.isArray(series?.raisedPerDay) ? series.raisedPerDay : [];
+  const raised = Array.isArray(series?.raisedPerDay) ? series.raisedPerDay.map((v) => Math.max(0, finiteNumber(v, 0))) : [];
   const standing = Array.isArray(series?.standingEndOfDay) ? series.standingEndOfDay : [];
-  const budget = Number(series?.budgetPerDay) || 6;
-  const limit = Number(series?.standingLimit) || 10;
-  const aim = Number(series?.standingAim) || 5;
-  const h = Math.max(220, Math.floor(Number(height) || 310));
+  const rawBudget = finiteNumber(series?.budgetPerDay, 6);
+  const budget = rawBudget > 0 ? rawBudget : 6;
+  const rawLimit = finiteNumber(series?.standingLimit, 10);
+  const limit = rawLimit > 0 ? rawLimit : 10;
+  const rawAim = finiteNumber(series?.standingAim, 5);
+  const aim = rawAim > 0 ? rawAim : 5;
+  const h = Math.max(220, Math.min(4096, Math.floor(finiteNumber(height, 310))));
   const svg = makeSvg(w, h, "Needs you load");
   if (!dates.length) {
     svg.appendChild(svgEl("text", { class: "empty-msg", x: 12, y: 28 }, "No attention events in range."));

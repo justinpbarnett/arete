@@ -1,5 +1,6 @@
 import { Component, h } from "./vendor-preact.js";
 import { runHash, taskHash } from "./ui-data.js";
+import { safeHref } from "./ui-safe.js";
 import { Decisions, DetailLink, Panel, Read, Rows, Text, html } from "./ui-operations.js";
 import { ticketProgressParts } from "./ui-progress.js";
 import { Empty, Fault, Gate } from "./ui-states.js";
@@ -104,10 +105,13 @@ export function FloorFocus({ snapshot, retry }) {
 }
 
 function HealthRows({ rows, empty }) {
-  return rows.length ? html`<ul class="ops-health-rows">${rows.map((row) => html`<li key=${row.name}>
-    <div><strong>${row.name}</strong><${Text} text=${row.detail} />${row.href ? html`<a href=${row.href}>Open details</a>` : null}</div>
+  return rows.length ? html`<ul class="ops-health-rows">${rows.map((row) => {
+    const href = row.href ? safeHref(row.href) : undefined;
+    return html`<li key=${row.name}>
+    <div><strong>${row.name}</strong><${Text} text=${row.detail} />${href ? html`<a href=${href}>Open details</a>` : null}</div>
     <small class=${`ops-row-state ${row.state === "fault" ? "ops-error" : ""}`}>${row.state}</small>
-  </li>`)}</ul>` : html`<${Empty} what=${empty} />`;
+  </li>`;
+  })}</ul>` : html`<${Empty} what=${empty} />`;
 }
 
 export function HealthFocus({ resource, retry }) {
@@ -132,7 +136,7 @@ export function HealthFocus({ resource, retry }) {
         rows=${alerts.map((a) => ({ name: a.key, state: "fault", detail: a.detail }))} empty="No open alerts" />`}<//>
       <${Panel} panel=${health.incidents} title="Blocked incidents" retry=${retry}>${(rows) => html`<${HealthRows}
         rows=${rows.map((i) => ({ name: `Incident #${i.id}`, detail: [i.waiting, i.signature].filter(Boolean).join(" · "),
-          state: "blocked", href: `/#incident/${encodeURIComponent(i.id)}` }))} empty="No blocked incidents" />`}<//>
+          state: "blocked", href: "#triage" }))} empty="No blocked incidents" />`}<//>
       <${Panel} panel=${health.devices} title="Devices" retry=${retry}>${(devices) => html`<${HealthRows}
         rows=${devices.map((d) => ({ name: d.name, state: d.probe ? (d.probe.ok ? "ok" : "fault") : "not probed", detail: d.probe?.detail || d.note || d.host }))}
         empty="No devices" />`}<//>

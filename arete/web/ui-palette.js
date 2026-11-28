@@ -1,6 +1,7 @@
 import { h, Component } from "./vendor-preact.js";
 import { signal, effect } from "./vendor-signals.js";
 import { parse } from "./ui-router.js";
+import { safeHashPath } from "./ui-safe.js";
 import { fuzzy } from "./ui-fuzzy.js";
 
 export const pickerModes = {
@@ -103,7 +104,10 @@ export function runPalette(index = palette.peek()?.index) {
   closePalette();
   if (state.onPick) state.onPick(row);
   else if (row.run) row.run(row);
-  else if (row.href) location.hash = row.href;
+  else if (row.href) {
+    const safe = safeHashPath(row.href);
+    if (safe) location.hash = safe;
+  }
 }
 
 export function paletteKey(event, writable = false) {

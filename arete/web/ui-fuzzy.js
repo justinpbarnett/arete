@@ -1,8 +1,10 @@
 export function fuzzy(rows, query = "") {
-  const needle = query.trim().toLowerCase();
+  const needle = String(query ?? "").trim().toLowerCase();
+  const list = Array.isArray(rows) ? rows : (rows && typeof rows[Symbol.iterator] === "function" ? rows : []);
   const groups = new Map();
-  for (const row of rows) {
-    const title = row.title.toLowerCase();
+  for (const row of list) {
+    if (!row || typeof row !== "object") continue;
+    const title = String(row.title ?? "").toLowerCase();
     let at = 0;
     for (const letter of title) if (letter === needle[at]) at += 1;
     if (at !== needle.length) continue;
