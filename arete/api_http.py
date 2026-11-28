@@ -148,23 +148,26 @@ def problem(status, answer):
 _ETAG_CONTEXT = threading.local()
 
 
-def set_etag_context(token: tuple[str, str] | None) -> None:
+def set_etag_context(token: tuple[str, str] | tuple[str, str, bool] | None) -> None:
     _ETAG_CONTEXT.token = token
 
 
-def take_etag_context(seq: str) -> str | None:
+def take_etag_context(seq: str) -> tuple[str, bool] | None:
     token = getattr(_ETAG_CONTEXT, "token", None)
     _ETAG_CONTEXT.token = None
-    if isinstance(token, tuple) and len(token) == 2 and token[0] == seq:
-        return token[1]
+    if isinstance(token, tuple) and len(token) in (2, 3) and token[0] == seq:
+        return token[1], bool(token[2]) if len(token) == 3 else False
     return None
 
 
 def etag(payload, kind, seq):
     extra = take_etag_context(seq)
+    if extra is not None and (extra[1] or extra[0].startswith("stable:")):
+        key = f"{kind}\0{seq}\0{extra[0]}".encode()
+        return f'"{hashlib.sha256(key).hexdigest()}"'
     key = f"{kind}\0{seq}\0".encode() + payload
     if extra is not None:
-        key += b"\0" + extra.encode("utf-8")
+        key += b"\0" + extra[0].encode("utf-8")
     return f'"{hashlib.sha256(key).hexdigest()}"'
 
 

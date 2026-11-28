@@ -9733,8 +9733,8 @@ class VersionedApiTests(unittest.TestCase):
 
         registry, _ = request("/api/v1/contract")
         operations = registry["operations"]
-        self.assertEqual(len(operations), 189)
-        self.assertEqual(len({op["name"] for op in operations}), 189)
+        self.assertEqual(len(operations), 190)
+        self.assertEqual(len({op["name"] for op in operations}), 190)
         for op in operations:
             with self.subTest(op=op["name"]):
                 contract.validate(op["example"]["input"], op["input"])
@@ -25958,4 +25958,186 @@ class RunWaterfallTests(unittest.TestCase):
             assert.equal([...walk(q2)].find((n) => n.props?.["data-item"] === "pip-live-1").props["data-group"], "Done");
         """], capture_output=True, text=True, timeout=8, check=False, cwd=Path(__file__).resolve().parents[1])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class InsightsUiTests(unittest.TestCase):
+    def test_charts_assets_served_and_csp_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        js_path = root / "arete" / "web" / "ui-charts.js"
+        css_path = root / "arete" / "web" / "ui-charts.css"
+        js_text = js_path.read_text(encoding="utf-8")
+        css_text = css_path.read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        self.assertIn("/ui-charts.js", served)
+        self.assertIn("/ui-charts.css", served)
+        self.assertEqual(served["/ui-charts.js"][0], js_path.read_bytes())
+        self.assertEqual(served["/ui-charts.css"][0], css_path.read_bytes())
+        self.assertIn("/api/v1/insights/", js_text)
+        for text in (js_text, css_text):
+            for forbidden in ("style=", "innerHTML", "insertAdjacentHTML"):
+                self.assertNotIn(forbidden, text)
+
+    def test_insights_assets_served_and_csp_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        js_path = root / "arete" / "web" / "ui-insights.js"
+        css_path = root / "arete" / "web" / "ui-insights.css"
+        js_text = js_path.read_text(encoding="utf-8")
+        css_text = css_path.read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        self.assertIn("/ui-insights.js", served)
+        self.assertIn("/ui-insights.css", served)
+        self.assertEqual(served["/ui-insights.js"][0], js_path.read_bytes())
+        self.assertEqual(served["/ui-insights.css"][0], css_path.read_bytes())
+        self.assertIn("/api/v1/insights/", js_text)
+        self.assertIn("screens/insights", js_text)
+        for days in ("7", "14", "30"):
+            self.assertIn(days, js_text)
+        for text in (js_text, css_text):
+            for forbidden in ("style=", "innerHTML", "insertAdjacentHTML"):
+                self.assertNotIn(forbidden, text)
+
+    def test_charts_and_insights_render_nine_svgs_and_values(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+
+            class FakeEl {
+              constructor(tag) {
+                this.tagName = tag;
+                this.attrs = {};
+                this.children = [];
+                this.textContent = "";
+              }
+              setAttribute(k, v) { this.attrs[k] = String(v); }
+              appendChild(c) { this.children.push(c); return c; }
+            }
+            function* walk(el) {
+              yield el;
+              for (const c of el.children || []) yield* walk(c);
+            }
+            globalThis.document = {
+              createElementNS(_ns, tag) { return new FakeEl(tag); },
+              addEventListener() {},
+              removeEventListener() {},
+              querySelector() { return null; },
+              querySelectorAll() { return []; },
+            };
+            globalThis.window = { addEventListener() {}, removeEventListener() {} };
+            globalThis.location = { hash: "#insights", host: "localhost" };
+
+            const charts = await import("./arete/web/ui-charts.js");
+            const insights = await import("./arete/web/ui-insights.js");
+
+            const days = Array.from({ length: 14 }, (_, i) => `2026-11-${String(i + 15).padStart(2, "0")}`);
+            const fixtures = {
+              throughput: {
+                dates: days,
+                lines: {
+                  alpha: { counts: [1, 2, 3, 2, 4, 5, 3, 2, 6, 4, 3, 5, 7, 9], band: { median: 3, p10: 1, p90: 7 } },
+                  beta: { counts: [0, 1, 1, 2, 1, 2, 1, 0, 1, 2, 1, 1, 2, 3], band: { median: 1, p10: 0, p90: 2 } },
+                },
+              },
+              shipped: {
+                by_day: days.map((d, i) => ({ day: d, shipped: i + 1, failed: i % 2 })),
+              },
+              cycle: {
+                dates: days,
+                median: [null, 2.5, 4.0, null, 3.2, 6.0, 4.5, 3.1, 2.8, 5.0, 4.1, 3.6, 3.9, 3.5],
+                p90: [null, 8.0, 12.0, null, 9.5, 16.0, 11.2, 9.0, 8.5, 14.0, 12.1, 10.4, 11.0, 10.2],
+                band: { median: 3.6, p10: 2.5, p90: 5.0 },
+              },
+              flow: {
+                flow: [
+                  { stage: "intake", count: 50 },
+                  { stage: "task", count: 30 },
+                  { stage: "run", count: 25 },
+                  { stage: "PR", count: 18 },
+                  { stage: "merged", count: 15 },
+                ],
+              },
+              faults: { dates: days, counts: days.map((_, i) => i % 3) },
+              steps: {
+                adw: "feature",
+                steps: ["prepare", "plan", "implement", "checks"],
+                runs: Array.from({ length: 12 }, (_, i) => ({
+                  run: `pip-20261128-000000-000${i}`,
+                  cells: { prepare: "ok", plan: "ok", implement: i === 5 ? "needs-you" : "ok", checks: i === 11 ? "fault" : "ok" },
+                })),
+              },
+              models: {
+                dates: days,
+                models: [
+                  { model: "claude-opus", tokens_in: 1200000, tokens_out: 300000, cost_nusd: 2000000000, days: days.map((d) => ({ day: d, tokens_in: 100000, tokens_out: 20000 })) },
+                  { model: "claude-sonnet", tokens_in: 2400000, tokens_out: 600000, cost_nusd: 1500000000, days: days.map((d) => ({ day: d, tokens_in: 200000, tokens_out: 40000 })) },
+                ],
+              },
+              cost: { dates: days, values: days.map((_, i) => 10 + i * 2.5), budgetPerDay: 40 },
+              "needs-you": {
+                dates: days,
+                raisedPerDay: days.map((_, i) => i % 9),
+                standingEndOfDay: days.map((_, i) => 3 + (i % 10)),
+                budgetPerDay: 6,
+                standingLimit: 10,
+                standingAim: 5,
+              },
+            };
+
+            assert.equal(Object.keys(charts.CHART_DRAWERS).length, 9);
+            for (const [id, drawer] of Object.entries(charts.CHART_DRAWERS)) {
+              const svg = drawer(fixtures[id], 640, 280);
+              assert.equal(svg.tagName, "svg", `${id} must return svg`);
+              const nodes = [...walk(svg)];
+              for (const n of nodes) {
+                assert.equal(n.attrs.style, undefined, `${id} must not set inline style`);
+              }
+            }
+
+            const thrSvg = charts.drawThroughput(fixtures.throughput, 760, 300);
+            const yTops = [...walk(thrSvg)].filter((n) => n.tagName === "text" && n.attrs.class === "ax" && n.attrs["text-anchor"] === "end" && /^\\d+$/.test(n.textContent)).map((n) => n.textContent);
+            assert.deepEqual(yTops, ["0", "10", "0", "10"]);
+
+            const sgSvg = charts.drawStepGrid(fixtures.steps, 640, 340);
+            const runLabels = [...walk(sgSvg)].filter((n) => n.tagName === "text" && n.attrs.class === "sg-run");
+            assert.equal(runLabels.length, 12);
+
+            const mmSvg = charts.drawModelMix(fixtures.models, 640, 280);
+            const patterns = [...walk(mmSvg)].filter((n) => n.tagName === "pattern");
+            assert.equal(patterns.length, 2);
+
+            assert.equal(insights.OVERVIEW_ORDER.length, 8);
+            assert.ok(!insights.OVERVIEW_ORDER.includes("steps"));
+            assert.deepEqual(insights.INSIGHTS_RANGES, [7, 14, 30]);
+
+            const state = {
+              screen: {
+                dates: days,
+                monthToDateUsd: 917.35,
+                budgetMonthUsd: 2400,
+                budgetDailyUsd: 120,
+                handledWithoutYouPct: 71,
+                flow: fixtures.flow.flow,
+                needsYou: { raisedToday: 11, standingToday: 4, dates: days, raisedPerDay: fixtures["needs-you"].raisedPerDay, standingEndOfDay: fixtures["needs-you"].standingEndOfDay, budgetPerDay: 6, standingLimit: 10, standingAim: 5 },
+                defaultAdw: "feature",
+              },
+              charts: {
+                throughput: fixtures.throughput,
+                shipped: fixtures.shipped,
+                cycle: fixtures.cycle,
+                faults: fixtures.faults,
+                steps: fixtures.steps,
+                models: fixtures.models,
+                cost: { groups: days.map((d, i) => ({ name: d, cost_usd: 10 + i * 2.5 })) },
+              },
+            };
+            assert.equal(insights.chartHeadlineValue("throughput", state), "12 today");
+            assert.equal(insights.chartHeadlineValue("shipped", state), "14 today");
+            assert.equal(insights.chartHeadlineValue("cycle", state), "3.5h median");
+            assert.equal(insights.chartHeadlineValue("flow", state), "15 merged");
+            assert.equal(insights.chartHeadlineValue("faults", state), "▲ 1 today");
+            assert.equal(insights.chartHeadlineValue("steps", state), "feature");
+            assert.equal(insights.chartHeadlineValue("cost", state), "$42.50");
+            assert.equal(insights.chartHeadlineValue("needs-you", state), "11 raised today");
+            assert.equal(insights.insightsFootnote(state), "Month to date $917.35 of $2400.00 · 71% handled without you today");
+        """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 

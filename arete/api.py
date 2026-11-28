@@ -428,8 +428,38 @@ def execute(name, values, handler=None):
             return {"seq": seq, "results": results}
         payload, validator = read_with_validator(name, values, handler, conn=conn)
         if validator is not None and handler is not None:
-            api_http.set_etag_context((seq, validator))
+            if isinstance(validator, tuple):
+                api_http.set_etag_context((seq, validator[0], validator[1]))
+            else:
+                api_http.set_etag_context((seq, validator))
         return {"seq": seq, **payload}
+
+
+def _screen_validator(payload: dict[str, object]) -> tuple[str, bool]:
+    stable = {k: v for k, v in payload.items() if k != "now"}
+    digest = hashlib.sha256(
+        json.dumps(stable, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+    return digest, True
+
+
+def read_insights_screen(values: dict, *, conn=None) -> tuple[dict[str, object], tuple[str, bool]]:
+    from . import insights as insights_mod
+
+    days_val: float | None = None
+    if values.get("days") not in (None, ""):
+        try:
+            days_val = float(values["days"])
+        except (TypeError, ValueError):
+            raise contract.Problem("invalid_input", "days must be a finite nonnegative number") from None
+        if not math.isfinite(days_val) or days_val < 0:
+            raise contract.Problem("invalid_input", "days must be a finite nonnegative number")
+    if conn is not None:
+        payload = insights_mod.insights_screen(conn, days=days_val)
+    else:
+        with foundation.reader() as c:
+            payload = insights_mod.insights_screen(c, days=days_val)
+    return payload, _screen_validator(payload)
 
 
 def read_insight(values: dict, *, conn=None) -> tuple[dict[str, object], str]:
@@ -456,6 +486,7 @@ def read_insight(values: dict, *, conn=None) -> tuple[dict[str, object], str]:
     pv_val = str(values["price_version"]).strip() if values.get("price_version") not in (None, "") else None
     run_id_val = str(values["run_id"]).strip() if values.get("run_id") not in (None, "") else None
     step_val = str(values["step"]).strip() if values.get("step") not in (None, "") else None
+    adw_val = str(values["adw"]).strip() if "adw" in values and values["adw"] is not None else None
     try:
         return insights_mod.query(
             chart,
@@ -465,10 +496,13 @@ def read_insight(values: dict, *, conn=None) -> tuple[dict[str, object], str]:
             price_version=pv_val,
             run_id=run_id_val,
             step=step_val,
+            adw=adw_val,
             conn=conn,
         )
     except LookupError as error:
         raise contract.Problem("not_found", str(error)) from None
+    except insights_mod.ValidationError as error:
+        raise contract.Problem("validation", str(error)) from None
     except ValueError as error:
         raise contract.Problem("invalid_input", str(error)) from None
 
@@ -478,6 +512,11 @@ def read_with_validator(name, values, handler, *, conn=None):
         return read_adw_stats(values["name"], conn=conn)
     if name == "insight.get":
         return read_insight(values, conn=conn)
+    if name == "floor_screen.get":
+        payload = read(name, values, handler, conn=conn)
+        return payload, _screen_validator(payload)
+    if name == "insights_screen.get":
+        return read_insights_screen(values, conn=conn)
     if name.startswith("config."):
         return read_config_with_validator(name.removeprefix("config."), values, conn=conn)
     return read(name, values, handler, conn=conn), None
@@ -512,6 +551,8 @@ def read(name, values, handler, *, conn=None):
                 project=values.get("project"),
                 include_archived=bool(values.get("include_archived", False)),
             )
+    if name == "insights_screen.get":
+        return read_insights_screen(values, conn=conn)[0]
     if name == "board_screen.get":
         return projection(
             "board",
