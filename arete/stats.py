@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 import statistics
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Protocol
 
 from . import util
@@ -25,7 +27,9 @@ class MonetaryProjection(Protocol):
 
 
 def round_div_half_even(total: int, count: int) -> int:
-    if count <= 0:
+    if type(total) is not int:
+        raise ValueError("total must be an integer")
+    if type(count) is not int or count <= 0:
         raise ValueError("count must be positive")
     quotient, remainder = divmod(abs(total), count)
     twice = remainder * 2
@@ -49,7 +53,10 @@ def _mean_from_step_rows(
         return None, None
     total = sum(run_totals[rid] for rid in run_known)
     mean_nusd = round_div_half_even(total, len(run_known))
-    return mean_nusd, mean_nusd / 1_000_000_000
+    mean_usd = float(Decimal(mean_nusd) / Decimal(1_000_000_000))
+    if not math.isfinite(mean_usd):
+        raise ValueError("mean cost_nusd out of finite float range")
+    return mean_nusd, mean_usd
 
 
 class StoredMoneyProjection:
@@ -149,13 +156,17 @@ def window_bounds(now: datetime | str | None = None) -> tuple[str, str]:
         current = now
     current = current.replace(tzinfo=UTC) if current.tzinfo is None else current.astimezone(UTC)
     today = current.replace(hour=0, minute=0, second=0, microsecond=0)
-    return util.iso(today - timedelta(days=6)), util.iso(today + timedelta(days=1))
+    try:
+        return util.iso(today - timedelta(days=6)), util.iso(today + timedelta(days=1))
+    except OverflowError as exc:
+        raise ValueError(f"window_bounds timestamp out of range: {exc}") from exc
 
 
 def _pass_rate(passed: int, ended: int) -> int | None:
-    if ended <= 0:
+    if ended <= 0 or passed < 0:
         return None
-    quotient, remainder = divmod(passed * 100, ended)
+    clamped = min(passed, ended)
+    quotient, remainder = divmod(clamped * 100, ended)
     twice = remainder * 2
     if twice > ended or (twice == ended and quotient % 2 == 1):
         quotient += 1
@@ -163,9 +174,14 @@ def _pass_rate(passed: int, ended: int) -> int | None:
 
 
 def _median_seconds(values: list[float]) -> int | float | None:
-    if not values:
+    clean = [
+        float(v)
+        for v in values
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) >= 0
+    ]
+    if not clean:
         return None
-    med = round(float(statistics.median(values)), 3)
+    med = round(float(statistics.median(clean)), 3)
     return int(med) if med.is_integer() else med
 
 
@@ -303,7 +319,12 @@ def adw_stats_snapshot(
         elif step_status == "fault":
             node_fault[node] += 1
         step_seconds = row[12]
-        if isinstance(step_seconds, (int, float)) and not isinstance(step_seconds, bool):
+        if (
+            isinstance(step_seconds, (int, float))
+            and not isinstance(step_seconds, bool)
+            and math.isfinite(float(step_seconds))
+            and float(step_seconds) >= 0
+        ):
             node_durations[node].append(float(step_seconds))
     nodes: dict[str, dict[str, object]] = {
         node: {
