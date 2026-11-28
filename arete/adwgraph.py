@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import copy
 import re
+from collections import deque
 from dataclasses import dataclass
 
 from . import adw_library, flows
 
 WIRE_KINDS = frozenset(("pass", "fail", "retry", "data"))
+_MAX_GRAPH_DEPTH = 32
 CONDITIONS = frozenset(("documents", "dry_run", "repo.parts", "feedback"))
 _NODE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _TRIES_RE = re.compile(r"^setting:([a-z0-9_]+)\.tries$")
@@ -431,7 +433,10 @@ def compile(graph: dict, library: dict | None = None, *, source_types: dict[str,
         stop_at: str | None,
         active_heads: frozenset[str],
         repeat_head: str | None,
+        depth: int = 0,
     ) -> tuple[list[dict], bool]:
+        if depth > _MAX_GRAPH_DEPTH:
+            raise GraphError(f"graph repeat/branch nesting exceeds maximum depth of {_MAX_GRAPH_DEPTH}")
         entries: list[dict] = []
         seen: set[str] = set()
         while current is not None:
@@ -456,6 +461,7 @@ def compile(graph: dict, library: dict | None = None, *, source_types: dict[str,
                     stop_at=current,
                     active_heads=next_active,
                     repeat_head=current,
+                    depth=depth + 1,
                 )
                 if not closed:
                     raise GraphError(f"wire {rwire.ref!r}: retry path from {rwire.dst_id!r} does not return to {current!r}")
@@ -482,6 +488,7 @@ def compile(graph: dict, library: dict | None = None, *, source_types: dict[str,
                         stop_at=next_after,
                         active_heads=next_active,
                         repeat_head=current,
+                        depth=depth + 1,
                     )
                     if not else_body:
                         raise GraphError(f"wire {fwire.ref!r}: fail branch is empty")
@@ -544,29 +551,39 @@ def _finding(
 
 def _find_non_retry_cycles(nodes: dict[str, dict], adj: dict[str, list[str]]) -> list[list[str]]:
     color: dict[str, int] = dict.fromkeys(nodes, 0)
-    stack: list[str] = []
     cycles: list[list[str]] = []
     seen_sets: set[frozenset[str]] = set()
 
-    def dfs(u: str) -> None:
-        color[u] = 1
-        stack.append(u)
-        for v in adj[u]:
-            if color[v] == 1:
-                idx = stack.index(v)
-                cyc = [*stack[idx:], v]
-                key = frozenset(cyc[:-1])
-                if key not in seen_sets:
-                    seen_sets.add(key)
-                    cycles.append(cyc)
-            elif color[v] == 0:
-                dfs(v)
-        stack.pop()
-        color[u] = 2
-
     for nid in nodes:
-        if color[nid] == 0:
-            dfs(nid)
+        if color[nid] != 0:
+            continue
+        color[nid] = 1
+        path: list[str] = [nid]
+        path_index: dict[str, int] = {nid: 0}
+        frames: list[tuple[str, int]] = [(nid, 0)]
+        while frames:
+            u, idx = frames[-1]
+            nbrs = adj[u]
+            if idx < len(nbrs):
+                frames[-1] = (u, idx + 1)
+                v = nbrs[idx]
+                if color[v] == 1:
+                    start_idx = path_index[v]
+                    cyc = [*path[start_idx:], v]
+                    key = frozenset(cyc[:-1])
+                    if key not in seen_sets:
+                        seen_sets.add(key)
+                        cycles.append(cyc)
+                elif color[v] == 0:
+                    color[v] = 1
+                    path_index[v] = len(path)
+                    path.append(v)
+                    frames.append((v, 0))
+            else:
+                frames.pop()
+                path.pop()
+                path_index.pop(u, None)
+                color[u] = 2
     return cycles
 
 
@@ -605,24 +622,29 @@ def check(
     *,
     source_types: dict[str, str] | None = None,
 ) -> list[dict[str, object]]:
+    if not isinstance(graph, dict):
+        return [_finding("dead_wire", "", None, "graph must be an object")]
+    raw_nodes = graph.get("node")
+    raw_triggers = graph.get("trigger")
+    raw_wires = graph.get("wire")
     lib = adw_library.load() if library is None else library
     steps = _step_index(lib)
     lib_triggers = _trigger_index(lib)
     nodes = {
         n["id"]: n
-        for n in (graph.get("node") or ())
+        for n in (raw_nodes if isinstance(raw_nodes, (list, tuple)) else ())
         if isinstance(n, dict) and isinstance(n.get("id"), str)
     }
     triggers = {
         t["id"]: t
-        for t in (graph.get("trigger") or ())
+        for t in (raw_triggers if isinstance(raw_triggers, (list, tuple)) else ())
         if isinstance(t, dict) and isinstance(t.get("id"), str)
     }
     findings: list[dict[str, object]] = []
     valid_flow_wires: list[_Wire] = []
     wired_data_inputs: dict[str, set[str]] = {nid: set() for nid in nodes}
 
-    for entry in graph.get("wire") or ():
+    for entry in (raw_wires if isinstance(raw_wires, (list, tuple)) else ()):
         if not isinstance(entry, dict):
             continue
         raw_from = entry.get("from")
@@ -644,7 +666,18 @@ def check(
             continue
 
         kind = str(entry.get("kind") or "")
+        if kind not in WIRE_KINDS:
+            findings.append(_finding(
+                "dead_wire", src_id, src_pin,
+                f"wire {wire_ref}: unknown wire kind {kind!r}", **wmeta,
+            ))
+            continue
         if kind == "retry":
+            if src_id == dst_id:
+                findings.append(_finding(
+                    "cycle", src_id, "in",
+                    f"wire {wire_ref}: retry wire cannot target its own node {src_id!r}", **wmeta,
+                ))
             raw_tries = entry.get("tries")
             match = _TRIES_RE.fullmatch(raw_tries) if isinstance(raw_tries, str) else None
             if not match or match.group(1) not in flows.SETTABLE:
@@ -800,9 +833,9 @@ def check(
             roots = []
 
     reachable: set[str] = set()
-    queue = list(roots)
+    queue = deque(roots)
     while queue:
-        cur = queue.pop(0)
+        cur = queue.popleft()
         if cur in reachable:
             continue
         reachable.add(cur)

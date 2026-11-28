@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import re
 import secrets
 import threading
 import tomllib
@@ -33,6 +34,7 @@ _TASK_MAPPED_FIELDS = frozenset(("title", "body", "labels"))
 _TASK_REMOTE_COLUMNS = frozenset(("title", "body", "updated"))
 _OPEN_OUTBOX_STATES = ("draft", "edited", "approved", "held", "sending")
 _SYNC_SEM = threading.Semaphore(4)
+_SYSTEM_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
 
 def _read_toml_file(path) -> dict:
@@ -47,8 +49,12 @@ def _read_toml_file(path) -> dict:
 
 def sync_config(system: str) -> dict:
     sys_norm = str(system or "").strip().lower()
-    default_data = _read_toml_file(paths.DEFAULTS_DIR / "sync" / f"{sys_norm}.toml")
-    override_data = _read_toml_file(paths.CONFIG_DIR / "sync" / f"{sys_norm}.toml")
+    if not _SYSTEM_RE.fullmatch(sys_norm):
+        default_data: dict = {}
+        override_data: dict = {}
+    else:
+        default_data = _read_toml_file(paths.DEFAULTS_DIR / "sync" / f"{sys_norm}.toml")
+        override_data = _read_toml_file(paths.CONFIG_DIR / "sync" / f"{sys_norm}.toml")
 
     fields = dict(_DEFAULT_FIELDS)
     for source in (default_data, override_data):

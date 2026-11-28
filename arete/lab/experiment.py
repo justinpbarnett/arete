@@ -241,6 +241,14 @@ def read_extras(repo: config.Repo, name: str, entry: dict) -> dict:
             raw_map = entry[map_key]
             if not isinstance(raw_map, dict):
                 raise Refused(f"arms.{name}.{map_key} must be a table")
+            if map_key == "files":
+                from .. import configcheck
+
+                for rel_key in raw_map:
+                    try:
+                        configcheck.validate_config_rel(str(rel_key))
+                    except ValueError as err:
+                        raise Refused(f"arms.{name}.files.{rel_key}: {err}") from err
             found[map_key] = dict(raw_map)
     return found
 
@@ -577,8 +585,11 @@ def arm_file_changes(exp: Experiment, arm: str, live_cfg_text: str) -> dict[str,
             stem = Path(str(rname)).stem
             changes[f"routes/{stem}.toml"] = str(rval).encode("utf-8")
     if isinstance(extra.get("files"), dict):
+        from .. import configcheck
+
         for rel, fval in sorted(extra["files"].items()):
-            changes[str(rel)] = fval if isinstance(fval, bytes) else str(fval).encode("utf-8")
+            safe_rel = configcheck.validate_config_rel(str(rel))
+            changes[safe_rel] = fval if isinstance(fval, bytes) else str(fval).encode("utf-8")
     return changes
 
 
@@ -759,8 +770,11 @@ def prepare_arms(
     for arm in exp.arms:
         ref = arm_ref_name(exp.name, arm)
         refs[arm] = ref
-        if reuse_commits and arm in reuse_commits and configrepo.resolve_ref(reuse_commits[arm]):
-            commit_sha = reuse_commits[arm]
+        reuse_ref = reuse_commits.get(arm) if reuse_commits else None
+        if reuse_ref and not HEX.fullmatch(str(reuse_ref)):
+            raise Refused(f"arm {arm}: invalid reuse_commit {reuse_ref!r}")
+        if reuse_ref and configrepo.resolve_ref(reuse_ref):
+            commit_sha = reuse_ref
             base_sha = configrepo.parent_sha(commit_sha) or live_base
         else:
             changes = {} if (arm == baseline and not exp.arms[arm] and not exp.extras.get(arm)) else arm_file_changes(
@@ -1827,12 +1841,15 @@ def experiment_view(raw_id: str) -> dict | None:
     arms_list: list[dict] = []
     if isinstance(parsed.get("arms"), dict):
         for arm_name, arm_cfg in parsed["arms"].items():
-            ref = arm_ref_name(slug, arm_name)
+            arm_str = str(arm_name)
+            if not NAME.fullmatch(arm_str):
+                continue
+            ref = arm_ref_name(slug, arm_str)
             m_info = manifest_arms.get(arm_name) if isinstance(manifest_arms, dict) else None
             commit = configrepo.resolve_ref(ref) or (m_info.get("commit") if isinstance(m_info, dict) else "") or None
             resolved_sha = (m_info.get("resolved_sha") if isinstance(m_info, dict) else None) or None
             arms_list.append({
-                "name": str(arm_name),
+                "name": arm_str,
                 "ref": ref,
                 "commit": commit,
                 "resolved_sha": resolved_sha,
@@ -1853,12 +1870,13 @@ def experiment_view(raw_id: str) -> dict | None:
             if not isinstance(cands, dict):
                 continue
             for cname, cval in cands.items():
-                if cname in seen_names:
+                cand_str = str(cname)
+                if cand_str in seen_names or not NAME.fullmatch(cand_str):
                     continue
-                seen_names.add(cname)
-                ref = arm_ref_name(slug, str(cname))
+                seen_names.add(cand_str)
+                ref = arm_ref_name(slug, cand_str)
                 arms_list.append({
-                    "name": str(cname),
+                    "name": cand_str,
                     "ref": ref,
                     "commit": configrepo.resolve_ref(ref) or None,
                     "resolved_sha": None,
@@ -1921,6 +1939,11 @@ def launch_async(
     resolved_mode = mode or ("optimize" if "rounds" in parsed else "run")
     args = dict(run_args or {})
     out_arg = str(args.get("out") or "")
+    exp_root = (paths.STATE_DIR / "experiments").resolve()
+    if out_arg:
+        resolved_out = paths.expand(out_arg).resolve()
+        if not resolved_out.is_relative_to(exp_root):
+            raise Refused(f"out path {out_arg!r} must stay inside {exp_root}")
 
     if resolved_mode == "optimize":
         search = optimize.load_from_config(slug)

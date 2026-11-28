@@ -18,7 +18,7 @@ from urllib.parse import quote, unquote
 from . import (
     IMPORTED_NS, __version__, api_http, attention, bands, board, codebase, config, configcheck, configitems,
     configkinds, configrepo, contract, control, credential_http, devices, drafts, event_stream, events, floor, inbox,
-    intake_service, leases, loop_run, loops, outbox, paths, pi, record, refusals, secretstore, settings, sources,
+    intake_service, leases, loop_run, loops, outbox, paths, pi, record, refusals, scrub, secretstore, settings, sources,
     stats, tasks, ticket_media, tool_events, triage, util, webhooks, webpush,
 )
 from . import principals as actor_principals
@@ -515,22 +515,48 @@ def _screen_validator(payload: dict[str, object]) -> tuple[str, bool]:
     return digest, True
 
 
+_MAX_INT64 = (1 << 63) - 1
+_MAX_INSIGHT_DAYS = 36500.0
+
+
+def _parse_days_param(raw) -> float | None:
+    if raw in (None, ""):
+        return None
+    if isinstance(raw, bool):
+        raise contract.Problem("invalid_input", "days must be a finite nonnegative number")
+    try:
+        days_val = float(raw)
+    except (TypeError, ValueError):
+        raise contract.Problem("invalid_input", "days must be a finite nonnegative number") from None
+    if not math.isfinite(days_val) or days_val < 0 or days_val > _MAX_INSIGHT_DAYS:
+        raise contract.Problem("invalid_input", "days must be a finite nonnegative number")
+    return days_val
+
+
+def _parse_bounded_int(raw, field: str, *, minimum: int = 1, maximum: int = _MAX_INT64) -> int:
+    if isinstance(raw, bool):
+        raise contract.Problem("invalid_input", f"{field} must be an integer")
+    text = raw.strip() if isinstance(raw, str) else str(raw).strip() if isinstance(raw, int) else None
+    if text is None or not text.isascii() or not text.isdecimal() or len(text) > 19:
+        raise contract.Problem("invalid_input", f"{field} must be an integer")
+    val = int(text)
+    if val < minimum or val > maximum:
+        raise contract.Problem("invalid_input", f"{field} must be between {minimum} and {maximum}")
+    return val
+
+
 def read_insights_screen(values: dict, *, conn=None) -> tuple[dict[str, object], tuple[str, bool]]:
     from . import insights as insights_mod
 
-    days_val: float | None = None
-    if values.get("days") not in (None, ""):
-        try:
-            days_val = float(values["days"])
-        except (TypeError, ValueError):
-            raise contract.Problem("invalid_input", "days must be a finite nonnegative number") from None
-        if not math.isfinite(days_val) or days_val < 0:
-            raise contract.Problem("invalid_input", "days must be a finite nonnegative number")
-    if conn is not None:
-        payload = insights_mod.insights_screen(conn, days=days_val)
-    else:
-        with foundation.reader() as c:
-            payload = insights_mod.insights_screen(c, days=days_val)
+    days_val = _parse_days_param(values.get("days"))
+    try:
+        if conn is not None:
+            payload = insights_mod.insights_screen(conn, days=days_val)
+        else:
+            with foundation.reader() as c:
+                payload = insights_mod.insights_screen(c, days=days_val)
+    except ValueError as error:
+        raise contract.Problem("invalid_input", str(error)) from None
     return payload, _screen_validator(payload)
 
 
@@ -540,20 +566,10 @@ def read_insight(values: dict, *, conn=None) -> tuple[dict[str, object], str]:
     chart = str(values.get("chart") or "")
     if chart not in insights_mod.CHARTS:
         raise contract.Problem("invalid_input", f"Unknown insight chart {chart!r}")
-    days_val: float | None = None
-    if values.get("days") not in (None, ""):
-        try:
-            days_val = float(values["days"])
-        except (TypeError, ValueError):
-            raise contract.Problem("invalid_input", "days must be a finite nonnegative number") from None
-        if not math.isfinite(days_val) or days_val < 0:
-            raise contract.Problem("invalid_input", "days must be a finite nonnegative number")
+    days_val = _parse_days_param(values.get("days"))
     min_seq_val: int | None = None
     if values.get("min_seq") not in (None, ""):
-        raw_min = str(values["min_seq"]).strip()
-        if not (raw_min.isascii() and raw_min.isdecimal()):
-            raise contract.Problem("invalid_input", "min_seq must be a nonnegative integer")
-        min_seq_val = int(raw_min)
+        min_seq_val = _parse_bounded_int(values["min_seq"], "min_seq", minimum=0)
     by_val = str(values["by"]).strip() if values.get("by") not in (None, "") else None
     pv_val = str(values["price_version"]).strip() if values.get("price_version") not in (None, "") else None
     run_id_val = str(values["run_id"]).strip() if values.get("run_id") not in (None, "") else None
@@ -603,9 +619,7 @@ def read(name, values, handler, *, conn=None):
     if name == "inbox.list":
         prio = values.get("priority")
         if prio is not None:
-            if not (prio.isascii() and prio.isdecimal() and int(prio) in (1, 2, 3)):
-                raise contract.Problem("invalid_input", "priority must be 1, 2, or 3")
-            prio = int(prio)
+            prio = _parse_bounded_int(prio, "priority", minimum=1, maximum=3)
         return {"items": inbox.list(state=values.get("state", "open"), kind=values.get("kind"),
                                     priority=prio, task=values.get("task"), run=values.get("run"),
                                     line=values.get("line"))}
@@ -651,11 +665,7 @@ def read(name, values, handler, *, conn=None):
     if name == "intake.list":
         read_conn = (lambda: nullcontext(conn)) if conn is not None else foundation.reader
         raw_limit = values.get("limit")
-        limit = 100
-        if raw_limit is not None:
-            if not str(raw_limit).isascii() or not str(raw_limit).isdecimal():
-                raise contract.Problem("invalid_input", "limit must be a positive integer")
-            limit = int(raw_limit)
+        limit = 100 if raw_limit is None else _parse_bounded_int(raw_limit, "limit", minimum=1, maximum=1000)
         return {
             "items": intake_service.list_items(
                 source=values.get("source"),
@@ -763,14 +773,16 @@ def read(name, values, handler, *, conn=None):
     if name == "account.status":
         from . import connectors
 
-        return {
-            "accounts": connectors.discover_accounts(
+        try:
+            accounts = connectors.discover_accounts(
                 caller=_config_actor(handler),
                 service=values.get("service"),
                 connector_id=values.get("connector"),
                 endpoint=values.get("endpoint"),
             )
-        }
+        except ValueError as error:
+            raise contract.Problem("invalid_input", str(error)) from None
+        return {"accounts": accounts}
     if name == "connector.list":
         from . import connectors
 
@@ -967,9 +979,7 @@ def read(name, values, handler, *, conn=None):
             history = task_store.TaskStore.ref_history(c, ref_row["num"])
         return {"events": history}
     if name == "turn.list":
-        raw_try = values["try"]
-        if not raw_try.isascii() or not raw_try.isdecimal() or int(raw_try) < 1:
-            raise contract.Problem("invalid_input", "try must be a positive integer")
+        try_no = _parse_bounded_int(values["try"], "try", minimum=1)
         run_row = runs.run_get(values["run"])
         if run_row is not None and (purged := run_row.get("records_purged") or run_row.get("files_purged")):
             raise contract.Problem(
@@ -977,16 +987,13 @@ def read(name, values, handler, *, conn=None):
                 f"run {values['run']} records were removed on {purged}",
                 purged_at=purged,
             )
-        matched_steps, turn_rows = runs.run_step_turns(values["run"], values["node"], int(raw_try))
+        matched_steps, turn_rows = runs.run_step_turns(values["run"], values["node"], try_no)
         if not matched_steps:
-            raise contract.Problem("not_found", f"No step {values['node']} try {raw_try} on run {values['run']}")
+            raise contract.Problem("not_found", f"No step {values['node']} try {try_no} on run {values['run']}")
         return {"turns": [serialize(row, contract.TURN) for row in turn_rows]}
     if name == "turn.get":
-        raw_try, raw_n = values["try"], values["n"]
-        if not raw_try.isascii() or not raw_try.isdecimal() or int(raw_try) < 1:
-            raise contract.Problem("invalid_input", "try must be a positive integer")
-        if not raw_n.isascii() or not raw_n.isdecimal() or int(raw_n) < 1:
-            raise contract.Problem("invalid_input", "n must be a positive integer")
+        try_no = _parse_bounded_int(values["try"], "try", minimum=1)
+        target_n = _parse_bounded_int(values["n"], "n", minimum=1)
         run_row = runs.run_get(values["run"])
         if run_row is not None and (purged := run_row.get("records_purged") or run_row.get("files_purged")):
             raise contract.Problem(
@@ -994,13 +1001,12 @@ def read(name, values, handler, *, conn=None):
                 f"run {values['run']} records were removed on {purged}",
                 purged_at=purged,
             )
-        matched_steps, turn_rows = runs.run_step_turns(values["run"], values["node"], int(raw_try))
+        matched_steps, turn_rows = runs.run_step_turns(values["run"], values["node"], try_no)
         if not matched_steps:
-            raise contract.Problem("not_found", f"No step {values['node']} try {raw_try} on run {values['run']}")
-        target_n = int(raw_n)
+            raise contract.Problem("not_found", f"No step {values['node']} try {try_no} on run {values['run']}")
         turn_row = next((row for row in turn_rows if int(row["n"]) == target_n), None)
         if turn_row is None:
-            raise contract.Problem("not_found", f"No turn {target_n} on step {values['node']} try {raw_try}")
+            raise contract.Problem("not_found", f"No turn {target_n} on step {values['node']} try {try_no}")
         try:
             decoded = record.decode_turn(turn_row)
         except (OSError, ValueError, zlib.error) as error:
@@ -1009,22 +1015,16 @@ def read(name, values, handler, *, conn=None):
     if name in ("project.history", "line.history", "view.history"):
         from . import lines as lines_mod
 
-        raw_limit = values.get("limit", "100")
-        if not raw_limit.isascii() or not raw_limit.isdecimal() or not (1 <= int(raw_limit) <= 500):
-            raise contract.Problem("invalid_input", "limit must be an integer between 1 and 500")
+        limit = _parse_bounded_int(values.get("limit", "100"), "limit", minimum=1, maximum=500)
         raw_after = values.get("after")
-        after_seq = None
-        if raw_after is not None:
-            if not raw_after.isascii() or not raw_after.isdecimal() or len(raw_after) > 18:
-                raise contract.Problem("invalid_input", "after must be a nonnegative integer cursor")
-            after_seq = int(raw_after)
+        after_seq = _parse_bounded_int(raw_after, "after", minimum=0) if raw_after is not None else None
         try:
             if name == "project.history":
-                evs, next_after = lines_mod.project_history(values["project"], limit=int(raw_limit), after=after_seq)
+                evs, next_after = lines_mod.project_history(values["project"], limit=limit, after=after_seq)
             elif name == "line.history":
-                evs, next_after = lines_mod.line_history(values["line"], limit=int(raw_limit), after=after_seq)
+                evs, next_after = lines_mod.line_history(values["line"], limit=limit, after=after_seq)
             else:
-                evs, next_after = lines_mod.view_history(values["view"], limit=int(raw_limit), after=after_seq)
+                evs, next_after = lines_mod.view_history(values["view"], limit=limit, after=after_seq)
         except lines_mod.NotFound as error:
             raise contract.Problem("not_found", str(error)) from None
         return {"events": evs, "next_after": next_after}
@@ -1517,7 +1517,10 @@ def mutation(name, values, handler):
             draft_row, report = drafts.recheck(values["draft"])
             result = {"report": report, "draft": drafts.public(draft_row)}
         elif "body" in values:
-            rel = drafts.default_path(values["kind"], values["name"])
+            try:
+                rel = drafts.default_path(values["kind"], values["name"])
+            except ValueError as error:
+                raise contract.Problem("validation", str(error)) from None
             report = configcheck.check(
                 values["kind"], values["name"], rel, values["body"], author=_config_actor(handler)
             )
@@ -2202,11 +2205,12 @@ def mutation(name, values, handler):
                     try:
                         found, queued = sources.poll(target_src, target_cfg)
                     except Exception as err:
+                        clean_err = scrub.text(util.first_line(str(err), 300), "source", target_sid)
                         return {
                             "source": target_sid,
                             "dry_run": False,
                             "ok": False,
-                            "error": f"{type(err).__name__}: {util.first_line(str(err), 300)}",
+                            "error": f"{type(err).__name__}: {clean_err}",
                             "events": [],
                             "queued": [],
                         }

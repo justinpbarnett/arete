@@ -633,13 +633,24 @@ def ingest_hook_events(
 ) -> dict:
     if not HOST_ID_RE.fullmatch(host):
         raise contract.Problem("invalid_input", "host must be 8 lowercase hex characters")
-    clean_cursor = {"inode": int(cursor["inode"]), "size": int(cursor["size"]), "offset": int(cursor["offset"])}
+    if not isinstance(cursor, dict):
+        raise contract.Problem("invalid_input", "cursor must be an object")
+    clean_cursor: dict[str, int] = {}
+    for field in ("inode", "size", "offset"):
+        val = cursor.get(field)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > (1 << 63) - 1:
+            raise contract.Problem("invalid_input", f"cursor.{field} must be a nonnegative 64-bit integer")
+        clean_cursor[field] = val
+    if not isinstance(items, list):
+        raise contract.Problem("invalid_input", "items must be a list")
     cursor_key = f"hook_events/{host}"
     started = util.iso()
 
     prepared: list[tuple[str, str, str, str, str | None, str | None, str, int]] = []
     for item in items:
-        ext_key = str(item["external_key"])
+        if not isinstance(item, dict) or not isinstance(item.get("external_key"), str) or not item["external_key"].strip():
+            raise contract.Problem("invalid_input", "each item must be an object with non-empty external_key")
+        ext_key = item["external_key"]
         ext_rev = str(item.get("external_rev") or "")
         occ_iso, _ = _iso_ts(str(item.get("occurred") or ""))
         raw_obj = item.get("raw")
