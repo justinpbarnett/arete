@@ -668,11 +668,12 @@ class Server:
         self.secrets_checked_at = now
 
     def lapse_leases(self) -> None:
-        from . import engine_copy
+        from . import engine_copy, remote_worker
 
         lapsed = leases.lapse()
         if lapsed:
             self.say(f"lapsed {util.count(len(lapsed), 'expired lease')}")
+        remote_worker.wake_supervisor()
         engine_copy.prune_unused()
 
     def reap(self) -> None:
@@ -1703,14 +1704,18 @@ def run(with_dashboard: bool = True, *, worker_port: int | None = None) -> NoRet
             server.contracts_waiting = contracts_waiting
             server.lock = held
             server.with_dashboard = with_dashboard
-            from . import worker_listener
+            from . import remote_worker, worker_listener
 
             try:
                 worker_server, worker_url = worker_listener.start(port=worker_port)
                 server.say(f"worker listener ready at {worker_url}")
+                remote_worker.start_supervisor()
             except OSError as e:
                 server.say(f"worker listener unavailable: {e}")
         except BaseException:
+            from . import remote_worker
+
+            remote_worker.stop_supervisor()
             if worker_server is not None:
                 from . import worker_listener
 

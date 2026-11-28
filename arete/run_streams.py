@@ -329,11 +329,19 @@ def check_streams_complete_in_tx(
     declared: dict[str, int] | None = None,
     *,
     now_iso: str,
+    lease_id: int | None = None,
+    is_attempt_lease: bool = False,
 ) -> dict[str, dict[str, int]]:
     if not c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_streams'").fetchone():
         return {}
     cols = _stream_columns(c)
-    rows = c.execute("SELECT * FROM run_streams WHERE run_id = ?", (run_id,)).fetchall()
+    if is_attempt_lease and lease_id is not None:
+        rows = c.execute(
+            "SELECT * FROM run_streams WHERE run_id = ? AND lease_id = ?",
+            (run_id, int(lease_id)),
+        ).fetchall()
+    else:
+        rows = c.execute("SELECT * FROM run_streams WHERE run_id = ?", (run_id,)).fetchall()
     by_stream: dict[str, dict] = {}
     for raw in rows:
         d = dict(raw)
@@ -347,17 +355,24 @@ def check_streams_complete_in_tx(
             targets[key] = max(targets.get(key, 0), int(row["expected_seq"]))
     for key, seq in (declared or {}).items():
         targets[str(key)] = max(targets.get(str(key), 0), int(seq))
-    for key, seq in _spool_pending_streams(run_id).items():
-        targets[key] = max(targets.get(key, 0), int(seq))
+    if not is_attempt_lease:
+        for key, seq in _spool_pending_streams(run_id).items():
+            targets[key] = max(targets.get(key, 0), int(seq))
     for key, expected in targets.items():
         actual = int((by_stream.get(key) or {}).get("last_seq") or 0)
         if actual < expected:
             missing[key] = {"expected": expected, "last_seq": actual}
     if not missing and rows:
-        c.execute(
-            "UPDATE run_streams SET closed = COALESCE(closed, ?) WHERE run_id = ?",
-            (now_iso, run_id),
-        )
+        if is_attempt_lease and lease_id is not None:
+            c.execute(
+                "UPDATE run_streams SET closed = COALESCE(closed, ?) WHERE run_id = ? AND lease_id = ?",
+                (now_iso, run_id, int(lease_id)),
+            )
+        else:
+            c.execute(
+                "UPDATE run_streams SET closed = COALESCE(closed, ?) WHERE run_id = ?",
+                (now_iso, run_id),
+            )
     return missing
 
 
@@ -418,7 +433,13 @@ def http_append(
 ) -> dict:
     if not stream or not isinstance(stream, str):
         raise contract.Problem("invalid_input", "stream is required.")
-    target = _stream_file(run_id, stream, filename)
+    from . import remote_worker
+
+    placement = remote_worker.placement_for_lease(lease_id, run_id)
+    if placement is not None and stream.startswith("record:"):
+        target = remote_worker.placement_stream_file(run_id, lease_id)
+    else:
+        target = _stream_file(run_id, stream, filename)
     normalized = _normalize_items(stream, items, raw_member=raw_member, raw_seq=raw_seq)
     if not normalized:
         with foundation.reader() as rc:
@@ -664,6 +685,62 @@ def http_step_report(
 ) -> dict:
     if try_no < 1:
         raise contract.Problem("invalid_input", "try must be >= 1.")
+    from . import remote_worker
+
+    placement = remote_worker.placement_for_lease(lease_id, run_id)
+    if placement is not None or body.get("worker_report"):
+        actor = f"run:{run_id}/{node}"
+        step_name = str(body.get("step") or node)
+        status = str(body.get("status") or ("done" if body.get("ok", True) else "fault"))
+        report_payload: dict[str, object] = {
+            "lease_id": int(lease_id),
+            "run_id": run_id,
+            "node": node,
+            "step": step_name,
+            "try": int(try_no),
+            "status": status,
+            "ok": bool(body.get("ok", status == "done")),
+            "returncode": int(body.get("returncode") or (0 if body.get("ok", True) else 1)),
+            "timed_out": bool(body.get("timed_out", False)),
+            "stderr": str(body.get("stderr") or ""),
+            "last_seq": int(body.get("last_seq") or 0),
+            "reported_at": util.iso(),
+        }
+        with principals.acting(actor), event_store.request_scope(f"lease:{lease_id}"), foundation.tx(fenced=False) as c:
+            leases._check_lease_fence_in_tx(c, lease_id, epoch, run_id)
+            run_row = c.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise contract.Problem("not_found", f"No run {run_id}.")
+            if run_row["status"] not in ("running", "queued"):
+                raise contract.Problem("invalid_state", f"Run {run_id} is {run_row['status']}, not running.")
+            step_id_out = int(placement["step_id"]) if placement and placement.get("step_id") is not None else None
+            events.emit(
+                "step.reported",
+                f"step:{run_id}/{node}/{try_no}",
+                cls="durable",
+                ver=1,
+                data={
+                    "run": run_id,
+                    "node": node,
+                    "step": step_name,
+                    "try": try_no,
+                    "status": status,
+                    "step_id": step_id_out,
+                    "worker_lease_id": int(lease_id),
+                },
+                connection=c,
+            )
+            seq_head = event_store.metadata(c)["head"]
+        remote_worker.record_worker_report(run_id, lease_id, report_payload)
+        notify(run_id)
+        return {
+            "seq": seq_head,
+            "run": run_id,
+            "node": node,
+            "try": try_no,
+            "step_id": step_id_out,
+            "version": 1,
+        }
     step_name = str(body.get("step") or node)
     actor = f"run:{run_id}/{node}"
     status = str(body.get("status") or ("done" if body.get("ok", True) else "fault"))

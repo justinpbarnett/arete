@@ -745,7 +745,7 @@ class Check:
                 denied = {"token.issue": 426, "token.rotate": 426, "pairing.claim": 426, "session.end": 401,
                           "secret.set": 426, "secret.remove": 202, "webhook.rotate": 426, "push.subscribe": 202,
                           "lease.claim": 403, "lease.heartbeat": 403, "lease.release": 403,
-                          "run.append": 403, "step.report": 403, "run.note": 403, "run.settle": 403,
+                          "run.append": 403, "step.report": 403, "step.place": 403, "run.note": 403, "run.settle": 403,
                           "run.ask_token": 403, "queue.claim": 403, "outbox.post": 403}
                 if name in denied:
                     self.request(method, path, values, headers=key, status=denied[name])

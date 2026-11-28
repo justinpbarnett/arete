@@ -290,11 +290,14 @@ def defer_loop_stop():
 
 def run_command(argv: list[str], cwd: Path | str, *, timeout: float | None, env: dict, device: devices.Device,
                 stdin: str = "", output: Path | None = None, on_line=None,
-                role: str | None = None, repo: str | None = None, subject: str = "") -> tuple[int, str]:
+                role: str | None = None, repo: str | None = None, subject: str = "",
+                run_id: str = "", node: str = "", try_no: int = 1) -> tuple[int, str]:
     exposed = environment.role_secrets(role, repo=repo)
     given = tuple(exposed.values())
     label = subject or role or (argv[0] if argv else "command")
     if device.remote:
+        from . import remote_worker, worker_lease
+
         lines = []
         delivered = 0
         sinks = OutputSinks(output, on_line)
@@ -314,8 +317,27 @@ def run_command(argv: list[str], cwd: Path | str, *, timeout: float | None, env:
 
         try:
             remote_env = {**exposed, **(env or {})}
-            result = device_turns.run(device, argv, cwd, remote_env, stdin, timeout=timeout, on_line=line,
-                                     on_mark=mark, leaf=f"command-{next(COMMAND_LEAVES)}", merge_stderr=True)
+            adopted = worker_lease.current()
+            effective_run = run_id or (adopted.run_id if adopted else "") or os.environ.get("ARETE_RUN_ID", "")
+            if remote_worker.can_place(effective_run):
+                result = remote_worker.run_placed(
+                    device,
+                    argv,
+                    cwd,
+                    remote_env,
+                    stdin,
+                    timeout=timeout,
+                    on_line=line,
+                    run_id=effective_run,
+                    node=node or label,
+                    try_no=max(1, int(try_no or 1)),
+                    leaf=f"command-{next(COMMAND_LEAVES)}",
+                    merge_stderr=True,
+                    settle_answer=False,
+                )
+            else:
+                result = device_turns.run(device, argv, cwd, remote_env, stdin, timeout=timeout, on_line=line,
+                                          on_mark=mark, leaf=f"command-{next(COMMAND_LEAVES)}", merge_stderr=True)
             return result.returncode, "".join(lines)
         except (device_turns.Lost, subprocess.TimeoutExpired) as error:
             retained = error.output or ""
@@ -720,7 +742,8 @@ def command_loop(run: LoopRun) -> tuple[str, str]:
     output_path = None if adopted_cmd is not None and adopted_cmd.run_id == run.id else run.log_file
     code, text = run_command(argv if run.device.remote else from_loop_folder(argv, loop), work_dir(run), timeout=timeout, env=env,
                              device=run.device, stdin=stdin, output=output_path, on_line=feed_output(run),
-                             role=f"loop:{loop.name}", repo=loop.repo or None, subject=f"{run.id}/{loop.name}")
+                             role=f"loop:{loop.name}", repo=loop.repo or None, subject=f"{run.id}/{loop.name}",
+                             run_id=run.id, node=loop.name)
     lines = [line for line in text.split("\n") if line.strip()]
     found, said = [], []
     for line in lines:

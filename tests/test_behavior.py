@@ -9733,8 +9733,8 @@ class VersionedApiTests(unittest.TestCase):
 
         registry, _ = request("/api/v1/contract")
         operations = registry["operations"]
-        self.assertEqual(len(operations), 197)
-        self.assertEqual(len({op["name"] for op in operations}), 197)
+        self.assertEqual(len(operations), 198)
+        self.assertEqual(len({op["name"] for op in operations}), 198)
         for op in operations:
             with self.subTest(op=op["name"]):
                 contract.validate(op["example"]["input"], op["input"])
@@ -28921,3 +28921,738 @@ class TaskScreenAndActivityTests(unittest.TestCase):
         self.assertEqual(screen["task"]["id"], tid)
         self.assertEqual(len(screen["comments"]), 1)
         self.assertEqual(screen["comments"][0]["body"], "Keep this note once")
+
+
+class DeviceWorkerTests(unittest.TestCase):
+    """End-to-end remote device worker, SSH forward supervisor, remote ask, and reach tests (#911)."""
+
+    def _run_child(self, script: str, *, timeout: int = 25) -> dict:
+        with tempfile.TemporaryDirectory(prefix="a911-", dir=Path("/tmp").resolve()) as tmp:
+            root = Path(tmp)
+            env = api_check.isolated_env(root)
+            env["ARETE_TEST_FAST_SYNC"] = "1"
+            prelude = (
+                f"import json, sys\n"
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
+                f"def emit(data):\n"
+                f"    print('DW_RESULT=' + json.dumps(data, sort_keys=True, default=str), flush=True)\n"
+            )
+            done = subprocess.run(
+                [sys.executable, "-IB", "-c", prelude + script],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            self.assertEqual(
+                done.returncode,
+                0,
+                f"child exited {done.returncode}\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}",
+            )
+            for line in reversed(done.stdout.splitlines()):
+                if line.startswith("DW_RESULT="):
+                    return json.loads(line.removeprefix("DW_RESULT="))
+            self.fail(f"missing DW_RESULT line\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}")
+        raise AssertionError("unreachable")
+
+    _HARNESS = r'''
+import ast
+import hashlib
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from arete import (
+    config,
+    control,
+    device_worker,
+    devices,
+    leases,
+    owner_asks,
+    paths,
+    principals,
+    record,
+    remote_worker,
+    runner,
+    ssh,
+    tailnet,
+    util,
+    worker_listener,
+)
+from arete.store import db as foundation
+from arete.store import devices as device_store
+from arete.store import inbox as inbox_store
+from arete.store import runs as run_store
+from arete.store import tokens as token_store
+
+root = Path.cwd()
+device_home = root / "box"
+device_bin = root / "box-bin"
+host_bin = root / "host-bin"
+ssh_log_file = root / "ssh.log"
+for d in (device_home, device_home / "tmp", device_bin, host_bin):
+    d.mkdir(parents=True, exist_ok=True)
+
+paths.CONFIG_FILE.write_text('max_parallel = 2\n', encoding="utf-8")
+foundation.migrate()
+principals.seed_owner("owner@example.invalid")
+token_store.init_owner()
+
+# Fake python3 on device PATH pointing to test interpreter.
+py3_shim = device_bin / "python3"
+py3_shim.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+py3_shim.chmod(0o755)
+
+# Fake claude on device PATH.
+claude_shim = device_bin / "claude"
+claude_shim.write_text(
+    f"#!{sys.executable}\n"
+    r"""import json, os, subprocess, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+mode = os.environ.get("FAKE_CLAUDE_MODE", "turns")
+turn_delay = float(os.environ.get("FAKE_CLAUDE_DELAY", "0.08"))
+marker_file = os.environ.get("FAKE_CLAUDE_TURN10_MARKER", "")
+ask_dump = os.environ.get("FAKE_CLAUDE_ASK_DUMP", "")
+session_id = "sess-911-demo"
+
+if mode == "ask":
+    mcp_cfg = {}
+    if "--mcp-config" in args:
+        idx = args.index("--mcp-config")
+        if idx + 1 < len(args):
+            mcp_cfg = json.loads(args[idx + 1])
+    entry = (mcp_cfg.get("mcpServers") or {}).get("arete") or {}
+    cmd = [entry.get("command", ""), *(entry.get("args") or [])]
+    child_env = dict(os.environ)
+    child_env.update({str(k): str(v) for k, v in (entry.get("env") or {}).items()})
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=child_env,
+    )
+    def rpc(req):
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+        return json.loads(proc.stdout.readline())
+    init_resp = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+    list_resp = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    call_resp = rpc({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "ask_owner",
+            "arguments": {
+                "questions": [{"header": "Target", "question": "Which target should be used?", "kind": "text"}],
+                "why": "Need owner confirmation for remote target.",
+                "tried": "Checked repo config.",
+            },
+        },
+    })
+    proc.stdin.close()
+    proc.wait(timeout=5)
+    if ask_dump:
+        Path(ask_dump).write_text(json.dumps({
+            "entry": entry,
+            "init": init_resp,
+            "list": list_resp,
+            "call": call_resp,
+        }), encoding="utf-8")
+    print(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "msg-ask-1",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "asked owner"}],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        },
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": "asked owner",
+        "session_id": session_id,
+        "num_turns": 1,
+        "total_cost_usd": 0.01,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }), flush=True)
+    raise SystemExit(0)
+
+for i in range(1, 41):
+    ev = {
+        "type": "assistant",
+        "message": {
+            "id": f"msg-{i:02d}",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": f"turn-{i:02d}"}],
+            "usage": {"input_tokens": 100, "output_tokens": 20},
+        },
+    }
+    print(json.dumps(ev), flush=True)
+    if i == 10 and marker_file:
+        Path(marker_file).write_text("10\n", encoding="utf-8")
+    time.sleep(turn_delay)
+
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "result": "all 40 turns done",
+    "session_id": session_id,
+    "num_turns": 40,
+    "total_cost_usd": 0.42,
+    "usage": {"input_tokens": 4000, "output_tokens": 800},
+}), flush=True)
+""",
+    encoding="utf-8",
+)
+claude_shim.chmod(0o755)
+
+# Fake ssh on host PATH.
+fake_ssh = host_bin / "ssh"
+fake_ssh.write_text(
+    f"#!{sys.executable}\n"
+    f"DEVICE_HOME = {str(device_home)!r}\n"
+    f"DEVICE_BIN = {str(device_bin)!r}\n"
+    f"SSH_LOG = {str(ssh_log_file)!r}\n"
+    r"""import json, os, re, socket, subprocess, sys, threading
+from pathlib import Path
+
+args = sys.argv[1:]
+with open(SSH_LOG, "a", encoding="utf-8") as lf:
+    lf.write(json.dumps(args) + "\n")
+
+is_no_cmd = "-N" in args
+fwd_spec = ""
+for idx, a in enumerate(args):
+    if a == "-R" and idx + 1 < len(args):
+        fwd_spec = args[idx + 1]
+        break
+
+if is_no_cmd and fwd_spec:
+    parts = fwd_spec.split(":")
+    if len(parts) == 3 and parts[0] == "0":
+        # TCP forward: -R 0:127.0.0.1:<port>
+        target_host, target_port = parts[1], int(parts[2])
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(32)
+        allocated = srv.getsockname()[1]
+        sys.stderr.write(f"Allocated port {allocated} for remote forward to {target_host}:{target_port}\n")
+        sys.stderr.flush()
+    else:
+        # Unix socket forward: -R <path>:127.0.0.1:<port>
+        sock_raw, target_host, target_port_s = parts[0], parts[1], parts[2]
+        target_port = int(target_port_s)
+        if sock_raw.startswith("/tmp/"):
+            mapped = Path(DEVICE_HOME) / "tmp" / sock_raw[len("/tmp/"):]
+        else:
+            mapped = Path(sock_raw)
+        mapped.parent.mkdir(parents=True, exist_ok=True)
+        if mapped.exists():
+            sys.stderr.write("Warning: remote port forwarding failed for listen path " + sock_raw + "\n")
+            sys.stderr.flush()
+            raise SystemExit(255)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(mapped))
+        srv.listen(32)
+
+    def relay(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def handle(client):
+        try:
+            upstream = socket.create_connection((target_host, target_port), timeout=5)
+        except OSError:
+            client.close()
+            return
+        t1 = threading.Thread(target=relay, args=(client, upstream), daemon=True)
+        t2 = threading.Thread(target=relay, args=(upstream, client), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        client.close()
+        upstream.close()
+
+    try:
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+    except KeyboardInterrupt:
+        pass
+    raise SystemExit(0)
+
+# Any other call runs its last argument under sh -c in DEVICE_HOME.
+cmd = args[-1]
+mapped_tmp = str(Path(DEVICE_HOME) / "tmp") + "/arete-"
+cmd = cmd.replace("/tmp/arete-", mapped_tmp)
+child_env = dict(os.environ)
+child_env["HOME"] = DEVICE_HOME
+child_env["PATH"] = DEVICE_BIN + ":" + child_env.get("PATH", "")
+proc = subprocess.run(
+    ["sh", "-c", cmd],
+    cwd=DEVICE_HOME,
+    env=child_env,
+    stdin=sys.stdin,
+    stdout=sys.stdout,
+    stderr=sys.stderr,
+    check=False,
+)
+raise SystemExit(proc.returncode)
+""",
+    encoding="utf-8",
+)
+fake_ssh.chmod(0o755)
+os.environ["PATH"] = f"{host_bin}:{os.environ.get('PATH', '')}"
+
+def read_ssh_log():
+    if not ssh_log_file.is_file():
+        return []
+    return [json.loads(line) for line in ssh_log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+'''
+
+    def test_forward_reset_mid_turn(self) -> None:
+        res = self._run_child(
+            self._HARNESS
+            + r'''
+# Guardrail: device_worker.py imports nothing from arete (stdlib only).
+dw_tree = ast.parse(remote_worker.worker_script_bytes().decode("utf-8"))
+for node in ast.walk(dw_tree):
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            assert not alias.name.startswith("arete"), alias.name
+    elif isinstance(node, ast.ImportFrom):
+        assert node.level == 0 and not (node.module or "").startswith("arete"), (node.level, node.module)
+
+box = devices.Device("box", "ssh", host="dev@box.test", dir=str(device_home), reach="socket")
+run_id = "r911-mid"
+with principals.acting(principals.owner()):
+    record.start("session", run_id=run_id, device="box", status="running", pid=os.getpid())
+
+turn10_marker = root / "turn10.marker"
+killed_pid = {"pid": 0}
+
+def killer():
+    deadline = time.monotonic() + 15.0
+    while not turn10_marker.is_file() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert turn10_marker.is_file(), "turn 10 marker never appeared"
+    pid_path = remote_worker.forward_pid_file(run_id)
+    assert pid_path.is_file(), "forward.pid missing"
+    pid = int(pid_path.read_text(encoding="utf-8").strip())
+    killed_pid["pid"] = pid
+    os.kill(pid, signal.SIGKILL)
+
+with mock.patch("socket.getfqdn", return_value="127.0.0.1"):
+    srv, _ = worker_listener.start(port=0, poll_interval=0.01)
+sup = remote_worker.start_supervisor(kill_existing=True, reopen_live=False, poll_interval=0.05)
+killer_th = threading.Thread(target=killer, daemon=True)
+killer_th.start()
+try:
+    result = runner.run(
+        "do 40 turns",
+        str(device_home),
+        model="claude-sonnet-4-6",
+        runner="claude",
+        device=box,
+        trace=(run_id, "agent"),
+        cfg=config.load(),
+        extra_env={"FAKE_CLAUDE_TURN10_MARKER": str(turn10_marker), "FAKE_CLAUDE_DELAY": "0.08"},
+    )
+    killer_th.join(timeout=5.0)
+    # Wait briefly for supervisor to finish release teardown.
+    sup.reconcile_once()
+finally:
+    remote_worker.stop_supervisor(kill_forwards=True)
+    worker_listener.stop(srv)
+
+assert result.ok, f"expected ok result, got: {result}"
+assert result.session.id == "sess-911-demo", result.session
+rec_path = paths.record_dir(run_id) / result.record
+assert rec_path.is_file(), f"missing record {rec_path}"
+norm = list(record.normalized(record.lines(rec_path)))
+texts = [e["text"] for e in norm if e.get("kind") == "message" and e.get("role") == "assistant"]
+expected_texts = [f"turn-{i:02d}" for i in range(1, 41)]
+assert texts == expected_texts, f"got {len(texts)} turns: {texts[:5]}...{texts[-5:]}"
+res_events = [e for e in norm if e.get("kind") == "result"]
+assert res_events and res_events[-1].get("session") == "sess-911-demo", res_events
+
+step_rows = run_store.steps(run_id)
+assert len(step_rows) == 1, step_rows
+assert abs(float(step_rows[0]["cost_usd"]) - 0.42) < 1e-6, step_rows[0]
+assert step_rows[0]["cost_nusd"] == 420_000_000, step_rows[0]
+
+sha = remote_worker.worker_script_sha256()
+worker_file = device_home / ".arete-worker" / "bin" / f"{sha}.py"
+assert worker_file.is_file(), f"worker file missing at {worker_file}"
+assert hashlib.sha256(worker_file.read_bytes()).hexdigest() == sha
+
+calls = read_ssh_log()
+sock_arg = f"/tmp/arete-{run_id}.sock"
+rm_indices = [i for i, a in enumerate(calls) if a and f"rm -f {sock_arg}" in a[-1]]
+fwd_indices = [i for i, a in enumerate(calls) if "-R" in a and any(sock_arg in x for x in a)]
+copy_indices = [i for i, a in enumerate(calls) if a and "cat >" in a[-1] and sha in a[-1]]
+
+assert len(fwd_indices) >= 2, f"expected >=2 -R calls, got {fwd_indices} in {calls}"
+assert len(copy_indices) == 1, f"expected worker copied once, got {copy_indices}"
+# Verify rm -f precedes the second -R call, and ServerAliveInterval=5 precedes ServerAliveInterval=30.
+second_fwd = fwd_indices[1]
+assert any(fwd_indices[0] < r < second_fwd for r in rm_indices), (rm_indices, fwd_indices)
+first_fwd_argv = calls[fwd_indices[0]]
+assert first_fwd_argv.index("ServerAliveInterval=5") < first_fwd_argv.index("ServerAliveInterval=30"), first_fwd_argv
+
+emit({
+    "turns": len(texts),
+    "cost_usd": float(step_rows[0]["cost_usd"]),
+    "session_id": result.session.id,
+    "fwd_calls": len(fwd_indices),
+    "copy_calls": len(copy_indices),
+    "killed_pid": killed_pid["pid"],
+})
+''',
+            timeout=25,
+        )
+        self.assertEqual(res["turns"], 40)
+        self.assertAlmostEqual(res["cost_usd"], 0.42)
+        self.assertEqual(res["session_id"], "sess-911-demo")
+        self.assertGreaterEqual(res["fwd_calls"], 2)
+        self.assertEqual(res["copy_calls"], 1)
+
+    def test_forward_ends_with_its_lease_and_second_serve_replaces_forward(self) -> None:
+        res = self._run_child(
+            self._HARNESS
+            + r'''
+box = devices.Device("box", "ssh", host="dev@box.test", dir=str(device_home), reach="socket")
+clock = [datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)]
+
+def fake_now():
+    return clock[0]
+
+with mock.patch("socket.getfqdn", return_value="127.0.0.1"), mock.patch.object(util, "now", fake_now):
+    srv, _ = worker_listener.start(port=0, poll_interval=0.01)
+    sup = remote_worker.start_supervisor(kill_existing=True, reopen_live=False, poll_interval=60.0)
+    try:
+        # Case 1: Normal release tears down forward and removes socket in one supervisor pass.
+        run1 = "r911-rel"
+        with principals.acting(principals.owner()):
+            record.start("session", run_id=run1, device="box", status="running", pid=os.getpid())
+        with foundation.tx(fenced=False) as c:
+            lid1 = device_store.insert_lease(
+                c,
+                run_id=run1,
+                device="box",
+                device_version="",
+                created=util.iso(),
+                expires=util.iso(fake_now() + timedelta(seconds=leases.TTL_SECONDS)),
+                engine_sha="testsha",
+                schema_version=foundation.LATEST,
+                line_shape="v1",
+            )
+            claim1 = leases.issue_claim_token(c, run1, lid1)
+        sup.ensure_forward(lid1, run1, box)
+        fwd1_pid = int(remote_worker.forward_pid_file(run1).read_text(encoding="utf-8").strip())
+        sock1 = device_home / "tmp" / f"arete-{run1}.sock"
+        assert util.pid_alive(fwd1_pid) and sock1.exists()
+
+        # Release normally and run one supervisor pass.
+        leases.http_release(lid1, 1, run1)
+        sup.reconcile_once()
+        assert not util.pid_alive(fwd1_pid), "forward still alive after normal release"
+        assert not sock1.exists(), "socket still exists after normal release"
+        assert not remote_worker.forward_pid_file(run1).exists()
+
+        # Case 2: Worker is SIGKILLed and test clock passes 120s TTL -> forward & socket gone in one pass.
+        run2 = "r911-ttl"
+        with principals.acting(principals.owner()):
+            record.start("session", run_id=run2, device="box", status="running", pid=os.getpid())
+        run2_row = run_store.run_get(run2)
+        run2_lease = device_store.lease_get(int(run2_row["lease_id"]))
+        placed2 = remote_worker.http_place_step(
+            int(run2_lease["id"]),
+            int(run2_lease["epoch"]),
+            run2,
+            "sleepstep",
+            1,
+            {
+                "argv": ["python3", "-c", "import time; time.sleep(60)"],
+                "cwd": str(device_home),
+                "env": {},
+                "device": "box",
+                "device_spec": {
+                    "name": "box", "kind": "ssh", "host": "dev@box.test",
+                    "dir": str(device_home), "reach": "socket",
+                },
+                "timeout": 120.0,
+            },
+        )
+        lid2 = leases.parse_id(placed2["lease"]["id"])
+        assert lid2 is not None
+        fwd2_pid = int(remote_worker.forward_pid_file(run2).read_text(encoding="utf-8").strip())
+        sock2 = device_home / "tmp" / f"arete-{run2}.sock"
+        # Wait until worker claims the lease and writes pgid in turn folder.
+        deadline = time.monotonic() + 10.0
+        worker_pgid = 0
+        while time.monotonic() < deadline:
+            row2 = device_store.lease_get(lid2)
+            pgids = list((device_home / ".arete" / "turns").rglob("pgid")) if (device_home / ".arete" / "turns").exists() else []
+            if row2 and row2["token_hash"] and pgids:
+                raw_p = pgids[0].read_text(encoding="utf-8").strip()
+                if raw_p.isdigit():
+                    worker_pgid = int(raw_p)
+                    break
+            time.sleep(0.05)
+        assert worker_pgid > 0, "device worker never started child"
+        assert util.pid_alive(fwd2_pid) and sock2.exists()
+
+        # SIGKILL worker and its child process group so heartbeats stop.
+        for p in (worker_pgid,):
+            try:
+                os.killpg(p, signal.SIGKILL)
+            except OSError:
+                pass
+        # Advance test clock past 120s TTL (in 2 steps so lapse doesn't mistake it for sleep/wake).
+        clock[0] = clock[0] + timedelta(seconds=65)
+        prev_t = clock[0]
+        clock[0] = clock[0] + timedelta(seconds=65)
+        lapsed = leases.lapse(prev_tick=prev_t)
+        assert lid2 in lapsed, lapsed
+        sup.reconcile_once()
+        assert not util.pid_alive(fwd2_pid), "forward still alive after TTL lapse"
+        assert not sock2.exists(), "socket still exists after TTL lapse"
+
+        # Case 3: Second serve start while first start's forward still lives kills old and opens one new.
+        run3 = "r911-restart"
+        with principals.acting(principals.owner()):
+            record.start("session", run_id=run3, device="box", status="running", pid=os.getpid())
+        with foundation.tx(fenced=False) as c:
+            lid3 = device_store.insert_lease(
+                c,
+                run_id=run3,
+                device="box",
+                device_version="",
+                created=util.iso(),
+                expires=util.iso(fake_now() + timedelta(seconds=leases.TTL_SECONDS)),
+                engine_sha="testsha",
+                schema_version=foundation.LATEST,
+                line_shape="v1",
+            )
+        sup.ensure_forward(lid3, run3, box)
+        old_pid = int(remote_worker.forward_pid_file(run3).read_text(encoding="utf-8").strip())
+        assert util.pid_alive(old_pid)
+
+        # Simulate first serve exiting without killing its forward, then second serve starting over same state.
+        remote_worker.stop_supervisor(kill_forwards=False)
+        assert util.pid_alive(old_pid), "old forward should still be alive before second serve start"
+
+        sup2 = remote_worker.start_supervisor(kill_existing=True, reopen_live=True, poll_interval=60.0)
+        new_pid = int(remote_worker.forward_pid_file(run3).read_text(encoding="utf-8").strip())
+        assert not util.pid_alive(old_pid), "second serve start must kill first start's forward"
+        assert new_pid != old_pid and util.pid_alive(new_pid), (old_pid, new_pid)
+        active = sup2.active_forward(lid3)
+        assert active is not None and active["pid"] == new_pid and active["alive"] is True, active
+
+        leases.http_release(lid3, 1, run3)
+        sup2.reconcile_once()
+        assert not util.pid_alive(new_pid)
+        assert not (device_home / "tmp" / f"arete-{run3}.sock").exists()
+
+        emit({"old_pid": old_pid, "new_pid": new_pid, "lapsed": lid2})
+    finally:
+        remote_worker.stop_supervisor(kill_forwards=True)
+        worker_listener.stop(srv)
+''',
+            timeout=25,
+        )
+        self.assertNotEqual(res["old_pid"], res["new_pid"])
+
+    def test_remote_ask(self) -> None:
+        res = self._run_child(
+            self._HARNESS
+            + r'''
+box = devices.Device("box", "ssh", host="dev@box.test", dir=str(device_home), reach="socket")
+run_id = "r911-ask"
+with principals.acting(principals.owner()):
+    record.start("session", run_id=run_id, device="box", status="running", pid=os.getpid())
+
+ask_dump = root / "ask-dump.json"
+with mock.patch("socket.getfqdn", return_value="127.0.0.1"):
+    srv, _ = worker_listener.start(port=0, poll_interval=0.01)
+sup = remote_worker.start_supervisor(kill_existing=True, reopen_live=False, poll_interval=0.05)
+try:
+    result = runner.run(
+        "ask a question",
+        str(device_home),
+        model="claude-sonnet-4-6",
+        runner="claude",
+        device=box,
+        trace=(run_id, "agent"),
+        cfg=config.load(),
+        ask_owner=True,
+        extra_env={"FAKE_CLAUDE_MODE": "ask", "FAKE_CLAUDE_ASK_DUMP": str(ask_dump)},
+    )
+    sup.reconcile_once()
+finally:
+    remote_worker.stop_supervisor(kill_forwards=True)
+    worker_listener.stop(srv)
+
+assert result.ok, result
+assert ask_dump.is_file(), "fake claude did not record mcp ask interaction"
+dumped = json.loads(ask_dump.read_text(encoding="utf-8"))
+entry = dumped["entry"]
+sha = remote_worker.worker_script_sha256()
+expected_worker_file = str(device_home / ".arete-worker" / "bin" / f"{sha}.py")
+assert entry["command"] == "python3", entry
+assert entry["args"] == [expected_worker_file, "mcp-ask"], entry
+
+env_map = entry.get("env") or {}
+ask_token = env_map.get("ARETE_ASK_TOKEN", "")
+assert ask_token.startswith("ar_"), env_map
+assert env_map.get("ARETE_WORKER_URL", "").startswith("unix:"), env_map
+assert "ARETE_LEASE_TOKEN" not in env_map and "X-Arete-Lease" not in env_map
+assert not any(
+    isinstance(v, str) and "_L" in v and v.startswith("ar_") for v in env_map.values()
+), f"lease token leaked into mcp env: {env_map}"
+
+# tools/list returned owner_asks.SCHEMA.
+tools_list = (dumped["list"].get("result") or {}).get("tools") or []
+assert len(tools_list) == 1 and tools_list[0]["name"] == owner_asks.TOOL, tools_list
+assert tools_list[0]["inputSchema"] == owner_asks.SCHEMA, tools_list[0]["inputSchema"]
+
+# tools/call returned item_id and instance holds one open inbox item for this run and step.
+call_res = dumped["call"].get("result") or {}
+assert call_res.get("isError") is False, call_res
+item_id = call_res.get("item_id") or ""
+assert item_id, call_res
+
+open_items = [it for it in inbox_store.list_items(state="open") if it.get("run_id") == run_id]
+assert len(open_items) == 1, open_items
+assert open_items[0]["id"] == item_id, (open_items[0], item_id)
+assert open_items[0]["subject"].startswith("ask:"), open_items[0]
+assert (open_items[0].get("detail") or {}).get("step") == "agent", open_items[0]
+
+emit({"item_id": item_id, "worker_file": entry["args"][0]})
+''',
+            timeout=25,
+        )
+        self.assertTrue(res["item_id"])
+
+    def test_owner_device_tailnet_reach_and_tcp_fallback(self) -> None:
+        res = self._run_child(
+            self._HARNESS
+            + r'''
+# Verify default reach per kind.
+assert devices.Device("p", "proxmox", host="pve", template="100").effective_reach == "socket"
+assert devices.Device("e", "exe", host="exe.dev").effective_reach == "socket"
+assert devices.Device("s", "ssh", host="dev@mac.test").effective_reach == "tailnet"
+assert devices.Device("s2", "ssh", host="dev@mac.test", reach="socket").effective_reach == "socket"
+assert devices.Device("e2", "exe", host="exe.dev", reach="tcp").effective_reach == "tcp"
+
+# Owner device with reach="tailnet": gets ARETE_WORKER_URL=https://<server host name>:8797 and NO -R call.
+owner_box = devices.Device("owner-box", "ssh", host="dev@owner.test", dir=str(device_home), reach="tailnet")
+run_id = "r911-tailnet"
+with principals.acting(principals.owner()):
+    record.start("session", run_id=run_id, device="owner-box", status="running", pid=os.getpid())
+run_row = run_store.run_get(run_id)
+run_lease = device_store.lease_get(int(run_row["lease_id"]))
+fake_node = tailnet.Node(
+    ("100.64.0.9",),
+    frozenset({"100.64.0.9", "macbook.tailnet.ts.net", "macbook"}),
+    "macbook.tailnet.ts.net",
+)
+
+with (
+    mock.patch("socket.getfqdn", return_value="127.0.0.1"),
+    mock.patch.object(tailnet, "this_node", return_value=fake_node),
+):
+    srv, _ = worker_listener.start(port=0, poll_interval=0.01)
+    sup = remote_worker.start_supervisor(kill_existing=True, reopen_live=False, poll_interval=60.0)
+    try:
+        placed = remote_worker.http_place_step(
+            int(run_lease["id"]),
+            int(run_lease["epoch"]),
+            run_id,
+            "agent",
+            1,
+            {
+                "argv": ["claude", "-p"],
+                "cwd": str(device_home),
+                "env": {},
+                "device": "owner-box",
+                "device_spec": {
+                    "name": "owner-box", "kind": "ssh", "host": "dev@owner.test",
+                    "dir": str(device_home), "reach": "tailnet",
+                },
+            },
+        )
+        attempt_lid = leases.parse_id(placed["lease"]["id"])
+        assert placed["worker_url"] == "https://macbook.tailnet.ts.net:8797", placed
+
+        calls = read_ssh_log()
+        assert not any("-R" in a for a in calls), f"unexpected -R call for tailnet device: {calls}"
+        start_calls = [a[-1] for a in calls if a and " run" in a[-1] and "ARETE_WORKER_URL=" in a[-1]]
+        assert len(start_calls) == 1, calls
+        assert "ARETE_WORKER_URL=https://macbook.tailnet.ts.net:8797" in start_calls[0], start_calls[0]
+        if attempt_lid is not None:
+            leases.http_revoke(attempt_lid, reason="test cleanup")
+
+        # Also test tcp fallback reach="tcp": opens -R 0:127.0.0.1:<port> and parses Allocated port N.
+        tcp_box = devices.Device("exe-tcp", "ssh", host="dev@exe.test", dir=str(device_home), reach="tcp")
+        run_tcp = "r911-tcp"
+        with principals.acting(principals.owner()):
+            record.start("session", run_id=run_tcp, device="exe-tcp", status="running", pid=os.getpid())
+        with foundation.tx(fenced=False) as c:
+            lid_tcp = device_store.insert_lease(
+                c,
+                run_id=run_tcp,
+                device="exe-tcp",
+                device_version="",
+                created=util.iso(),
+                expires=util.iso(util.now() + timedelta(seconds=leases.TTL_SECONDS)),
+                engine_sha="testsha",
+                schema_version=foundation.LATEST,
+                line_shape="v1",
+            )
+        tcp_url = sup.ensure_forward(lid_tcp, run_tcp, tcp_box)
+        assert tcp_url.startswith("http://127.0.0.1:"), tcp_url
+        leases.http_release(lid_tcp, 1, run_tcp)
+        sup.reconcile_once()
+
+        emit({"tailnet_url": placed["worker_url"], "tcp_url": tcp_url})
+    finally:
+        remote_worker.stop_supervisor(kill_forwards=True)
+        worker_listener.stop(srv)
+''',
+            timeout=25,
+        )
+        self.assertEqual(res["tailnet_url"], "https://macbook.tailnet.ts.net:8797")
+        self.assertTrue(res["tcp_url"].startswith("http://127.0.0.1:"))

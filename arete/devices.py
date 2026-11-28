@@ -87,6 +87,9 @@ def parse_device(name: str, d: dict) -> Device:
     egress = str(d.get("egress") or "")
     if kind == "exe" and egress and egress not in EXE_EGRESS:
         raise DeviceError(f"device {name}: egress '{egress}' is not one of {', '.join(EXE_EGRESS)}")
+    reach = str(d.get("reach") or "")
+    if reach and reach not in ssh.REACHES:
+        raise DeviceError(f"device {name}: reach '{reach}' is not one of {', '.join(ssh.REACHES)}")
     port_raw = d.get("port")
     if isinstance(port_raw, bool):
         raise DeviceError(f"device {name}: port must be an integer")
@@ -105,6 +108,7 @@ def parse_device(name: str, d: dict) -> Device:
         keep=bool(d.get("keep", False)),
         exe_sandbox=kind == "exe",
         note=str(d.get("note", "")),
+        reach=reach,
     )
 
 
@@ -684,7 +688,7 @@ def create_sandbox(sandbox: exedev.Sandbox, active: leases.ActiveLease, log) -> 
         _close_for_create_error(sandbox, active, e, log, fenced=fenced)
         raise
     return replace(d, name=f"{d.name} sandbox", kind="ssh", host=created.get("ssh_dest") or f"{name}{ssh.EXE_VM_DOMAIN}",
-                   port=None)
+                   port=None, reach=d.effective_reach)
 
 
 @contextmanager
