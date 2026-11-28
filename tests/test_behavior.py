@@ -28170,6 +28170,9 @@ worker_code = r'''
 import sys, time
 from pathlib import Path
 from arete import heartbeat, util
+from arete.store import db as foundation
+
+foundation.mark_writer(True)
 
 real_read_json = util.read_json
 def slow_read_json(*a, **kw):
@@ -28279,12 +28282,18 @@ with mock.patch.multiple(
         assert source_store.cursor("triage-owner-sample", connect=lambda: db.reader()) is not None
         assert source_store.cursor("triage:owner/sample", connect=lambda: db.reader()) is None
 
-    # With a running older process (schema_version < SOURCES_CUTOVER_SCHEMA), legacy files MUST stay
+    # With a running older process (schema_version < SOURCES_CUTOVER_SCHEMA) holding a live lease,
+    # legacy files MUST stay
     with db.tx() as c:
+        old_lease = int(c.execute(
+            "INSERT INTO leases (run_id, device, created, expires, schema_version) "
+            "VALUES ('old-live-1', 'local', '2026-11-28T00:00:00Z', '2099-01-01T00:00:00Z', ?)",
+            (db.SOURCES_CUTOVER_SCHEMA - 1,),
+        ).lastrowid)
         c.execute(
-            "INSERT INTO runs (id, kind, repo, issue_key, status, started, pid, schema_version, version) "
-            "VALUES ('old-live-1', 'miner', 'sample', '', 'running', '2026-11-28T00:00:00Z', ?, ?, 1)",
-            (os.getpid(), db.SOURCES_CUTOVER_SCHEMA - 1),
+            "INSERT INTO runs (id, kind, repo, issue_key, status, started, pid, lease_id, schema_version, version) "
+            "VALUES ('old-live-1', 'miner', 'sample', '', 'running', '2026-11-28T00:00:00Z', ?, ?, ?, 1)",
+            (os.getpid(), old_lease, db.SOURCES_CUTOVER_SCHEMA - 1),
         )
     with (
         mock.patch.object(util, "online", return_value=True),
@@ -28297,6 +28306,7 @@ with mock.patch.multiple(
 
     # Once older process settles, heartbeat.run() deletes all four legacy JSON files
     with db.tx() as c:
+        c.execute("UPDATE leases SET released = '2026-11-28T00:01:00Z', outcome = 'released' WHERE id = ?", (old_lease,))
         c.execute("UPDATE runs SET status = 'done', finished = '2026-11-28T00:01:00Z' WHERE id = 'old-live-1'")
     with (
         mock.patch.object(util, "online", return_value=True),
