@@ -50,6 +50,7 @@ const STUB_ISSUES = {
 
 const sectionRenderers = new Map();
 const healthBlocks = new Map();
+let queueCreateHandler = null;
 
 export function registerSettingsSection(id, renderer) {
   sectionRenderers.set(id, renderer);
@@ -57,6 +58,10 @@ export function registerSettingsSection(id, renderer) {
 
 export function registerHealthBlock(id, renderer) {
   healthBlocks.set(id, renderer);
+}
+
+export function registerSettingsQueueCreate(handler) {
+  queueCreateHandler = typeof handler === "function" ? handler : null;
 }
 
 export function resolveSection(raw) {
@@ -344,13 +349,19 @@ export class SettingsQueue extends Component {
     });
     const [activeId] = resolveSection(this.props.route?.path?.[0]);
     selectItem("settings-sections", activeId);
-    if (this.base) syncList(this.base);
+    if (this.base) {
+      this.base.uiCreate = () => queueCreateHandler?.({ inList: true, fromKey: true });
+      syncList(this.base);
+    }
   }
   componentDidUpdate(prevProps) {
     const [prevId] = resolveSection(prevProps.route?.path?.[0]);
     const [nextId] = resolveSection(this.props.route?.path?.[0]);
     if (prevId !== nextId) selectItem("settings-sections", nextId);
-    if (this.base) syncList(this.base);
+    if (this.base) {
+      this.base.uiCreate = () => queueCreateHandler?.({ inList: true, fromKey: true });
+      syncList(this.base);
+    }
   }
   componentWillUnmount() {
     this.unsubList?.();

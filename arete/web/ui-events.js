@@ -13,7 +13,9 @@ const kinds = new Set(["run.started", "run.changed", "run.ended", "step.started"
   "intake.created", "intake.extracted", "intake.changed",
   "inbox.raised", "inbox.resolved", "inbox.snoozed", "inbox.shelved", "inbox.woken", "inbox.changed",
   "source.polled", "source.failed", "source.changed", "source.degraded", "device.changed",
-  "draft.changed", "config.prompt.changed"]);
+  "draft.changed", "config.prompt.changed", "config.adw.changed", "config.connector.changed",
+  "config.device.changed", "config.source.changed", "config.rule.changed", "config.target.changed",
+  "config.attention.changed", "config.step_settings.changed", "config.loop.changed"]);
 
 function taskSubjectMatches(subject, id) {
   return subject === `task:${id}` || (/^T-\d+$/i.test(id) && subject === `task:${id.slice(2)}`);

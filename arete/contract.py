@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 46
+MINOR = 47
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -670,6 +670,7 @@ for _name, _shape in RESOURCE.items():
     _selectors = {"run": STRING} if _name == "step" else {}
     _list_inputs = (
         obj({"view": STRING}, []) if _name == "task"
+        else obj({"task": STRING}, []) if _name == "run"
         else obj({"project": STRING, "include_archived": {**BOOLEAN, "default": False}}, []) if _name == "line"
         else obj({"project": STRING}, []) if _name == "view"
         else obj(_selectors, list(_selectors))

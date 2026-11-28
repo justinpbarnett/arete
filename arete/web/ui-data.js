@@ -185,7 +185,55 @@ export function intake(id = "") {
     hash: (item = "") => item ? `#intake/${encodeURIComponent(item)}` : "#intake",
   };
 }
-export function outbox() { return { title: "Outbox", subtitle: "Drafts and deliveries waiting for review", queue: "Delivery queue", focus: "Review" }; }
+export function taskRuns(id = "") {
+  const slug = String(id ?? "").trim();
+  return {
+    list: slug ? `/api/v1/runs?${new URLSearchParams({ task: slug })}` : "/api/v1/runs",
+    detail: (runId) => `/api/v1/runs/${encodeURIComponent(runId)}`,
+    steps: (runId) => `/api/v1/runs/${encodeURIComponent(runId)}/steps`,
+    hash: (runId) => runHash(runId),
+  };
+}
+export function taskOutbox(id = "") {
+  const slug = String(id ?? "").trim();
+  return {
+    list: slug ? `/api/v1/outbox?${new URLSearchParams({ task: slug })}` : "/api/v1/outbox",
+    item: (itemId) => `/api/v1/outbox/${encodeURIComponent(itemId)}`,
+    hash: (itemId) => outboxHash(itemId),
+  };
+}
+export function outbox(id = "") {
+  const raw = id && typeof id === "object" ? (id.path?.[0] ?? "") : String(id ?? "");
+  const slug = raw.trim();
+  const base = (item = slug) => `/api/v1/outbox/${encodeURIComponent(item)}`;
+  return {
+    title: "Outbox",
+    subtitle: "Drafts and deliveries waiting for review",
+    queue: "Delivery queue",
+    focus: "Review",
+    list: "/api/v1/outbox",
+    listByState: (state) => `/api/v1/outbox?${new URLSearchParams({ state })}`,
+    listByTask: (taskId) => `/api/v1/outbox?${new URLSearchParams({ task: taskId })}`,
+    item: base,
+    detail: slug ? base(slug) : "/api/v1/outbox",
+    preview: (item = slug) => `${base(item)}/preview`,
+    edit: base,
+    open: (item = slug) => `${base(item)}/open`,
+    approve: (item = slug) => `${base(item)}/approve`,
+    hold: (item = slug) => `${base(item)}/hold`,
+    release: (item = slug) => `${base(item)}/release`,
+    discard: (item = slug) => `${base(item)}/discard`,
+    reject: (item = slug) => `${base(item)}/reject`,
+    undo: (item = slug) => `${base(item)}/undo`,
+    retry: (item = slug) => `${base(item)}/retry`,
+    history: (item = slug) => `${base(item)}/history`,
+    targets: "/api/v1/config/target",
+    target: (name) => `/api/v1/config/target/${encodeURIComponent(name)}`,
+    targetDraft: (name) => `/api/v1/config/target/${encodeURIComponent(name)}/draft`,
+    rules: "/api/v1/config/rule",
+    hash: (item = "") => item ? `#outbox/${encodeURIComponent(item)}` : "#outbox",
+  };
+}
 export function prompts() {
   const promptBase = (name) => `/api/v1/config/prompt/${encodeURIComponent(name)}`;
   return {

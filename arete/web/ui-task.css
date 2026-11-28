@@ -135,6 +135,30 @@
 .task-composer-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .task-composer-hint { font-size: var(--text-micro); font-family: var(--font-data); }
 
+.task-runs-wrap,
+.task-outbox-wrap { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.task-tab-header { border: 1px solid var(--rule); border-bottom-color: var(--rule-strong); }
+.task-run-filter-pills { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.task-pill { height: 20px; padding: 0 6px; display: inline-flex; align-items: center; gap: 5px; background: transparent; border: 1px solid var(--rule); color: var(--muted); font-size: var(--text-micro); cursor: pointer; white-space: nowrap; }
+.task-pill:hover { background: var(--panel); color: var(--ink); border-color: var(--rule-strong); }
+.task-pill.on { background: var(--selected); color: var(--ink); border-color: var(--rule-strong); }
+.task-runs-list { min-width: 0; }
+.task-run-row { height: var(--row); min-height: var(--row); display: flex; align-items: center; gap: 10px; padding: 0 10px; border-bottom: 1px solid var(--rule); font-size: var(--text-s); color: var(--ink-2); white-space: nowrap; overflow: hidden; cursor: pointer; }
+.task-run-row:last-child { border-bottom: 0; }
+.task-run-row:hover { background: var(--raised); color: var(--ink); }
+.task-run-row[data-cursor] { background: var(--selected); color: var(--ink); box-shadow: inset 2px 0 0 var(--ink-2); }
+.task-run-id { flex: none; color: var(--ink); }
+.task-run-ticks { flex: none; }
+.task-run-meta { flex: 1; min-width: 0; color: var(--ink-2); font-size: var(--text-micro); }
+.task-run-stat { flex: none; font-size: var(--text-micro); }
+.task-run-empty { padding: 8px 10px; }
+.task-runs-pointer { font-size: var(--text-s); margin: 0; }
+
+.task-outbox-list { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.task-outbox-card { border: 1px solid var(--rule); padding: 12px; background: var(--panel); min-width: 0; }
+.task-outbox-card[data-cursor] { border-color: var(--rule-strong); box-shadow: inset 2px 0 0 var(--accent); }
+.task-outbox-empty { display: flex; flex-direction: column; gap: 6px; }
+
 @media (width < 1400px) {
   [data-screen="task"] .pane-grid { grid-template-columns: 240px minmax(0, 1fr); }
   .task-focus-layout { grid-template-columns: minmax(0, 1fr); }

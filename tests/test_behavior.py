@@ -26832,6 +26832,468 @@ class SettingsTableAndCredentialsTests(unittest.TestCase):
                         self.assertNotIn(typed_secret.encode(), served[asset][0])
 
 
+class SettingsTablesRulesAndPickerTests(unittest.TestCase):
+    def test_settings_tables_and_rules_assets_served_and_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        tables_path = web / "ui-settings-tables.js"
+        rules_path = web / "ui-settings-rules.js"
+        frame_path = web / "ui-settings-frame.js"
+        boot_path = web / "ui-boot.js"
+        html_path = web / "ui.html"
+        tables_text = tables_path.read_text(encoding="utf-8")
+        rules_text = rules_path.read_text(encoding="utf-8")
+        frame_text = frame_path.read_text(encoding="utf-8")
+        boot_text = boot_path.read_text(encoding="utf-8")
+        html_text = html_path.read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        self.assertIn("/ui-settings-tables.js", served)
+        self.assertIn("/ui-settings-rules.js", served)
+        self.assertEqual(served["/ui-settings-tables.js"][0], tables_path.read_bytes())
+        self.assertEqual(served["/ui-settings-rules.js"][0], rules_path.read_bytes())
+        self.assertIn("/ui-settings-tables.js", html_text)
+        self.assertIn("/ui-settings-rules.js", html_text)
+        self.assertIn("./ui-settings-tables.js", boot_text)
+        self.assertIn("./ui-settings-rules.js", boot_text)
+        for needle in ("/api/v1/settings", "/api/v1/devices", "/api/v1/lines", "/api/v1/sources", "base_version"):
+            self.assertIn(needle, tables_text)
+        for needle in ("/api/v1/config/attention", "/api/v1/config/rule", "/api/v1/config/target"):
+            self.assertIn(needle, rules_text)
+        for forbidden in ("style=", "innerHTML", "localStorage", "console.log"):
+            self.assertNotIn(forbidden, tables_text)
+            self.assertNotIn(forbidden, rules_text)
+        for forbidden in ("ui-settings-tables.js", "ui-settings-credentials.js"):
+            self.assertNotIn(forbidden, frame_text)
+
+    def test_settings_tables_models_lines_devices_sources_and_connectors_behavior(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import {
+              parseToml, encodeToml, buildConnectorRows, buildConnectorToml, validateConnectorInput,
+              buildDeviceRows, probeDevice, buildModelRows, buildRolePatch, cloneRoleOverrides,
+              clearRoleOverrideWithUndo, buildLineRows, createLineItem, updateLineItem, deleteLineWithUndo,
+              buildSourceRows, sourceHealth, saveConfigItem,
+            } from "./arete/web/ui-settings-tables.js";
+            import { createSettingsTable, runTableRemove } from "./arete/web/ui-settings-frame.js";
+            import { undo } from "./arete/web/ui-undo.js";
+
+            const parsed = parseToml('domain = "intake"\\nenabled = true\\nsources = ["slack", "email"]\\n[defaults]\\nproject = "arete"\\npriority = 2\\n');
+            assert.equal(parsed.domain, "intake");
+            assert.equal(parsed.enabled, true);
+            assert.deepEqual(parsed.sources, ["slack", "email"]);
+            assert.equal(parsed.defaults.project, "arete");
+            assert.equal(parsed.defaults.priority, 2);
+            const reencoded = parseToml(encodeToml(parsed));
+            assert.deepEqual(reencoded, parsed);
+
+            assert.notEqual(validateConnectorInput({ id: "gh-work", service: "github", secretRef: "ghp_raw_secret" }), "");
+            assert.equal(validateConnectorInput({ id: "gh-work", service: "github", secretRef: "secret:global/GITHUB_TOKEN" }), "");
+            const connToml = buildConnectorToml({ id: "gh-work", service: "github", account: "github:work", secretRef: "secret:global/GITHUB_TOKEN" });
+            const connParsed = parseToml(connToml);
+            assert.equal(connParsed.schema, 1);
+            assert.equal(connParsed.service, "github");
+            assert.equal(connParsed.secrets.api_token, "secret:global/GITHUB_TOKEN");
+
+            const connRows = buildConnectorRows([
+              { id: "github", name: "GitHub", service: "github", driver: "github", status: "connected", usable: true, enabled: true, protected: true, level: "engine", version: 0, account: "github:main", sources: ["gh-main"], source_count: 1, targets: ["github"], options: {}, secrets: {}, problems: [], account_status: { secret_name: "GITHUB_TOKEN", status: "ok" } },
+              { id: "jira-work", name: "Jira Work", service: "jira", driver: "jira", status: "missing_credential", usable: false, enabled: true, protected: false, level: "config", version: 2, account: "jira:work", sources: ["jira-a", "jira-b"], source_count: 2, targets: [], options: {}, secrets: {}, problems: ["missing secret"], account_status: { secret_name: "JIRA_API_TOKEN", status: "missing" } },
+            ]);
+            assert.equal(connRows[0].removable, false);
+            assert.equal(connRows[0].sourcesText, "gh-main");
+            assert.equal(connRows[1].removable, true);
+            assert.equal(connRows[1].rowClass, "set-row-ny");
+            assert.equal(connRows[1].sourceCount, 2);
+            assert.equal(connRows[1].credentialLabel, "JIRA_API_TOKEN");
+
+            const devRows = buildDeviceRows([
+              { id: "local", kind: "local", status: "up", spec: "M4", tools: ["claude"], leases: [{ id: 1 }], last_probe: { ok: true, at: "2026-11-28T10:00:00Z" }, note: "host", version: "device/local@aaa" },
+              { id: "pve-box", kind: "ssh", status: "stopped", spec: "8vCPU", tools: [], leases: [], last_probe: null, note: "remote", version: "device/pve-box@bbb" },
+            ], [{ name: "local", level: "engine", version: 0 }, { name: "pve-box", level: "config", version: 3 }]);
+            assert.equal(devRows[0].removable, false);
+            assert.equal(devRows[0].stateLabel, "up");
+            assert.equal(devRows[0].runCount, 1);
+            assert.equal(devRows[1].removable, true);
+            assert.equal(devRows[1].configVersion, 3);
+
+            const srcRows = buildSourceRows([
+              { id: "gh", kind: "github", enabled: true, every: "5m", error_streak: 0, polled: "2026-11-28T10:00:00Z", line: "arete", why: "issues" },
+              { id: "jira", kind: "jira", enabled: true, every: "10m", error_streak: 2, polled: "2026-11-28T10:00:00Z", line: "client", why: "tickets" },
+            ], [{ name: "gh", level: "config", version: 1 }]);
+            assert.equal(sourceHealth(srcRows[0]), "ok");
+            assert.equal(srcRows[0].rowClass, "");
+            assert.equal(sourceHealth(srcRows[1]), "degraded");
+            assert.equal(srcRows[1].rowClass, "set-row-warn");
+
+            const settingsPayload = {
+              version: 7,
+              values: {
+                max_parallel: 4,
+                parallel_max: 8,
+                aliases: ["opus", "sonnet", "haiku"],
+                roles: [
+                  { role: "build", runner: "claude", model: "sonnet", effort: "high", level: "config", overrides: { models: { build: "" }, steps: { implement: { model: "sonnet", effort: "high" } } } },
+                  { role: "review", runner: "codex", model: "gpt-5", effort: null, level: null, overrides: { models: {}, steps: { review: {} } } },
+                  { role: "plan", runner: "claude", model: "opus", effort: "medium", level: "engine", overrides: { models: {}, steps: {} } },
+                ],
+              },
+            };
+            const modelRows = buildModelRows(settingsPayload);
+            assert.deepEqual(modelRows.map((r) => r.role), ["build", "review", "plan"]);
+            assert.equal(modelRows[0].hasOverride, true);
+            assert.equal(modelRows[1].levelText, "null");
+            assert.equal(modelRows[1].sourceLabel, "inherited");
+            assert.deepEqual(cloneRoleOverrides(modelRows[0].overrides), { models: { build: "" }, steps: { implement: { model: "sonnet", effort: "high" } } });
+            assert.deepEqual(cloneRoleOverrides(modelRows[1].overrides), { models: {}, steps: { review: {} } });
+            assert.deepEqual(cloneRoleOverrides(modelRows[2].overrides), { models: {}, steps: {} });
+            const patch = buildRolePatch(modelRows[0], { model: "opus", level: "ignored" });
+            assert.deepEqual(patch, { role: "build", model: "opus" });
+            assert.equal(Object.hasOwn(patch, "level"), false);
+
+            const requests = [];
+            let settingsVersion = 7;
+            let staleUndo = false;
+            globalThis.fetch = async (url, init) => {
+              const req = { url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null };
+              requests.push(req);
+              if (url === "/api/v1/settings" && init.method === "PATCH") {
+                if (staleUndo || req.body.base_version !== settingsVersion) {
+                  return Response.json({ code: "version_conflict", error: "stale settings", current: { version: settingsVersion + 5 } }, { status: 409 });
+                }
+                settingsVersion += 1;
+                return Response.json({ settings: { ...settingsPayload, version: settingsVersion } });
+              }
+              if (url === "/api/v1/devices/pve-box/probe" && init.method === "POST") {
+                return Response.json({ device: { id: "pve-box", status: "up", last_probe: { ok: true, at: "2026-11-28T12:00:00Z" } }, probe: { ok: true } });
+              }
+              if (url === "/api/v1/lines" && init.method === "POST") {
+                return Response.json({ data: { id: req.body.id, version: 1, concurrency: req.body.concurrency }, ver: 1 });
+              }
+              if (url === "/api/v1/lines/ops" && init.method === "PATCH") {
+                return Response.json({ data: { id: "ops", version: 2, concurrency: req.body.concurrency }, ver: 2 });
+              }
+              if (url === "/api/v1/lines/ops" && init.method === "DELETE") {
+                return Response.json({ data: { id: "ops", archived: true, version: 3 }, ver: 3, pre_removal_seq: 42 });
+              }
+              if (url === "/api/v1/lines/ops/restore" && init.method === "POST") {
+                return Response.json({ data: { id: "ops", archived: false, version: 4 }, ver: 4 });
+              }
+              if (url === "/api/v1/lines/busy" && init.method === "DELETE") {
+                return Response.json({ code: "line_in_use", error: "Line busy is in use", blockers: [{ kind: "last_pipeline_line", detail: "last active pipeline line" }] }, { status: 409 });
+              }
+              if (url === "/api/v1/config/connector/gh-work/draft" && init.method === "PUT") {
+                return Response.json({ draft: { id: "D-1", state: "valid", base_version: "0" }, report: { ok: true, stages: [] } });
+              }
+              if (url === "/api/v1/config/connector/gh-work/activate" && init.method === "POST") {
+                return Response.json({ version: 1 });
+              }
+              return Response.json({ error: "unexpected" }, { status: 404 });
+            };
+
+            const probeRes = await probeDevice("pve-box");
+            assert.equal(probeRes.probe.ok, true);
+
+            const modelTable = createSettingsTable({ rows: modelRows });
+            const cleared = await runTableRemove(modelTable, modelRows[0], "", {
+              noun: "route",
+              onRemove: async (row) => clearRoleOverrideWithUndo(row, settingsVersion),
+            });
+            assert.equal(cleared.ok, true);
+            const clearReq = requests.at(-1);
+            assert.equal(clearReq.url, "/api/v1/settings");
+            assert.equal(clearReq.body.base_version, 7);
+            assert.deepEqual(clearReq.body.values.roles, [{ role: "build", runner: null, model: null, effort: null }]);
+
+            await undo();
+            const undoReq = requests.at(-1);
+            assert.equal(undoReq.url, "/api/v1/settings");
+            assert.equal(undoReq.body.base_version, 8);
+            assert.notEqual(undoReq.headers.get("Idempotency-Key"), clearReq.headers.get("Idempotency-Key"));
+            assert.deepEqual(undoReq.body.values.roles, [{
+              role: "build",
+              restore: { models: { build: "" }, steps: { implement: { model: "sonnet", effort: "high" } } },
+            }]);
+
+            await createLineItem({ id: "ops", repo: "arete", kind: "pipeline", concurrency: "2" }, "arete");
+            assert.equal(requests.at(-1).url, "/api/v1/lines");
+            await updateLineItem("ops", { concurrency: 3 }, 1);
+            assert.equal(requests.at(-1).url, "/api/v1/lines/ops");
+            assert.equal(requests.at(-1).body.base_version, 1);
+
+            let liveLines = buildLineRows([
+              { id: "ops", project: "arete", repo: "arete", kind: "pipeline", concurrency: 3, priority: 1, paused: false, archived: false, version: 2 },
+              { id: "busy", project: "arete", repo: "arete", kind: "pipeline", concurrency: 1, priority: 2, paused: false, archived: false, version: 1 },
+            ]);
+            const lineTable = createSettingsTable({ rows: liveLines });
+            const rmLine = await runTableRemove(lineTable, liveLines[0], "", {
+              noun: "line",
+              onRemove: async (row) => deleteLineWithUndo(row, {
+                onOptimisticRemove: (id) => { liveLines = liveLines.filter((l) => l.id !== id); },
+                onRestoreOptimistic: (r) => { liveLines = [...liveLines, r]; },
+              }),
+            });
+            assert.equal(rmLine.ok, true);
+            assert.equal(liveLines.length, 1);
+            const delLineReq = requests.at(-1);
+            assert.equal(delLineReq.url, "/api/v1/lines/ops");
+            assert.equal(delLineReq.method, "DELETE");
+            assert.equal(delLineReq.body.base_version, 2);
+
+            await undo();
+            const restoreLineReq = requests.at(-1);
+            assert.equal(restoreLineReq.url, "/api/v1/lines/ops/restore");
+            assert.equal(restoreLineReq.body.seq, 42);
+            assert.equal(restoreLineReq.body.base_version, 3);
+            assert.notEqual(restoreLineReq.headers.get("Idempotency-Key"), delLineReq.headers.get("Idempotency-Key"));
+
+            const blockedLine = await runTableRemove(lineTable, liveLines[0], "", {
+              noun: "line",
+              onRemove: async (row) => deleteLineWithUndo(row, {
+                onOptimisticRemove: (id) => { liveLines = liveLines.filter((l) => l.id !== id); },
+                onRestoreOptimistic: (r) => { liveLines = [...liveLines, r]; },
+              }),
+            });
+            assert.equal(blockedLine.ok, false);
+            assert.equal(liveLines.some((l) => l.id === "busy"), true);
+            assert.match(blockedLine.error.message, /last active pipeline line/);
+
+            await saveConfigItem("connector", "gh-work", connToml, { why: "create" });
+            assert.equal(requests.at(-2).url, "/api/v1/config/connector/gh-work/draft");
+            assert.equal(requests.at(-1).url, "/api/v1/config/connector/gh-work/activate");
+        """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_settings_rules_attention_and_create_six_picker_behavior(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import "./arete/web/ui-settings-credentials.js";
+            import "./arete/web/ui-settings-tables.js";
+            import {
+              SETTINGS_CREATE_ITEMS, SETTINGS_CREATE_PROMPT, openSettingsCreatePicker,
+              buildOutboxRuleRows, buildOutboxRuleToml, validateOutboxRuleInput,
+              buildIntakeRuleRows, buildIntakeRuleToml, validateIntakeRuleInput,
+              buildAttentionRows, buildAttentionToml, validateAttentionInput,
+            } from "./arete/web/ui-settings-rules.js";
+            import { parseToml } from "./arete/web/ui-settings-tables.js";
+            import { getSettingsForm, openSettingsCreate } from "./arete/web/ui-settings-frame.js";
+            import { palette, paletteKey, pickerModes, closePalette } from "./arete/web/ui-palette.js";
+            import { pane } from "./arete/web/ui-keys.js";
+
+            const ruleDetails = [
+              { name: "github-own", level: "engine", version: 0, parsed: { domain: "outbox", target: "github", audience: "self", drafter: "non-person", action: "approve" } },
+              { name: "slack-labels", level: "config", version: 2, parsed: { domain: "outbox", target: "github", kinds: ["label"], audience: "team", drafter: "agent", action: "draft" } },
+              { name: "slack-intake", level: "config", version: 1, parsed: { domain: "intake", sources: ["slack"], match: { title_contains: "urgent" }, defaults: { project: "arete", action: "create" }, priority: 10 } },
+            ];
+            const targets = [
+              { name: "github", parsed: { connector: "github", kinds: ["issue", "comment", "label"], audience: "self", posts_as: "gh", send_window: 60 } },
+            ];
+            const outboxRows = buildOutboxRuleRows(ruleDetails, targets);
+            const intakeRows = buildIntakeRuleRows(ruleDetails);
+            assert.equal(outboxRows.length, 2);
+            assert.deepEqual(outboxRows.map((r) => r.name), ["github-own", "slack-labels"]);
+            assert.equal(outboxRows[0].removable, false);
+            assert.equal(outboxRows[1].removable, true);
+            assert.equal(outboxRows[1].targetConnector, "github");
+            assert.equal(intakeRows.length, 1);
+            assert.equal(intakeRows[0].name, "slack-intake");
+            assert.match(intakeRows[0].whenText, /slack/);
+            assert.match(intakeRows[0].thenText, /project arete/);
+
+            assert.notEqual(validateOutboxRuleInput({ name: "bad", target: "github", audience: "unknown", drafter: "agent", action: "approve" }), "");
+            assert.equal(validateOutboxRuleInput({ name: "gh-label", target: "github", kinds: "label, comment", audience: "self", drafter: "agent", action: "approve" }), "");
+            const obToml = parseToml(buildOutboxRuleToml({ target: "github", kinds: "label, comment", audience: "self", drafter: "agent", action: "approve" }));
+            assert.equal(obToml.domain, "outbox");
+            assert.deepEqual(obToml.kinds, ["label", "comment"]);
+
+            assert.notEqual(validateIntakeRuleInput({ name: "bad", sources: "INVALID SOURCE" }), "");
+            assert.equal(validateIntakeRuleInput({ name: "slack-triage", sources: "slack", default_project: "arete" }), "");
+            const inToml = parseToml(buildIntakeRuleToml({ sources: "slack", title_contains: "bug", default_project: "arete", guidance: "extract bugs" }));
+            assert.equal(inToml.domain, "intake");
+            assert.deepEqual(inToml.sources, ["slack"]);
+            assert.equal(inToml.match.title_contains, "bug");
+            assert.equal(inToml.defaults.project, "arete");
+
+            assert.notEqual(validateAttentionInput({ standingLimit: "0" }), "");
+            assert.equal(validateAttentionInput({ standingLimit: "12", standingAim: "6" }), "");
+            const attParsed = parseToml(buildAttentionToml({ standingLimit: "12", standingAim: "6" }));
+            assert.equal(attParsed.standingLimit, 12);
+            assert.equal(attParsed.standingAim, 6);
+            const attRows = buildAttentionRows([{ name: "defaults", path: "attention.toml", level: "config", version: 2, parsed: attParsed }]);
+            assert.equal(attRows.length, 1);
+            assert.equal(attRows[0].removable, true);
+
+            assert.equal(SETTINGS_CREATE_ITEMS.length, 6);
+            assert.deepEqual(SETTINGS_CREATE_ITEMS.map((i) => i.title), ["device", "credential", "intake rule", "outbox rule", "connector", "line"]);
+            for (const kind of ["device", "credential", "intake rule", "outbox rule", "connector", "line"]) {
+              assert.ok(getSettingsForm(kind), `missing registered form for ${kind}`);
+            }
+            assert.equal(getSettingsForm("credential").sensitive, true);
+
+            globalThis.document = { activeElement: null };
+            let picked = null;
+            openSettingsCreatePicker((row) => { picked = row; });
+            assert.equal(pickerModes.create[0], SETTINGS_CREATE_PROMPT);
+            assert.equal(palette.value.mode, "create");
+            assert.equal(palette.value.groups.length, 1);
+            assert.equal(palette.value.groups[0][0], "Create");
+            assert.equal(palette.value.groups[0][1].length, 6);
+            assert.equal(palette.value.index, 0);
+
+            paletteKey({ key: "n", ctrlKey: true, preventDefault() {} });
+            assert.equal(palette.value.index, 1);
+            paletteKey({ key: "p", ctrlKey: true, preventDefault() {} });
+            assert.equal(palette.value.index, 0);
+            paletteKey({ key: "n", ctrlKey: true, preventDefault() {} });
+            paletteKey({ key: "n", ctrlKey: true, preventDefault() {} });
+            paletteKey({ key: "n", ctrlKey: true, preventDefault() {} });
+            assert.equal(palette.value.matches[palette.value.index].title, "outbox rule");
+            paletteKey({ key: "Enter", preventDefault() {} });
+            assert.equal(picked?.title, "outbox rule");
+            assert.equal(palette.value, null);
+
+            pane.value = "queue";
+            let localOpened = 0;
+            openSettingsCreate({ kind: "device", section: "devices", fromKey: true, openLocal: () => { localOpened += 1; } });
+            assert.equal(palette.value?.mode, "create");
+            assert.equal(localOpened, 0);
+            paletteKey({ key: "Escape", preventDefault() {} });
+            assert.equal(palette.value, null);
+
+            pane.value = "focus";
+            openSettingsCreate({ kind: "device", section: "devices", fromKey: true, openLocal: () => { localOpened += 1; } });
+            assert.equal(palette.value, null);
+            assert.equal(localOpened, 1);
+            closePalette();
+        """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_settings_tables_and_rules_real_api_lifecycle(self):
+        from arete import configrepo
+
+        with tempfile.TemporaryDirectory(prefix="arete-set-420-") as tmp:
+            root = Path(tmp).resolve()
+            cfg_dir = root / "config"
+            cfg_dir.mkdir(mode=0o700)
+            repo_dir = root / "repo-demo"
+            repo_dir.mkdir()
+            (cfg_dir / "config.toml").write_text(
+                f'max_parallel = 4\n\n[[repo]]\nname = "demo"\npath = "{repo_dir}"\n\n'
+                '[steps.implement]\nmodel = "sonnet"\n\n[models]\nbuild = ""\n',
+                encoding="utf-8",
+            )
+            with (
+                support.workspace_state(root),
+                mock.patch.object(paths, "CONFIG_DIR", cfg_dir),
+                mock.patch.object(paths, "CONFIG_FILE", cfg_dir / "config.toml"),
+            ):
+                db.migrate()
+                actor = principals.seed_owner("owner@example.test")
+                counter = [0]
+
+                def make_handler():
+                    counter[0] += 1
+                    return SimpleNamespace(
+                        headers={"Idempotency-Key": f"{counter[0]:032x}"},
+                        credential=SimpleNamespace(kind="session", role="owner", actor=actor, principal=actor, allows=lambda _s: True),
+                        person=actor,
+                        write_receipt=None,
+                    )
+
+                with principals.acting(actor):
+                    configrepo.ensure_repo()
+                    configrepo.reconcile()
+
+                    settings_before = api.execute("settings.get", {})["settings"]
+                    build_before = next(r for r in settings_before["values"]["roles"] if r["role"] == "build")
+                    self.assertEqual(build_before["overrides"], {"models": {"build": ""}, "steps": {"implement": {"model": "sonnet"}}})
+                    cleared = api.mutation("settings.update", {
+                        "base_version": settings_before["version"],
+                        "values": {"roles": [{"role": "build", "runner": None, "model": None, "effort": None}]},
+                    }, make_handler())["settings"]
+                    build_cleared = next(r for r in cleared["values"]["roles"] if r["role"] == "build")
+                    self.assertEqual(build_cleared["overrides"]["models"], {})
+                    self.assertEqual(build_cleared["overrides"]["steps"].get("implement", {}), {})
+                    restored = api.mutation("settings.update", {
+                        "base_version": cleared["version"],
+                        "values": {"roles": [{"role": "build", "restore": build_before["overrides"]}]},
+                    }, make_handler())["settings"]
+                    build_restored = next(r for r in restored["values"]["roles"] if r["role"] == "build")
+                    self.assertEqual(build_restored["overrides"], build_before["overrides"])
+
+                    outbox_body = 'domain = "outbox"\ntarget = "github"\nkinds = ["label"]\naudience = "self"\ndrafter = "agent"\naction = "approve"\n'
+                    ob_draft = api.mutation("config.draft", {"kind": "rule", "name": "gh-label-auto", "body": outbox_body, "check": True}, make_handler())
+                    self.assertTrue(ob_draft["report"]["ok"])
+                    ob_act = api.mutation("config.activate", {"kind": "rule", "name": "gh-label-auto", "draft": ob_draft["draft"]["id"], "base_version": 0}, make_handler())
+                    ob_read = api.execute("config.read", {"kind": "rule", "name": "gh-label-auto"})["item"]
+                    self.assertIn('domain = "outbox"', ob_read["content"])
+                    ob_del = api.mutation("config.delete", {"kind": "rule", "name": "gh-label-auto", "base_version": ob_act["version"]}, make_handler())
+                    api.mutation("config.rollback", {
+                        "kind": "rule",
+                        "name": "gh-label-auto",
+                        "to": ob_del["previous_content_version"],
+                        "base_version": ob_del["version"],
+                    }, make_handler())
+                    ob_after = api.execute("config.read", {"kind": "rule", "name": "gh-label-auto"})["item"]
+                    self.assertEqual(ob_after["content"], outbox_body)
+
+                    bad_in_draft = api.mutation("config.draft", {
+                        "kind": "rule",
+                        "name": "bad-intake",
+                        "body": 'domain = "intake"\n[defaults]\nproject = "no-such-project"\n',
+                        "check": True,
+                    }, make_handler())
+                    self.assertFalse(bad_in_draft["report"]["ok"])
+
+                    intake_body = 'domain = "intake"\nenabled = true\nkinds = ["slack"]\n[match]\ntitle_contains = "urgent"\n[defaults]\nproject = "demo"\n'
+                    in_draft = api.mutation("config.draft", {"kind": "rule", "name": "slack-triage", "body": intake_body, "check": True}, make_handler())
+                    self.assertTrue(in_draft["report"]["ok"], in_draft["report"])
+                    in_act = api.mutation("config.activate", {"kind": "rule", "name": "slack-triage", "draft": in_draft["draft"]["id"], "base_version": 0}, make_handler())
+                    in_del = api.mutation("config.delete", {"kind": "rule", "name": "slack-triage", "base_version": in_act["version"]}, make_handler())
+                    api.mutation("config.rollback", {
+                        "kind": "rule",
+                        "name": "slack-triage",
+                        "to": in_del["previous_content_version"],
+                        "base_version": in_del["version"],
+                    }, make_handler())
+                    in_after = api.execute("config.read", {"kind": "rule", "name": "slack-triage"})["item"]
+                    self.assertEqual(in_after["content"], intake_body)
+
+                    att_body = "standingLimit = 12\nstandingAim = 6\nneedsYouPerDay = 8\nnewPer10Min = 2\nfloodBurst = 10\nhighOnScreen = 1\nshelvedLimit = 30\ndemoteAfterShelves = 3\n"
+                    att_draft = api.mutation("config.draft", {"kind": "attention", "name": "defaults", "body": att_body, "check": True}, make_handler())
+                    self.assertTrue(att_draft["report"]["ok"], att_draft["report"])
+                    api.mutation("config.activate", {"kind": "attention", "name": "defaults", "draft": att_draft["draft"]["id"], "base_version": 0}, make_handler())
+                    att_read = api.execute("config.read", {"kind": "attention", "name": "defaults"})["item"]
+                    self.assertIn("standingLimit = 12", att_read["content"])
+
+                    line_created = api.mutation("line.create", {
+                        "id": "demo-extra",
+                        "project": "demo",
+                        "name": "Demo Extra",
+                        "kind": "loops",
+                        "repo": "demo",
+                        "concurrency": 2,
+                        "priority": 3,
+                    }, make_handler())
+                    line_updated = api.mutation("line.update", {
+                        "line": "demo-extra",
+                        "base_version": line_created["ver"],
+                        "concurrency": 3,
+                    }, make_handler())
+                    self.assertEqual(line_updated["data"]["concurrency"], 3)
+                    line_deleted = api.mutation("line.delete", {
+                        "line": "demo-extra",
+                        "base_version": line_updated["ver"],
+                    }, make_handler())
+                    self.assertTrue(line_deleted["data"]["archived"])
+                    self.assertIsNotNone(line_deleted["pre_removal_seq"])
+                    line_restored = api.mutation("line.restore", {
+                        "line": "demo-extra",
+                        "seq": line_deleted["pre_removal_seq"],
+                        "base_version": line_deleted["ver"],
+                    }, make_handler())
+                    self.assertFalse(line_restored["data"]["archived"])
+                    self.assertEqual(line_restored["data"]["concurrency"], 3)
+
+
 class RunSteerAndSessionsTests(unittest.TestCase):
     def test_run_ui_assets_served_over_http_and_safe(self):
         root = Path(__file__).resolve().parents[1]
@@ -32694,6 +33156,489 @@ with (
         )
         self.assertEqual(res["tailnet_url"], "https://macbook.tailnet.ts.net:8797")
         self.assertTrue(res["tcp_url"].startswith("http://127.0.0.1:"))
+
+
+class OutboxAndTaskTabsUiTests(unittest.TestCase):
+    def test_outbox_diff_detail_and_task_tabs_assets_served_and_csp_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        outbox_js = (web / "ui-outbox.js").read_text(encoding="utf-8")
+        outbox_detail_js = (web / "ui-outbox-detail.js").read_text(encoding="utf-8")
+        outbox_css = (web / "ui-outbox.css").read_text(encoding="utf-8")
+        diff_js = (web / "ui-diff.js").read_text(encoding="utf-8")
+        task_tabs_js = (web / "ui-task-tabs.js").read_text(encoding="utf-8")
+        task_css = (web / "ui-task.css").read_text(encoding="utf-8")
+        ui_html = (web / "ui.html").read_text(encoding="utf-8")
+        shell_js = (web / "ui-shell.js").read_text(encoding="utf-8")
+        boot_js = (web / "ui-boot.js").read_text(encoding="utf-8")
+
+        _, served = dashboard.web_snapshot()
+        for name in (
+            "ui-outbox.js",
+            "ui-outbox-detail.js",
+            "ui-outbox.css",
+            "ui-diff.js",
+            "ui-task-tabs.js",
+        ):
+            self.assertIn(f"/{name}", served)
+            self.assertEqual(served[f"/{name}"][0], (web / name).read_bytes())
+
+        self.assertIn("/api/v1/outbox", outbox_js)
+        self.assertIn("/retry", outbox_detail_js)
+        self.assertIn("redactions", outbox_detail_js)
+        self.assertIn("export function WordDiff", diff_js)
+        self.assertIn('from "./ui-diff.js"', outbox_js)
+        self.assertIn('from "./ui-diff.js"', task_tabs_js)
+        self.assertIn('from "./ui-outbox.js"', task_tabs_js)
+        self.assertIn("/api/v1/runs", task_tabs_js)
+        self.assertIn("/api/v1/outbox", task_tabs_js)
+
+        for asset in ("/ui-outbox.css", "/ui-diff.js", "/ui-outbox.js", "/ui-outbox-detail.js", "/ui-task-tabs.js"):
+            self.assertIn(asset, ui_html)
+        self.assertIn("./ui-outbox.js", shell_js)
+        self.assertIn("./ui-outbox.js", boot_js)
+        self.assertIn("./ui-task-tabs.js", boot_js)
+
+        for text in (outbox_js, outbox_detail_js, outbox_css, diff_js, task_tabs_js, task_css):
+            for forbidden in (
+                "style=",
+                "innerHTML",
+                "insertAdjacentHTML",
+                "outerHTML",
+                "dangerouslySetInnerHTML",
+                "javascript:",
+            ):
+                self.assertNotIn(forbidden, text)
+
+    def test_run_list_task_filter_endpoint(self):
+        cfg_file = paths.CONFIG_FILE
+        prev_cfg = cfg_file.read_text(encoding="utf-8") if cfg_file.exists() else None
+        repo_dir = Path(tempfile.mkdtemp(dir=paths.STATE_DIR))
+        self.addCleanup(
+            lambda: cfg_file.write_text(prev_cfg, encoding="utf-8")
+            if prev_cfg is not None
+            else cfg_file.unlink(missing_ok=True)
+        )
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(
+            f'[[repo]]\nname = "demo"\npath = {json.dumps(str(repo_dir))}\ntracker = "local"\n',
+            encoding="utf-8",
+        )
+        db.migrate()
+        actor = principals.seed_owner("runs-filter@example.test")
+        auth = {"Authorization": fixture_bearer(actor), "Content-Type": "application/json"}
+
+        body1 = json.dumps({"repo": "demo", "title": "Task one", "body": "Task one body"}).encode()
+        st1, _, raw1 = VersionedApiTests.wire_exchange(
+            "POST", "/api/v1/tasks", {**auth, "Idempotency-Key": "1" * 32, "Content-Length": str(len(body1))}, body1,
+        )
+        self.assertEqual(st1, 200, raw1.decode())
+        t1_id = json.loads(raw1)["task"]["id"]
+        t1_num = int(task_store.task_get(t1_id)["num"])
+
+        body2 = json.dumps({"repo": "demo", "title": "Task two", "body": "Task two body"}).encode()
+        st2, _, raw2 = VersionedApiTests.wire_exchange(
+            "POST", "/api/v1/tasks", {**auth, "Idempotency-Key": "2" * 32, "Content-Length": str(len(body2))}, body2,
+        )
+        self.assertEqual(st2, 200, raw2.decode())
+        t2_id = json.loads(raw2)["task"]["id"]
+        t2_num = int(task_store.task_get(t2_id)["num"])
+
+        with principals.acting(actor):
+            record.start("pipeline", run_id="pip-404-running", repo="demo", issue=t1_id, task_id=t1_num, status="running")
+            record.start("pipeline", run_id="pip-404-done", repo="demo", issue=t1_id, task_id=t1_num, status="done")
+            record.start("pipeline", run_id="pip-404-failed", repo="demo", issue=t1_id, task_id=t1_num, status="failed")
+            record.start("pipeline", run_id="pip-404-other", repo="demo", issue=t2_id, task_id=t2_num, status="done")
+
+        st_f, _, raw_f = VersionedApiTests.wire_exchange("GET", f"/api/v1/runs?task={t1_id}", auth, b"")
+        self.assertEqual(st_f, 200, raw_f.decode())
+        filtered = json.loads(raw_f)
+
+        st_m, _, raw_m = VersionedApiTests.wire_exchange("GET", "/api/v1/runs?task=T-999999", auth, b"")
+        self.assertEqual(st_m, 200, raw_m.decode())
+        missing = json.loads(raw_m)
+
+        st_u, _, raw_u = VersionedApiTests.wire_exchange("GET", "/api/v1/runs", auth, b"")
+        self.assertEqual(st_u, 200, raw_u.decode())
+        unfiltered = json.loads(raw_u)
+
+        self.assertEqual(
+            sorted(r["id"] for r in filtered["runs"]),
+            ["pip-404-done", "pip-404-failed", "pip-404-running"],
+        )
+        statuses = {r["id"]: r["status"] for r in filtered["runs"]}
+        self.assertEqual(statuses["pip-404-running"], "running")
+        self.assertEqual(statuses["pip-404-done"], "done")
+        self.assertEqual(statuses["pip-404-failed"], "failed")
+        self.assertEqual(missing["runs"], [])
+        self.assertGreaterEqual(len(unfiltered["runs"]), 4)
+
+    def test_outbox_queue_diff_actions_detail_and_live_updates(self):
+        result = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """
+            import assert from "node:assert/strict";
+            import { outbox as outboxRoutes } from "./arete/web/ui-data.js";
+            import { WordDiff, LineDiff, computeWordDiff, computeLineDiff } from "./arete/web/ui-diff.js";
+            import {
+              OutboxDestinationBlock,
+              OutboxErrorBlock,
+              OutboxRedactionsBlock,
+              OutboxRevisionsBlock,
+              retryOutboxItem,
+              summarizeRedactions,
+            } from "./arete/web/ui-outbox-detail.js";
+            import {
+              NEW_DRAFT_NOTICE,
+              OutboxDraftBlock,
+              OutboxFocus,
+              OutboxQueue,
+              OutboxSubtitle,
+              applyOutboxStreamEvent,
+              approveAndRememberOutbox,
+              approveOutboxItem,
+              computeOutboxView,
+              discardOutboxContext,
+              outboxCount,
+              outboxState,
+              resetOutboxState,
+              resolveSelectedOutboxId,
+              saveOutboxEdit,
+              setDraftBuffer,
+              setOutboxGroupBy,
+              toggleOutboxFilter,
+              triggerNewDraftNotice,
+              undoOutboxItem,
+            } from "./arete/web/ui-outbox.js";
+            import { notice, staleWrite } from "./arete/web/ui-notice.js";
+
+            function expand(node) {
+              if (node == null || typeof node !== "object") return node;
+              if (Array.isArray(node)) return node.map(expand);
+              if (typeof node.type === "function" && !node.type.prototype?.render) return expand(node.type(node.props || {}));
+              return node.props?.children !== undefined ? { ...node, props: { ...node.props, children: expand(node.props.children) } } : node;
+            }
+            function textOf(node) {
+              const cur = expand(node);
+              if (cur == null || typeof cur === "boolean") return "";
+              if (typeof cur === "string" || typeof cur === "number") return String(cur);
+              if (Array.isArray(cur)) return cur.map(textOf).join("");
+              return textOf(cur.props?.children);
+            }
+
+            const r = outboxRoutes("OB-301");
+            assert.equal(r.list, "/api/v1/outbox");
+            assert.equal(r.item("OB-301"), "/api/v1/outbox/OB-301");
+            assert.equal(r.preview("OB-301"), "/api/v1/outbox/OB-301/preview");
+            assert.equal(r.approve("OB-301"), "/api/v1/outbox/OB-301/approve");
+            assert.equal(r.retry("OB-301"), "/api/v1/outbox/OB-301/retry");
+            assert.equal(r.targetDraft("github"), "/api/v1/config/target/github/draft");
+
+            const wd = computeWordDiff("Shipped fix yesterday", "Shipped fix today cleanly");
+            assert.equal(wd.changed, true);
+            assert.equal(wd.beforeRuns.some((x) => x.op === "-" && x.text.includes("yesterday")), true);
+            assert.equal(wd.afterRuns.some((x) => x.op === "+" && x.text.includes("today cleanly")), true);
+            const wdText = textOf(WordDiff({ before: "alpha beta", after: "alpha gamma" }));
+            assert.match(wdText, /removed from the AI draft/);
+            assert.match(wdText, /added by you/);
+            const ld = computeLineDiff("a\\nb", "a\\nc");
+            assert.equal(ld.some((x) => x.op === "-" && x.text === "b"), true);
+            assert.equal(ld.some((x) => x.op === "+" && x.text === "c"), true);
+            assert.match(textOf(LineDiff({ before: "a\\nb", after: "a\\nc" })), /c/);
+
+            resetOutboxState();
+            const now = Date.parse("2026-11-28T15:00:00Z");
+            const items = [
+              { id: "OB-301", target: "slack", kind: "reply", object: "#arete-dev", audience: "team", posts_as: "justin", state: "edited", rev: 2, version: 3, task_id: "T-142", drafted_by: "agent", created: "2026-11-28T14:50:00Z", updated: "2026-11-28T14:55:00Z", opened_at: null },
+              { id: "OB-302", target: "github", kind: "comment", object: "org/repo#12", audience: "self", posts_as: "gh", state: "draft", rev: 1, version: 1, task_id: "T-142", drafted_by: "agent", created: "2026-11-28T14:52:00Z", updated: "2026-11-28T14:52:00Z", opened_at: null },
+              { id: "OB-303", target: "github", kind: "comment", object: "org/repo#14", audience: "team", posts_as: "gh", state: "held", rev: 1, version: 2, task_id: "T-143", drafted_by: "agent", created: "2026-11-28T14:40:00Z", updated: "2026-11-28T14:45:00Z" },
+              { id: "OB-304", target: "slack", kind: "reply", object: "#ops", audience: "team", posts_as: "justin", state: "approved", rev: 1, version: 2, send_at: "2026-11-28T15:01:00Z", created: "2026-11-28T14:30:00Z", updated: "2026-11-28T14:59:00Z" },
+              { id: "OB-305", target: "email", kind: "email", object: "team@example.com", audience: "team", posts_as: "arete", state: "sent", rev: 1, version: 4, sent_at: "2026-11-28T14:20:00Z", sent_ref: "msg-9", created: "2026-11-28T14:10:00Z", updated: "2026-11-28T14:20:00Z" },
+              { id: "OB-308", target: "slack", kind: "reply", object: "#alerts", audience: "client", posts_as: "arete", state: "failed", rev: 1, version: 5, attempts: 3, error: "HTTP 401 token expired", created: "2026-11-28T14:00:00Z", updated: "2026-11-28T14:58:00Z" },
+            ];
+            outboxState.value = {
+              ...outboxState.value,
+              items,
+              loaded: true,
+              details: {
+                "OB-301": {
+                  item: items[0],
+                  revisions: [
+                    { rev: 1, base_rev: 0, by: "agent", at: "2026-11-28T14:50:00Z", body: "Initial AI reply text" },
+                    { rev: 2, base_rev: 1, by: "owner", at: "2026-11-28T14:55:00Z", body: "Initial edited reply text" },
+                  ],
+                  redactions: [{ rev: 2, n: 1, kind: "secret", start: 0, end: 12 }],
+                  attempts: [],
+                },
+                "OB-302": {
+                  item: items[1],
+                  revisions: [{ rev: 1, base_rev: 0, by: "agent", at: "2026-11-28T14:52:00Z", body: "Unedited AI draft body" }],
+                  redactions: [],
+                  attempts: [],
+                },
+                "OB-308": {
+                  item: items[5],
+                  revisions: [{ rev: 1, base_rev: 0, by: "agent", at: "2026-11-28T14:00:00Z", body: "Alert body" }],
+                  redactions: [],
+                  attempts: [{ n: 3, started: "2026-11-28T14:58:00Z", ended: "2026-11-28T14:58:01Z", outcome: "failed", http_status: 401, error: "HTTP 401 token expired" }],
+                },
+              },
+            };
+            outboxCount.value = 5;
+
+            const view = computeOutboxView(outboxState.value);
+            assert.deepEqual(view.groups.map((g) => g.id), ["draft", "edited", "approved", "sent", "failed"]);
+            assert.deepEqual(view.groups.find((g) => g.id === "approved").items.map((x) => x.id).sort(), ["OB-303", "OB-304"]);
+            assert.equal(resolveSelectedOutboxId({ path: [] }, outboxState.value, view), "OB-302");
+
+            const qText = textOf(new OutboxQueue().render({ route: { path: ["OB-301"] }, now }));
+            assert.match(qText, /held/);
+            assert.match(qText, /New draft/);
+
+            const uneditedText = textOf(OutboxDraftBlock({ item: items[1], detail: outboxState.value.details["OB-302"], now }));
+            assert.match(uneditedText, /AI draft, not edited yet/);
+            assert.match(uneditedText, /Approve and send/);
+
+            const editedText = textOf(OutboxDraftBlock({ item: items[0], detail: outboxState.value.details["OB-301"], now }));
+            assert.match(editedText, /Your edit against the AI draft/);
+            assert.match(editedText, /Text that will send/);
+
+            const approvedText = textOf(OutboxDraftBlock({ item: items[3], detail: null, now }));
+            assert.match(approvedText, /Send now/);
+
+            const sentText = textOf(OutboxDraftBlock({ item: items[4], detail: null, now }));
+            assert.match(sentText, /✓ Sent/);
+            assert.doesNotMatch(sentText, /Approve and send/);
+
+            const destTeam = textOf(OutboxDestinationBlock({ item: items[0], now }));
+            assert.match(destTeam, /Slack/);
+            assert.match(destTeam, /team/);
+            const redText = textOf(OutboxRedactionsBlock({ redactions: [{ rev: 2, n: 1, kind: "secret", start: 0, end: 10, leaked: "SUPER_SECRET_NEVER_SHOW" }], currentRev: 2 }));
+            assert.match(redText, /1 secret masked/);
+            assert.doesNotMatch(redText, /SUPER_SECRET_NEVER_SHOW/);
+            assert.equal(summarizeRedactions([{ rev: 1, kind: "secret" }, { rev: 1, kind: "secret" }], 1)[0].label, "2 secrets masked");
+
+            const revText = textOf(OutboxRevisionsBlock({ revisions: outboxState.value.details["OB-301"].revisions }));
+            assert.match(revText, /rev 2.*rev 1/);
+
+            const errText = textOf(OutboxErrorBlock({ item: items[5], attempts: outboxState.value.details["OB-308"].attempts }));
+            assert.match(errText, /attempt 3 of 8/);
+            assert.match(errText, /HTTP 401 token expired/);
+            assert.match(errText, /Retry/);
+            assert.equal(OutboxErrorBlock({ item: items[4], attempts: [] }), null);
+
+            triggerNewDraftNotice();
+            assert.equal(notice.value, NEW_DRAFT_NOTICE);
+
+            const calls = [];
+            globalThis.fetch = async (url, opts = {}) => {
+              const method = opts.method || "GET";
+              const body = opts.body ? JSON.parse(opts.body) : null;
+              calls.push({ url, method, body, key: opts.headers?.get?.("Idempotency-Key") ?? opts.headers?.["Idempotency-Key"] ?? null });
+              if (method === "PATCH" && url === "/api/v1/outbox/OB-301") {
+                return new Response(JSON.stringify({ code: "version_conflict", error: "stale base_rev" }), { status: 409, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "POST" && url === "/api/v1/outbox/OB-301/open") {
+                return new Response(JSON.stringify({ item: { ...items[0], opened_at: "2026-11-28T15:00:00Z", version: 4 } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "POST" && url === "/api/v1/outbox/OB-301/approve") {
+                return new Response(JSON.stringify({ item: { ...items[0], state: "approved", opened_at: "2026-11-28T15:00:00Z", send_at: "2026-11-28T15:01:00Z", version: 5 } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "POST" && url === "/api/v1/outbox/OB-302/approve") {
+                return new Response(JSON.stringify({ item: { ...items[1], state: "approved", version: 2 } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "GET" && url === "/api/v1/config/target/github") {
+                return new Response(JSON.stringify({ item: { version: 1, content: 'connector = "github"\\nkinds = ["comment"]\\naudience = "self"\\nposts_as = "gh"\\nsend_window = 60\\n' } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "PUT" && url === "/api/v1/config/target/github/draft") {
+                return new Response(JSON.stringify({ draft: { id: "CD-1" } }), { status: 201, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "POST" && url === "/api/v1/outbox/OB-308/retry") {
+                return new Response(JSON.stringify({ item: { ...items[5], state: "approved", error: null, version: 6 } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "GET" && url.startsWith("/api/v1/outbox/")) {
+                const id = url.split("/")[4];
+                const found = items.find((x) => x.id === id) || items[0];
+                return new Response(JSON.stringify({ item: found, revisions: [{ rev: found.rev, by: "agent", at: found.created, body: "body" }], redactions: [], attempts: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              return new Response(JSON.stringify({ items }), { status: 200, headers: { "Content-Type": "application/json" } });
+            };
+
+            setDraftBuffer("OB-301", "unsent local edit");
+            const conflictEdit = await saveOutboxEdit(items[0]);
+            assert.equal(conflictEdit.ok, false);
+            assert.equal(outboxState.value.draftBuffers["OB-301"], "unsent local edit");
+            assert.match(staleWrite.value, /stale base_rev/);
+
+            delete outboxState.value.draftBuffers["OB-301"];
+            const appRes = await approveOutboxItem(items[0], { advance: true });
+            assert.equal(appRes.ok, true);
+            assert.equal(calls.some((c) => c.url === "/api/v1/outbox/OB-301/open" && c.key), true);
+            assert.equal(calls.some((c) => c.url === "/api/v1/outbox/OB-301/approve" && c.body?.rev === 2 && c.key), true);
+
+            const remRes = await approveAndRememberOutbox(items[1]);
+            assert.equal(remRes.ok, true);
+            assert.equal(calls.some((c) => c.method === "PUT" && c.url === "/api/v1/config/target/github/draft"), true);
+            assert.match(notice.value, /github-own/);
+
+            const selfUndo = await undoOutboxItem({ ...items[1], state: "approved" });
+            assert.equal(selfUndo.selfImmediate, true);
+            assert.match(notice.value, /self/i);
+
+            const discardSpec = discardOutboxContext(items[0]).request({}, "no longer needed");
+            assert.equal(discardSpec.url, "/api/v1/outbox/OB-301/discard");
+            assert.deepEqual(discardSpec.data, {});
+
+            const retryRes = await retryOutboxItem(items[5]);
+            assert.equal(retryRes.ok, true);
+            assert.equal(calls.some((c) => c.url === "/api/v1/outbox/OB-308/retry" && c.key), true);
+
+            const beforeCount = outboxCount.value;
+            applyOutboxStreamEvent({ kind: "outbox.sent", data: { id: "OB-304", state: "sent", version: 3 } });
+            assert.equal(outboxCount.value, beforeCount - 1);
+            assert.equal(outboxState.value.items.find((x) => x.id === "OB-304").state, "sent");
+            resetOutboxState();
+            """,
+            ],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+
+    def test_task_runs_and_outbox_tabs_sync_with_waitbox(self):
+        result = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """
+            import assert from "node:assert/strict";
+            import { taskRuns, taskOutbox } from "./arete/web/ui-data.js";
+            import { getTaskTab, taskScreenState, taskUiState } from "./arete/web/ui-task.js";
+            import { outboxState, resetOutboxState, NEW_DRAFT_NOTICE, triggerNewDraftNotice } from "./arete/web/ui-outbox.js";
+            import {
+              RUNS_POINTER_COPY,
+              TaskOutboxTab,
+              TaskRunsTab,
+              applyTaskTabsStreamEvent,
+              resetTaskTabsState,
+              taskTabsState,
+              toggleTaskRunFilter,
+            } from "./arete/web/ui-task-tabs.js";
+            import { notice } from "./arete/web/ui-notice.js";
+
+            function expand(node) {
+              if (node == null || typeof node !== "object") return node;
+              if (Array.isArray(node)) return node.map(expand);
+              if (typeof node.type === "function" && !node.type.prototype?.render) return expand(node.type(node.props || {}));
+              return node.props?.children !== undefined ? { ...node, props: { ...node.props, children: expand(node.props.children) } } : node;
+            }
+            function textOf(node) {
+              const cur = expand(node);
+              if (cur == null || typeof cur === "boolean") return "";
+              if (typeof cur === "string" || typeof cur === "number") return String(cur);
+              if (Array.isArray(cur)) return cur.map(textOf).join("");
+              return textOf(cur.props?.children);
+            }
+
+            assert.equal(taskRuns("T-142").list, "/api/v1/runs?task=T-142");
+            assert.equal(taskOutbox("T-142").list, "/api/v1/outbox?task=T-142");
+            assert.ok(getTaskTab("runs"));
+            assert.ok(getTaskTab("outbox"));
+
+            resetOutboxState();
+            resetTaskTabsState();
+            const now = Date.parse("2026-11-28T15:05:00Z");
+            const runs = [
+              { id: "pip-142-r1", status: "running", started: "2026-11-28T15:00:00Z", finished: null, cost_usd: 0.42, adw: "ship", device: "mini" },
+              { id: "pip-142-r2", status: "done", started: "2026-11-28T14:00:00Z", finished: "2026-11-28T14:10:00Z", cost_usd: 1.15, adw: "ship" },
+              { id: "pip-142-r3", status: "failed", started: "2026-11-28T13:00:00Z", finished: "2026-11-28T13:02:00Z", cost_usd: 0.18, adw: "ship" },
+            ];
+            const drafts = [
+              { id: "OB-501", target: "slack", kind: "reply", object: "#arete-dev", audience: "team", posts_as: "justin", state: "edited", rev: 2, version: 2, task_id: "T-142", created: "2026-11-28T15:00:00Z" },
+              { id: "OB-502", target: "github", kind: "comment", object: "org/repo#9", audience: "self", posts_as: "gh", state: "sent", rev: 1, version: 3, task_id: "T-142", sent_at: "2026-11-28T14:30:00Z", created: "2026-11-28T14:25:00Z" },
+            ];
+            taskScreenState.value = { ...taskScreenState.value, id: "T-142", runs, outbox: drafts, loaded: true };
+            taskTabsState.value = {
+              ...taskTabsState.value,
+              taskId: "T-142",
+              runs,
+              runsLoaded: true,
+              runSteps: {
+                "pip-142-r1": [{ node: "plan", status: "done" }, { node: "build", status: "running" }],
+              },
+              outbox: drafts,
+              outboxLoaded: true,
+            };
+            outboxState.value = {
+              ...outboxState.value,
+              items: drafts,
+              loaded: true,
+              details: {
+                "OB-501": {
+                  item: drafts[0],
+                  revisions: [
+                    { rev: 1, by: "agent", at: "2026-11-28T15:00:00Z", body: "Original AI draft" },
+                    { rev: 2, by: "owner", at: "2026-11-28T15:02:00Z", body: "Edited owner draft" },
+                  ],
+                  redactions: [],
+                  attempts: [],
+                },
+                "OB-502": {
+                  item: drafts[1],
+                  revisions: [{ rev: 1, by: "agent", at: "2026-11-28T14:25:00Z", body: "Already sent body" }],
+                  redactions: [],
+                  attempts: [],
+                },
+              },
+            };
+
+            const ctx = { id: "T-142", runs, outbox: drafts, now, refresh: () => {} };
+            assert.equal(getTaskTab("runs").count(ctx), 3);
+            assert.equal(getTaskTab("outbox").count(ctx), 2);
+
+            const runsHtml = textOf(new TaskRunsTab().render({ ctx }));
+            assert.match(runsHtml, /Running1/);
+            assert.match(runsHtml, /Done1/);
+            assert.match(runsHtml, /Failed1/);
+            assert.match(runsHtml, /\\$0\\.42/);
+            assert.match(runsHtml, /Turns and steer are on the Run screen/);
+
+            toggleTaskRunFilter("failed");
+            const failedOnly = textOf(new TaskRunsTab().render({ ctx }));
+            assert.match(failedOnly, /1 of 3/);
+            assert.match(failedOnly, /r3/);
+            assert.doesNotMatch(failedOnly, /r1/);
+            toggleTaskRunFilter("failed");
+
+            const outboxHtml = textOf(new TaskOutboxTab().render({ ctx }));
+            assert.match(outboxHtml, /New draft/);
+            assert.match(outboxHtml, /2 of 2/);
+            assert.match(outboxHtml, /Your edit against the AI draft/);
+            assert.match(outboxHtml, /Approve and send/);
+            assert.match(outboxHtml, /✓ Sent/);
+
+            triggerNewDraftNotice();
+            assert.equal(notice.value, NEW_DRAFT_NOTICE);
+
+            applyTaskTabsStreamEvent({ kind: "outbox.changed", data: { id: "OB-501", state: "approved", task_id: "T-142", version: 3 } });
+            assert.equal(taskTabsState.value.outbox.find((x) => x.id === "OB-501").state, "approved");
+            assert.equal(taskScreenState.value.outbox.find((x) => x.id === "OB-501").state, "approved");
+            resetTaskTabsState();
+            resetOutboxState();
+            """,
+            ],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
 
 
 class InstanceFenceForeignHostTests(_ExportImportCase):
