@@ -5,7 +5,15 @@ from collections.abc import Sequence
 from .. import util
 from . import factory
 from ._rows import validate_columns
-from .db import MONEY_BACKFILL_SCHEMA, MONEY_EXPAND_SCHEMA, STEPS_LIFECYCLE_SCHEMA, db, migration_applied, reader
+from .db import (
+    MONEY_BACKFILL_SCHEMA,
+    MONEY_CONTRACT_SCHEMA,
+    MONEY_EXPAND_SCHEMA,
+    STEPS_LIFECYCLE_SCHEMA,
+    db,
+    migration_applied,
+    reader,
+)
 
 TABLES = {
     "chats": "kept",
@@ -14,7 +22,7 @@ TABLES = {
 }
 
 CHAT_UPDATABLE_FIELDS = frozenset((
-    "title", "project", "busy", "session", "session_spent", "runner",
+    "title", "project", "busy", "session", "runner",
     "draft_title", "draft_body", "summary", "summarized_to", "payer",
 ))
 
@@ -33,8 +41,7 @@ CHAT_USAGE_NUSD = (
 def _chat_row(r, *, money_backfill: bool) -> dict:
     d = dict(r)
     if money_backfill:
-        if d.get("spent_nusd") is not None:
-            d["spent"] = int(d["spent_nusd"]) / 1_000_000_000
+        d["spent"] = int(d.get("spent_nusd") or 0) / 1_000_000_000
         if "paid_nusd" in d:
             d["paid_usd"] = int(d["paid_nusd"] or 0) / 1_000_000_000
     return d
@@ -56,6 +63,12 @@ def _default_chat_payer(c) -> str | None:
 def chat_add(project: str, *, payer: str | None = None) -> int:
     ts = util.iso()
     with db() as c:
+        if migration_applied(MONEY_EXPAND_SCHEMA, c):
+            resolved_payer = payer if payer is not None else _default_chat_payer(c)
+            return c.execute(
+                "INSERT INTO chats (project, created, updated, payer, spent_nusd) VALUES (?,?,?,?,0)",
+                (project, ts, ts, resolved_payer),
+            ).lastrowid
         if migration_applied(STEPS_LIFECYCLE_SCHEMA, c):
             resolved_payer = payer if payer is not None else _default_chat_payer(c)
             return c.execute(
@@ -85,6 +98,19 @@ def chats() -> list[dict]:
 
 def chat_messages(chat_id: int) -> list[dict]:
     with reader() as c:
+        if migration_applied(MONEY_CONTRACT_SCHEMA, c):
+            out = []
+            for r in c.execute(
+                "SELECT id, sender, text, cost_nusd, paid_nusd, ts "
+                "FROM chat_messages WHERE chat_id = ? ORDER BY id",
+                (chat_id,),
+            ):
+                d = dict(r)
+                cost = int(d["cost_nusd"] or 0) / 1_000_000_000
+                paid = None if d["paid_nusd"] is None else int(d["paid_nusd"]) / 1_000_000_000
+                out.append({"id": d["id"], "sender": d["sender"], "text": d["text"],
+                            "cost": cost, "paid_usd": paid, "ts": d["ts"]})
+            return out
         if migration_applied(MONEY_BACKFILL_SCHEMA, c):
             out = []
             for r in c.execute(
@@ -108,6 +134,12 @@ def chat_claim(chat_id: int, text: str, title: str) -> int:
         claimed = c.execute("UPDATE chats SET busy = 1, updated = ?, title = CASE WHEN title = '' THEN ? ELSE title END "
                             "WHERE id = ? AND busy = 0", (ts, title, chat_id)).rowcount
         if claimed:
+            if migration_applied(MONEY_CONTRACT_SCHEMA, c):
+                return c.execute(
+                    "INSERT INTO chat_messages (chat_id, sender, text, cost_nusd, paid_nusd, ts) "
+                    "VALUES (?,?,?,0,NULL,?)",
+                    (chat_id, "you", text, ts),
+                ).lastrowid
             if migration_applied(MONEY_EXPAND_SCHEMA, c):
                 return c.execute(
                     "INSERT INTO chat_messages (chat_id, sender, text, cost, cost_nusd, paid_usd, paid_nusd, ts) "
@@ -128,8 +160,27 @@ def chat_say(chat_id: int, sender: str, text: str, cost: float = 0.0, *, paid_us
     cost_nusd = util.nusd(reported_cost)
     paid_nusd = util.nusd(paid_usd)
     with db() as c:
+        contracted = migration_applied(MONEY_CONTRACT_SCHEMA, c)
         expanded = migration_applied(MONEY_EXPAND_SCHEMA, c)
-        if expanded:
+        if contracted:
+            for kind, note in before:
+                c.execute(
+                    "INSERT INTO chat_messages (chat_id, sender, text, cost_nusd, paid_nusd, ts) "
+                    "VALUES (?,?,?,0,0,?)",
+                    (chat_id, kind, note, ts),
+                )
+            c.execute(
+                "INSERT INTO chat_messages (chat_id, sender, text, cost_nusd, paid_nusd, ts) "
+                "VALUES (?,?,?,?,?,?)",
+                (chat_id, sender, text, cost_nusd, paid_nusd, ts),
+            )
+            add_nusd = int(cost_nusd or 0)
+            c.execute(
+                f"UPDATE chats SET {''.join(f'{k} = ?, ' for k in fields)}updated = ?, "  # noqa: S608
+                "spent_nusd = COALESCE(spent_nusd, 0) + ? WHERE id = ?",
+                (*fields.values(), ts, add_nusd, chat_id),
+            )
+        elif expanded:
             for kind, note in before:
                 c.execute(
                     "INSERT INTO chat_messages (chat_id, sender, text, cost, cost_nusd, paid_usd, paid_nusd, ts) "
@@ -199,6 +250,11 @@ def chat_queue_message(chat_id: int, text: str) -> int:
     ts = util.iso()
     with db() as c:
         c.execute("UPDATE chats SET updated = ? WHERE id = ?", (ts, chat_id))
+        if migration_applied(MONEY_CONTRACT_SCHEMA, c):
+            return c.execute(
+                "INSERT INTO chat_messages (chat_id, sender, text, cost_nusd, paid_nusd, ts) VALUES (?,?,?,0,NULL,?)",
+                (chat_id, "you", text, ts),
+            ).lastrowid
         return c.execute(
             "INSERT INTO chat_messages (chat_id, sender, text, ts) VALUES (?,?,?,?)",
             (chat_id, "you", text, ts),
@@ -212,7 +268,13 @@ def chat_tell_session(run_id: str, text: str) -> bool:
         if not row or not c.execute("UPDATE chat_sessions SET told = ? WHERE run_id = ? AND told = ''",
                                     (ts, run_id)).rowcount:
             return False
-        if migration_applied(MONEY_EXPAND_SCHEMA, c):
+        if migration_applied(MONEY_CONTRACT_SCHEMA, c):
+            c.execute(
+                "INSERT INTO chat_messages (chat_id, sender, text, cost_nusd, paid_nusd, ts) "
+                "VALUES (?,?,?,0,0,?)",
+                (row["chat_id"], "session", text, ts),
+            )
+        elif migration_applied(MONEY_EXPAND_SCHEMA, c):
             c.execute(
                 "INSERT INTO chat_messages (chat_id, sender, text, cost, cost_nusd, paid_usd, paid_nusd, ts) "
                 "VALUES (?,?,?,0,0,0,0,?)",

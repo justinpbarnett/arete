@@ -260,7 +260,7 @@ def run_stats() -> list[str]:
     return lines
 
 
-HEARTBEAT_OWNED = {"cost": "costs:drift", "backup": "backup:db"}
+HEARTBEAT_OWNED = {"backup": "backup:db"}
 DOCTOR_LINE = re.compile(r"^- (?:FAIL|WARN) \[doctor:")
 
 

@@ -19,7 +19,6 @@ from arete import (
     devices,
     paths,
     pi,
-    prices,
     record,
     runner,
     scrub,
@@ -77,7 +76,6 @@ class DurableCostTests(unittest.TestCase):
         patches.enter_context(mock.patch.object(foundation, "_CHECKED", set()))
         patches.enter_context(mock.patch.object(dbstats.Timing, "finished"))
         support.seed_db(cls.root, db_file=database)
-        patches.enter_context(mock.patch.object(prices, "SNAPSHOT_FILE", cls.root / "absent-prices.json"))
         patches.enter_context(mock.patch.object(runner, "origin", return_value={"repo": "", "commit": ""}))
         patches.enter_context(mock.patch.object(runner, "secret_files", return_value=[]))
         patches.enter_context(mock.patch.object(scrub, "secrets", return_value=()))

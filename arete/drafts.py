@@ -1075,10 +1075,6 @@ def activate(
         # Ensure draft publication is finalized even on no-op or idempotent replay.
         with foundation.tx() as c, principals.acting(actor):
             finalize_activated_draft(c, draft["id"], commit_sha)
-        if draft["kind"] == "prices" and draft["name"] == "models" and body_bytes is not None:
-            from . import prices
-
-            prices.sync_snapshot_mirror(body_bytes)
         new_ver = _live_ver_for(draft["kind"], draft["name"], rel)
         updated = get(draft["numeric_id"])
     return {"draft": public(updated), "commit": commit_sha, "version": new_ver}
@@ -1492,8 +1488,11 @@ def _runs_pinning_version(
         args.append(name)
     excl_marks = ",".join("?" for _ in SETTLED_EXCLUDED)
     args.extend(sorted(SETTLED_EXCLUDED))
+    from .store import runs as runs_store
+
+    cost_expr = "COALESCE(r.cost_nusd, 0) / 1000000000.0 AS cost_usd, r.cost_nusd" if runs_store.has_money_expand(c) else "r.cost_usd"
     sql = (
-        "SELECT DISTINCT r.id, r.status, r.cost_usd, r.active_seconds, r.repair_calls, "  # noqa: S608
+        f"SELECT DISTINCT r.id, r.status, {cost_expr}, r.active_seconds, r.repair_calls, "  # noqa: S608
         "r.started, r.finished, r.seq "
         "FROM runs r "
         "JOIN steps s ON s.run_id = r.id "

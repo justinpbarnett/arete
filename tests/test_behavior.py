@@ -18945,13 +18945,13 @@ r2_steps = run_store.steps(r2)
 r2_try = r2_steps[0]["try"]
 run_lines.write(r2, "step_start", step="plan", **{"try": r2_try})
 run_lines.write(r2, "step_end", step="plan", **{"try": r2_try}, result="pass", ok=True, cost_usd=0.007, seconds=1.0)
-# Add a stopped step on r2 to verify factory.tally sums steps.cost_usd by node.
+# Add a stopped step on r2 to verify factory.tally sums steps.cost_nusd by node.
 stopped_sid = run_store.queue_step(r2, "plan", r2_try + 1)
 with foundation.tx() as c:
-    c.execute("UPDATE steps SET status='fault', ok=0, error='interrupted', cost_usd=0.013, seconds=2.0 WHERE id = ?", (stopped_sid,))
+    c.execute("UPDATE steps SET status='fault', ok=0, error='interrupted', cost_nusd=13000000, seconds=2.0 WHERE id = ?", (stopped_sid,))
 tally = factory.tally(r2)
 with foundation.reader() as c:
-    sql_sum_cost = c.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM steps WHERE run_id = ? AND node = 'plan'", (r2,)).fetchone()[0]
+    sql_sum_cost = c.execute("SELECT COALESCE(SUM(cost_nusd), 0) / 1000000000.0 FROM steps WHERE run_id = ? AND node = 'plan'", (r2,)).fetchone()[0]
 record.label_step(r2, "plan", r2_try, atom="atom-x", ab="exp-1", ab_side="treatment")
 labeled = run_store.step_get(r2_steps[0]["id"])
 
@@ -25557,7 +25557,8 @@ with (
     with db.reader() as c:
         v8 = [dict(r) for r in c.execute("SELECT * FROM triage_verdicts WHERE ref = 'ABC-8' ORDER BY id")]
     assert len(v8) == 2, v8
-    assert v8[-1]["cost"] == 0.0 and v8[-1]["judged_updated"] == triage_store.iso_updated(U2), v8[-1]
+    assert v8[-1]["cost_nusd"] == 0 and v8[-1]["judged_updated"] == triage_store.iso_updated(U2), v8[-1]
+    assert triage_store.verdicts_for_ref("ABC-8")[-1]["cost"] == 0.0
 
     # 6. triage.to_pipeline on ABC-7 removes it from triage_rows() immediately while triage_verdicts rows stay
     src = triage.JiraSource("ABC", [repo], jira_cfg=cfg.jira)

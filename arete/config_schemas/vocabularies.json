@@ -27,6 +27,18 @@
         "required": ["state"],
         "additionalProperties": false
       }
+    },
+    "stored": {
+      "type": "object",
+      "properties": {
+        "runs_status": {"type": "array", "items": {"type": "string"}},
+        "runs_kind": {"type": "array", "items": {"type": "string"}},
+        "steps_status": {"type": "array", "items": {"type": "string"}},
+        "verdicts_kind": {"type": "array", "items": {"type": "string"}},
+        "verdicts_outcome": {"type": "array", "items": {"type": "string"}},
+        "config_drafts_state": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": false
     }
   },
   "required": ["task_states", "legacy"],

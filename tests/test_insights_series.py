@@ -118,18 +118,18 @@ with foundation.tx() as c:
         (lid2, utc_at(0, 9), utc_at(0, 10), t3_num),
     )
     c.execute(
-        "INSERT INTO steps (run_id, step, node, status, ok, runner, model, auth_mode, cost_usd, cost_nusd, paid_nusd, tokens_in, tokens_out, ts) "
-        "VALUES ('r-a1', 'plan', 'plan', 'done', 1, 'claude', 'claude-sonnet-4-6', 'api_key', 1.25, 1250000000, 1250000000, 100000, 20000, ?)",
+        "INSERT INTO steps (run_id, step, node, status, ok, runner, model, auth_mode, cost_nusd, paid_nusd, tokens_in, tokens_out, ts) "
+        "VALUES ('r-a1', 'plan', 'plan', 'done', 1, 'claude', 'claude-sonnet-4-6', 'api_key', 1250000000, 1250000000, 100000, 20000, ?)",
         (utc_at(1, 10),),
     )
     c.execute(
-        "INSERT INTO steps (run_id, step, node, status, ok, runner, model, auth_mode, cost_usd, cost_nusd, paid_nusd, tokens_in, tokens_out, ts) "
-        "VALUES ('r-a1', 'checks', 'checks', 'fault', 0, 'claude', 'claude-opus-4-6', 'api_key', 2.50, 2500000000, 2500000000, 50000, 10000, ?)",
+        "INSERT INTO steps (run_id, step, node, status, ok, runner, model, auth_mode, cost_nusd, paid_nusd, tokens_in, tokens_out, ts) "
+        "VALUES ('r-a1', 'checks', 'checks', 'fault', 0, 'claude', 'claude-opus-4-6', 'api_key', 2500000000, 2500000000, 50000, 10000, ?)",
         (utc_at(1, 11),),
     )
     c.execute(
-        "INSERT INTO steps (run_id, step, node, status, ok, runner, model, auth_mode, cost_usd, cost_nusd, paid_nusd, tokens_in, tokens_out, ts) "
-        "VALUES ('r-b1', 'checks', 'checks', 'fault', 0, 'claude', 'claude-sonnet-4-6', 'api_key', 0.75, 750000000, 750000000, 30000, 5000, ?)",
+        "INSERT INTO steps (run_id, step, node, status, ok, runner, model, auth_mode, cost_nusd, paid_nusd, tokens_in, tokens_out, ts) "
+        "VALUES ('r-b1', 'checks', 'checks', 'fault', 0, 'claude', 'claude-sonnet-4-6', 'api_key', 750000000, 750000000, 30000, 5000, ?)",
         (utc_at(0, 9),),
     )
 

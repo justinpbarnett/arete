@@ -254,7 +254,7 @@ def prune_rows(policy: retention.Policy, measured: Measured) -> RowsPruned:
 
         # 1. Firings: delete runs, steps, step_inputs, turn_index, feed rows and queue folder removal.
         firing_rows = c.execute(
-            f"SELECT id FROM runs WHERE {runs.FIRINGS} AND started < ?",  # noqa: S608
+            f"SELECT id FROM runs WHERE {runs.firings_sql(c)} AND started < ?",  # noqa: S608
             (firings_since,),
         ).fetchall()
         firing_ids = {r["id"] for r in firing_rows}

@@ -328,8 +328,8 @@ with db.tx() as conn:
         ],
     )
     conn.executemany(
-        "INSERT INTO steps (run_id, step, node, status, ok, seconds, ts, prompt_version, cost_usd, cost_nusd) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+        "INSERT INTO steps (run_id, step, node, status, ok, seconds, ts, prompt_version, cost_nusd) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         [
             ("r1", "plan", "plan", "done", 1, 10.0, "2026-11-28T10:00:10Z", "prompt/plan@aaa111222333"),
             ("r1", "build", "build", "done", 1, 50.0, "2026-11-28T10:01:00Z", "prompt/build@bbb111222333"),

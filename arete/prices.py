@@ -12,7 +12,6 @@ from pathlib import Path
 
 from . import paths, record, util
 
-SNAPSHOT_FILE = paths.STATE_DIR / "price-snapshot.json"
 MODELS_REL_PATH = "prices/models.toml"
 BILLING_REL_PATH = "prices/billing.toml"
 JEV_BUILTIN_PRICE_VERSION = "builtin:jev:v1"
@@ -421,19 +420,6 @@ def load_models(config_dir: Path | None = None, *, config_commit: str = "") -> t
             return parse_models_bytes(raw, config_commit=config_commit)
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError, TypeError):
             return None, None
-    if config_dir is None:
-        if (snap := load_snapshot_file()) is not None:
-            digest = hashlib.sha256(
-                json.dumps(snap, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            ).hexdigest()
-            return snap, {
-                "id": "",
-                "version": snap["version"],
-                "source": snap["source"],
-                "sha256": digest,
-                "path": SNAPSHOT_FILE.name,
-                "commit": "",
-            }
     return None, None
 
 
@@ -461,24 +447,6 @@ def load_billing(config_dir: Path | None = None, *, cfg=None, config_commit: str
     return BillingPolicy(models={}, local_providers=("ollama",), source="compat")
 
 
-def store(snapshot: dict) -> None:
-    util.write_json(SNAPSHOT_FILE, snapshot)
-
-
-def sync_snapshot_mirror(raw_models_toml: bytes) -> None:
-    snapshot, _ = parse_models_bytes(raw_models_toml)
-    store(snapshot)
-
-
-def load_snapshot_file() -> dict | None:
-    try:
-        stored = json.loads(Path(SNAPSHOT_FILE).read_text())
-        stored.pop("version", None)
-        return parse(stored)
-    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
-        return None
-
-
 def load() -> dict | None:
     models_file = paths.CONFIG_DIR / MODELS_REL_PATH
     if models_file.is_file():
@@ -487,39 +455,7 @@ def load() -> dict | None:
             return snapshot
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError, TypeError):
             pass
-    return load_snapshot_file()
-
-
-def migrate_snapshot(*, actor: str = "engine") -> str | None:
-    from . import configrepo
-
-    models_file = paths.CONFIG_DIR / MODELS_REL_PATH
-    if models_file.is_file():
-        try:
-            _, meta = parse_models_bytes(models_file.read_bytes())
-            return str(meta["id"])
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError, TypeError):
-            return None
-    snap = load_snapshot_file()
-    if snap is None:
-        return None
-    toml_text = render_models_toml(snap)
-    configrepo.ensure_repo()
-    with configrepo.writer_lock() as fence:
-        if models_file.is_file():
-            _, meta = parse_models_bytes(models_file.read_bytes())
-            return str(meta["id"])
-        _, base_blob = configrepo.read(MODELS_REL_PATH)
-        configrepo.commit(
-            {MODELS_REL_PATH: toml_text},
-            {MODELS_REL_PATH: base_blob},
-            actor=actor,
-            source="engine",
-            note="migrate price-snapshot.json to prices/models.toml",
-            fence=fence,
-        )
-    _, meta = parse_models_bytes(toml_text.encode("utf-8"))
-    return str(meta["id"])
+    return None
 
 
 def materialize_billing(cfg=None, *, actor: str = "engine") -> str | None:
@@ -594,7 +530,6 @@ def import_models(snapshot: dict, *, actor: str = "", note: str = "") -> dict:
                 note=note or f"import prices/models ({parsed['source']} {parsed['version']})",
                 fence=fence,
             )
-        store(parsed)
     _, meta = parse_models_bytes(raw, config_commit=commit_sha)
     return {"content_version": meta["id"], "commit": commit_sha, "snapshot": parsed, "meta": meta}
 

@@ -348,13 +348,19 @@ def reconcile_jev_usage(*, deadline: float | None = None) -> bool:
                 if "jev_receipt" not in delivery.data and usage.ok:
                     usage.ok = False
                     usage.error = "provider usage recovered without an accepted JEV verdict"
-                prior = conn.execute("SELECT ok, model, cost_usd, tokens_in, error, seconds FROM steps "
-                                     "WHERE run_id=? AND step=? AND try=1", (run, JEV_STEP)).fetchone()
+                if db.migration_applied(db.MONEY_CONTRACT_SCHEMA, conn):
+                    prior = conn.execute("SELECT ok, model, cost_nusd, tokens_in, error, seconds FROM steps "
+                                         "WHERE run_id=? AND step=? AND try=1", (run, JEV_STEP)).fetchone()
+                    expected_cost = util.nusd(usage.cost_usd)
+                else:
+                    prior = conn.execute("SELECT ok, model, cost_usd, tokens_in, error, seconds FROM steps "
+                                         "WHERE run_id=? AND step=? AND try=1", (run, JEV_STEP)).fetchone()
+                    expected_cost = usage.cost_usd
                 if prior is None:
                     pilot.require(conn.execute("SELECT 1 FROM runs WHERE id=?", (run,)).fetchone(), "JEV usage has no run")
                     record.step(run, JEV_STEP, usage, seconds, try_no=1)
                 else:
-                    pilot.require(tuple(prior) == (usage.ok, usage.model, usage.cost_usd, usage.tokens_in,
+                    pilot.require(tuple(prior) == (usage.ok, usage.model, expected_cost, usage.tokens_in,
                                                   usage.error, seconds), "JEV usage conflicts with a recorded step")
         except sqlite3.OperationalError as error:
             if not database_busy(error):

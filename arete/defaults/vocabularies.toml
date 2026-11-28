@@ -44,3 +44,74 @@ fault = true
 [legacy.done]
 state = "done"
 fault = false
+
+[stored]
+runs_status = [
+  "queued",
+  "running",
+  "pr",
+  "needs-info",
+  "skipped",
+  "noop",
+  "dry-run",
+  "failed",
+  "interrupted",
+  "superseded",
+  "merged",
+  "rejected",
+  "done",
+  "stopped",
+  "step",
+]
+runs_kind = [
+  "pipeline",
+  "miner",
+  "eval",
+  "experiment",
+  "draft",
+  "loop",
+  "session",
+  "chat",
+  "trial",
+  "merge-check",
+  "orchestrator",
+]
+steps_status = [
+  "queued",
+  "waiting",
+  "running",
+  "done",
+  "fault",
+]
+verdicts_kind = [
+  "push",
+  "proof",
+  "fixed",
+  "capture",
+  "feedback",
+  "changed",
+  "answered",
+]
+verdicts_outcome = [
+  "",
+  "waiting",
+  "approved",
+  "landed",
+  "merged",
+  "pushed",
+  "rejected",
+  "failed",
+  "replaced",
+  "filed",
+  "skipped",
+  "went on",
+]
+config_drafts_state = [
+  "draft",
+  "valid",
+  "invalid",
+  "active",
+  "declined",
+  "discarded",
+  "superseded",
+]
