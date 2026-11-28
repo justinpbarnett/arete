@@ -1889,7 +1889,7 @@ def _close_open_steps_in_tx(c, run_id: str) -> dict[str, float | int]:
     return increments
 
 
-def settle(run_id: str, fields: dict, end_line: str = "", base_version=None) -> dict | None:
+def settle(run_id: str, fields: dict, end_line: str = "", base_version=None, *, release_lease: bool = True) -> dict | None:
     from . import factory
     from . import tasks as task_store
 
@@ -1911,7 +1911,7 @@ def settle(run_id: str, fields: dict, end_line: str = "", base_version=None) -> 
             from . import insights
 
             insights.release_interrupted_feedback(run_id)
-        if settled.get("lease_id") is not None:
+        if release_lease and settled.get("lease_id") is not None:
             from .. import leases
 
             outcome = "expired" if settled["status"] == "interrupted" else "released"
@@ -1920,6 +1920,12 @@ def settle(run_id: str, fields: dict, end_line: str = "", base_version=None) -> 
             insert_feed(run_id, "end", end_line)
         if settled["kind"] == "pipeline" and settled["status"] == "needs-info":
             _sync_inbox_runs(c)
+        from . import db as foundation_db
+
+        if foundation_db.in_write():
+            from .. import run_streams
+
+            foundation_db.after_commit(lambda rid=run_id: run_streams.notify(rid))
         return settled
 
 

@@ -167,26 +167,9 @@ def is_live(run_row: dict, conn=None) -> bool:
         lease_row = device_store.lease_get(int(lease_id), connect=connect)
     elif run_row.get("id"):
         lease_row = device_store.latest_lease_for_run(str(run_row["id"]), connect=connect)
-    if lease_row is not None:
-        if lease_row["released"] is not None:
-            return False
-        if lease_row["expires"] < now_iso:
-            return False
-        device_name = str(lease_row.get("device") or run_row.get("device") or "local")
-        pid = run_row.get("pid")
-        if device_name in ("", "local"):
-            if pid is not None:
-                return int(pid) > 0 and not worker_exited(pid)
-            if not lease_row.get("token_hash"):
-                return bool(run_row.get("lock") and util.lock_is_held(run_row["lock"]))
-        return True
-    # Legacy row with no lease: fall back to process/lock liveness.
-    pid = run_row.get("pid")
-    if pid and worker_exited(pid):
+    if lease_row is None:
         return False
-    if lock := run_row.get("lock"):
-        return util.lock_is_held(lock)
-    return bool(pid and util.pid_alive(pid))
+    return lease_row["released"] is None and lease_row["expires"] >= now_iso
 
 
 def owns_lock(run_id: str, lock: str, conn=None) -> bool:
@@ -303,6 +286,8 @@ def settle_dead_on_lock(c, lock: str, *, now_iso: str | None = None) -> list[dic
         if lease_id is not None:
             lease_row = c.execute("SELECT * FROM leases WHERE id = ? AND released IS NULL", (int(lease_id),)).fetchone()
             if lease_row is not None:
+                from .store import outbox as outbox_store
+
                 lid = int(lease_row["id"])
                 c.execute(
                     "UPDATE leases SET epoch = epoch + 1, released = ?, outcome = 'expired', "
@@ -310,6 +295,7 @@ def settle_dead_on_lock(c, lock: str, *, now_iso: str | None = None) -> list[dic
                     (now, lid),
                 )
                 device_store.kill_lease_tokens(c, lid, now)
+                outbox_store.hold_for_lapsed_lease(c, row["id"], now, reason="lease lapsed")
                 updated_lease = dict(c.execute("SELECT * FROM leases WHERE id = ?", (lid,)).fetchone())
                 emit_changed(c, updated_lease)
                 if foundation.in_write():
@@ -508,12 +494,24 @@ def http_release(
     *,
     outcome: str = "released",
     node: str = "worker",
+    streams: dict[str, int] | None = None,
 ) -> dict:
+    from . import run_streams
+
     actor = f"run:{run_id}/{node or 'worker'}" if run_id else f"lease:{lease_id}"
     final_outcome = outcome if outcome in ("released", "deleted", "kept", "") else "released"
     now_iso = util.iso()
     with principals.acting(actor), event_store.request_scope(f"lease:{lease_id}"), foundation.tx(fenced=False) as c:
-        _check_lease_fence_in_tx(c, lease_id, epoch, run_id)
+        lease_row = _check_lease_fence_in_tx(c, lease_id, epoch, run_id)
+        effective_run_id = lease_row.get("run_id") or run_id
+        if effective_run_id:
+            missing = run_streams.check_streams_complete_in_tx(c, str(effective_run_id), streams, now_iso=now_iso)
+            if missing:
+                raise contract.Problem(
+                    "streams_incomplete",
+                    "Run streams are incomplete; deliver all stream lines before releasing the lease.",
+                    missing=missing,
+                )
         c.execute(
             "UPDATE leases SET epoch = epoch + 1, released = ?, outcome = ?, token_hash = '', "
             "version = version + 1 WHERE id = ? AND epoch = ? AND released IS NULL",
@@ -800,11 +798,33 @@ def lapse(
             updated = dict(c.execute("SELECT * FROM leases WHERE id = ?", (row["id"],)).fetchone())
             emit_changed(c, updated)
             if updated["run_id"]:
+                from . import run_streams
+                from .store import insights as insights_store
+                from .store import outbox as outbox_store
                 from .store import runs as run_store
 
-                run_row = c.execute("SELECT * FROM runs WHERE id = ?", (updated["run_id"],)).fetchone()
+                rid = str(updated["run_id"])
+                outbox_store.hold_for_lapsed_lease(c, rid, recheck_now, reason="lease lapsed")
+                run_row = c.execute("SELECT * FROM runs WHERE id = ?", (rid,)).fetchone()
                 if run_row is not None and run_row["status"] == "running":
-                    record.interrupt(run_store.run_row(run_row))
+                    rdict = run_store.run_row(run_row)
+                    status = record.dead_status_in_tx(c, rdict)
+                    summary = record.STOPPED if status == "stopped" else record.INTERRUPTED
+                    settled = run_store.settle(
+                        rid,
+                        {"status": status, "finished": recheck_now, "summary": summary},
+                        end_line=f"{status}: {summary}",
+                        release_lease=False,
+                    )
+                    if settled is not None:
+                        if rdict["kind"] in record.TICKET_KINDS and (rdict["kind"] != "pipeline" or status == "failed"):
+                            insights_store.release_interrupted_feedback(rid)
+                        foundation.after_commit(
+                            lambda r=rid, st=status, fin=recheck_now, sm=summary: record.mark(
+                                r, "result", at=fin, status=st, summary=sm,
+                            )
+                        )
+                        foundation.after_commit(lambda r=rid: run_streams.notify(r))
             lapsed.append(int(updated["id"]))
     for lid in lapsed:
         wake(lid)

@@ -366,6 +366,7 @@ class TicketProgressTests(ProgressFixture):
 
 if __name__ == "__main__":
     root, state, producer = Path(sys.argv[1]), *sys.argv[2:]
+    db.mark_writer(True)
     with progress_workspace(root):
         if producer.isdecimal():
             poll_dependencies(root, state, at_capacity=True, held=int(producer))

@@ -289,11 +289,88 @@ def _default_provider(which: str, name: str, auth_mode: str, explicit: str = "")
     )
 
 
+def _ask_server_env(run_id: str, step_name: str, try_no: int) -> dict[str, str]:
+    if not run_id:
+        return {}
+    from . import worker_lease, worker_listener
+
+    attempt_no = max(1, int(try_no or 1))
+    adopted = worker_lease.current()
+    if adopted is not None and adopted.run_id == run_id:
+        try:
+            tok, base_url = adopted.issue_ask_token(step_name or "ask", attempt_no)
+            return {
+                owner_asks.ASK_TOKEN_ENV: tok,
+                owner_asks.ASK_URL_ENV: base_url,
+                owner_asks.ASK_RUN_ENV: run_id,
+                owner_asks.ASK_STEP_ENV: step_name or "ask",
+                owner_asks.ASK_TRY_ENV: str(attempt_no),
+            }
+        except (OSError, worker_lease.WorkerError):
+            return {}
+    base_url = worker_listener.current_url()
+    if base_url and paths.DB_FILE.exists():
+        from . import principals
+        from .store import db as db_store
+        from .store import tokens as token_store
+
+        if db_store.is_writer():
+            try:
+                with db_store.tx(fenced=False) as c:
+                    row = c.execute("SELECT lease_id FROM runs WHERE id = ?", (run_id,)).fetchone()
+                    lid = int(row["lease_id"]) if row and row["lease_id"] is not None else None
+                    token_store.ensure_key(c)
+                    _, tok = token_store.insert(
+                        c,
+                        principals.owner(),
+                        f"ask:{run_id}:{step_name or 'ask'}:{attempt_no}",
+                        ["inbox:raise", "read"],
+                        kind="ask",
+                        expires=util.iso(util.now() + timedelta(minutes=60)),
+                        lease_id=lid,
+                        run_id=run_id,
+                    )
+                return {
+                    owner_asks.ASK_TOKEN_ENV: tok,
+                    owner_asks.ASK_URL_ENV: base_url,
+                    owner_asks.ASK_RUN_ENV: run_id,
+                    owner_asks.ASK_STEP_ENV: step_name or "ask",
+                    owner_asks.ASK_TRY_ENV: str(attempt_no),
+                }
+            except Exception:
+                return {}
+    return {}
+
+
+def _settings_ab(settings) -> tuple[str, str, dict | None]:
+    if not settings or not getattr(settings, "ab_name", ""):
+        return "", "", None
+    ab_name = str(settings.ab_name or "")
+    ab_side = str(getattr(settings, "ab_side", "") or "")
+    raw_arm = getattr(settings, "ab_arm", "")
+    arm_dict: dict | None = None
+    if isinstance(raw_arm, dict):
+        arm_dict = raw_arm
+    elif isinstance(raw_arm, str) and raw_arm.strip():
+        try:
+            parsed = json.loads(raw_arm)
+            if isinstance(parsed, dict):
+                arm_dict = parsed
+        except ValueError:
+            arm_dict = {}
+    else:
+        arm_dict = {}
+    return ab_name, ab_side, arm_dict
+
+
 def _begin_step_row(step_id: int | None, auth: accounts.Auth, *, device: str, which: str, model: str,
                     provider: str, auth_mode: str, resume: Session) -> tuple[str | None, str, Result | None]:
+    from .store import db as db_store
+
     rver = record.runner_version_of(which)
-    if step_id is None:
-        return None, rver, None
+    if step_id is None or not db_store.is_writer():
+        acct_id = _resolve_account_id(auth) if paths.DB_FILE.exists() else None
+        return acct_id, rver, None
     acct_id = _resolve_account_id(auth) if paths.DB_FILE.exists() else None
     try:
         run_store.start_step(
@@ -359,18 +436,21 @@ def run(prompt: str, cwd: Path | str, *, model: str = "", runner: str = "", trac
     def queue_row() -> int | None:
         if not trace[0] or not paths.DB_FILE.exists() or os.environ.get("ARETE_DRY_RUN_NO_PERSIST") == "1":
             return None
+        if not db_store.is_writer():
+            return None
         try:
             return run_store.queue_step(
                 trace[0], trace[1], try_no, chat_id=resolved_chat_id,
                 effort=kw.get("effort", ""), tier=tier, kind=kind,
             )
-        except (sqlite3.Error, db_store.NoDatabase, db_store.IncompatibleSchema):
+        except (sqlite3.Error, db_store.NoDatabase, db_store.IncompatibleSchema, db_store.NotWriter):
             return None
 
     step_id = queue_row()
     prior = route
     chosen_by = {"launch": 1, "selection": prior} if prior else None
     atom = settings.step if settings else ""
+    ab_name, ab_side, ab_arm = _settings_ab(settings)
     try:
         refusal = refusal or guard.launch_refusal(trace[0], cwd, kw.get("add_dirs") or [])
         if refusal:
@@ -412,7 +492,8 @@ def run(prompt: str, cwd: Path | str, *, model: str = "", runner: str = "", trac
             sid, step_id = step_id, None
             return attempt(which, name, text, cwd, kept, cfg, trace, record_id, target, kw, tier, kind,
                            replay_auth, {"launch": 1, **({"selection": route} if route else {})}, try_no,
-                           atom, step_id=sid, chat_id=resolved_chat_id, account_id=acct_id, runner_version=rver)
+                           atom, step_id=sid, chat_id=resolved_chat_id, account_id=acct_id, runner_version=rver,
+                           ab=ab_name, ab_side=ab_side, ab_arm=ab_arm)
         if not target.remote:
             repo = repo or cfg.repo_for_work_dir(cwd)
         size = routing.routing_size(prompt, settings, kw)
@@ -471,7 +552,7 @@ def run(prompt: str, cwd: Path | str, *, model: str = "", runner: str = "", trac
                 step_id = None
                 return Result(ok=False, runner=chosen_route.runner, model=name, error=err_text)
             text, session = session_for(trip, picked, prompt, fresh_prompt, previous, kw, record_id)
-            launch_kw = launch_kwargs(kw, picked, trip, trace, ask_jev, say, cwd=cwd, claude_tools=claude_tools)
+            launch_kw = launch_kwargs(kw, picked, trip, trace, ask_jev, say, cwd=cwd, claude_tools=claude_tools, try_no=try_no)
             openrouter = routing.claude_openrouter(chosen_route.runner, chosen_route.provider)
             config_run = session.openrouter_run or record_id
             if openrouter:
@@ -517,7 +598,7 @@ def run(prompt: str, cwd: Path | str, *, model: str = "", runner: str = "", trac
             has_account = bool(picked.auth.identity or picked.auth.credential)
             sid, step_id = step_id, None
             with ExitStack() as after_attempt:
-                if has_account and (picked.selected is None or picked.selected.using_login or picked.selected.key_available):
+                if db_store.is_writer() and has_account and (picked.selected is None or picked.selected.using_login or picked.selected.key_available):
                     local_claude = sys.platform == "linux" and chosen_route.runner == "claude" and not target.remote
                     if accounts.record_resolved(picked.auth, defer_unconfigured=local_claude):
                         after_attempt.callback(enroll_after_attempt, picked)
@@ -526,7 +607,8 @@ def run(prompt: str, cwd: Path | str, *, model: str = "", runner: str = "", trac
                     res = attempt(chosen_route.runner, picked.name, text, cwd, session, cfg, trace, record_id, target,
                                   launch_kw, tier, kind, picked.auth, route, try_no, atom,
                                   openrouter_quote=chosen_route.price if openrouter else None,
-                                  step_id=sid, chat_id=resolved_chat_id, account_id=acct_id, runner_version=rver)
+                                  step_id=sid, chat_id=resolved_chat_id, account_id=acct_id, runner_version=rver,
+                                  ab=ab_name, ab_side=ab_side, ab_arm=ab_arm)
             res.credential, res.effort, res.requested_effort, res.skipped = (
                 chosen_route.credential, chosen_route.effort, trip.request.effort, skipped)
             if res.session.id:
@@ -535,7 +617,7 @@ def run(prompt: str, cwd: Path | str, *, model: str = "", runner: str = "", trac
                 if openrouter:
                     res.session = replace(res.session, openrouter_model=picked.name, openrouter_run=config_run)
             if not res.usage_limit:
-                if res.ok and paths.DB_FILE.exists() and devices_store.holds():
+                if db_store.is_writer() and res.ok and paths.DB_FILE.exists() and devices_store.holds():
                     scopes = [found for a in picked.auths for s in routing.limit_scopes(a, picked.name)
                               for found in (accounts.scope(a, s, picked.unknown),
                                             accounts.legacy_scope(a, s, picked.unknown))
@@ -546,9 +628,10 @@ def run(prompt: str, cwd: Path | str, *, model: str = "", runner: str = "", trac
             why = (f"{chosen_route.runner} model overloaded" if limit.kind == "overloaded"
                    else f"{chosen_route.runner} provider could not be reached" if limit.kind == "unreachable"
                    else f"{chosen_route.runner} {limit.kind or 'usage'} limit reached")
-            for a in picked.auths:
-                if hold_scope := accounts.scope(a, limit.scope, picked.unknown):
-                    devices_store.hold(hold_scope, limit.until, why)
+            if db_store.is_writer():
+                for a in picked.auths:
+                    if hold_scope := accounts.scope(a, limit.scope, picked.unknown):
+                        devices_store.hold(hold_scope, limit.until, why)
             limited.append(res)
             previous = Stopped(res, picked)
             key = routing.route_key(chosen_route)
@@ -560,7 +643,7 @@ def run(prompt: str, cwd: Path | str, *, model: str = "", runner: str = "", trac
                                     picked.auth)
             say(f"{routing.hold_words({'why': why, 'until': limit.until})}, trying another route")
     except BaseException as exc:
-        if step_id is not None:
+        if step_id is not None and db_store.is_writer():
             run_store.fail_step(step_id, record.failure(exc), runner=which, model=name)
         raise
 
@@ -932,7 +1015,8 @@ def reserved(name: str) -> str:
 
 
 def launch_kwargs(base: dict, picked: Picked, trip: Trip, trace: tuple[str, str], ask_jev: bool,
-                  say: Callable[[str], None], *, cwd: Path | str | None = None, claude_tools: tuple[str, ...] = ()) -> dict:
+                  say: Callable[[str], None], *, cwd: Path | str | None = None, claude_tools: tuple[str, ...] = (),
+                  try_no: int = 1) -> dict:
     kw = {k: list(v) if isinstance(v, list) else v for k, v in base.items()}
     cfg, repo, target = trip.cfg, trip.repo, trip.target
     which = picked.candidate.runner
@@ -981,11 +1065,14 @@ def launch_kwargs(base: dict, picked: Picked, trip: Trip, trace: tuple[str, str]
         browser.with_note(kw, owner_asks.WITHHELD)
     elif asking:
         browser.with_note(kw, owner_asks.NOTE)
+        ask_env = _ask_server_env(trace[0], trace[1], try_no)
         if which in ("claude", "codex"):
-            kw["mcp_config"] = owner_asks.with_server(kw.get("mcp_config") or "")
+            kw["mcp_config"] = owner_asks.with_server(kw.get("mcp_config") or "", env=ask_env or None)
             kw["allowed_tools"] = [*(kw.get("allowed_tools") or []), owner_asks.RULE]
         elif which == "pi":
             kw["ask_owner"] = True
+            if ask_env:
+                kw["extra_env"] = {**(kw.get("extra_env") or {}), **ask_env}
     if trip.tokens is not None:
         kw["max_tokens"] = trip.tokens()
     if which == "claude":
@@ -1195,7 +1282,7 @@ def attempt(which: str, name: str, prompt: str, cwd: Path | str, resume: Session
             kind: str = "", auth: accounts.Auth | None = None, route: dict | None = None, try_no: int = 0,
             atom: str = "", *, openrouter_quote: routing.Quote | None = None,
             step_id: int | None = None, chat_id: int | None = None, account_id: str | None = None,
-            runner_version: str = "") -> Result:
+            runner_version: str = "", ab: str = "", ab_side: str = "", ab_arm: dict | None = None) -> Result:
     auth = auth or (authentication(name, which, cfg=cfg, device=target) if which != REPLAY else accounts.Auth())
     if target.remote and which == "claude":
         kw["leaf"] = f"{record.slug(trace[1])}-{try_no}"
@@ -1269,11 +1356,12 @@ def attempt(which: str, name: str, prompt: str, cwd: Path | str, resume: Session
 
         from .store import db as foundation
 
-        with suppress(sqlite3.Error, foundation.NoDatabase, foundation.IncompatibleSchema):
-            run_store.set_step_billing_context(
-                step_id,
-                json.dumps(billing_ctx, sort_keys=True, separators=(",", ":")),
-            )
+        if foundation.is_writer():
+            with suppress(sqlite3.Error, foundation.NoDatabase, foundation.IncompatibleSchema):
+                run_store.set_step_billing_context(
+                    step_id,
+                    json.dumps(billing_ctx, sort_keys=True, separators=(",", ":")),
+                )
     subject = f"{record_id}/{trace[1]}" if record_id else trace[1]
 
     def safe_line(line):
@@ -1314,6 +1402,7 @@ def attempt(which: str, name: str, prompt: str, cwd: Path | str, resume: Session
 
     def persist(res: Result) -> None:
         from .store import blobs as blob_store
+        from .store import db as foundation
 
         try:
             if trace[0]:
@@ -1328,8 +1417,12 @@ def attempt(which: str, name: str, prompt: str, cwd: Path | str, resume: Session
                                  prompt_version=step_prompt_version, prompt_level=step_prompt_level,
                                  schema_version=step_schema_version,
                                  step_id=step_id, chat_id=chat_id, device=target.name, account_id=account_id,
-                                 runner_version=rec.runner_version or rver, unread=rec.unread_count)
-                if rec.unread_count > 0 and paths.DB_FILE.exists():
+                                 runner_version=rec.runner_version or rver, unread=rec.unread_count,
+                                 atom=atom, ab=ab, ab_side=ab_side, ab_arm=ab_arm,
+                                 record_name=rec.path.name if rec.path else "", started_at=rec.at,
+                                 auth_modes=list(res.modes), paid_usd=res.paid_usd, credential=res.credential,
+                                 billing_context=billing_ctx, first_unknown=rec.first_unknown, write_mark=True)
+                if rec.unread_count > 0 and paths.DB_FILE.exists() and foundation.is_writer():
                     from .store import incidents as incident_store
 
                     alert_key = f"record:unread:{which}:{rec.runner_version or rver}:{rec.first_unknown or 'unknown'}"
@@ -1338,7 +1431,7 @@ def attempt(which: str, name: str, prompt: str, cwd: Path | str, resume: Session
         except BaseException as error:
             rec.finish(replace(res, ok=False, error=scrub.text(
                 f"cost is not in steps: {record.failure(error)}; {res.error}", "record", subject, extra=hidden)),
-                time.monotonic() - started)
+                time.monotonic() - started, write_mark=rec._worker is None)
             raise
 
     def keep_lost(error: BaseException) -> None:

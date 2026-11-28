@@ -1627,14 +1627,20 @@ def raise_manual(body: dict, *, credential=None) -> dict:
             raise contract.Problem("not_found", f"No run {run_id}")
         ask_id = str(ask.get("id") or f"{run_id}-a{util.now().strftime('%H%M%S%f')}")
         step = str(ask.get("step") or "ask")
-        call = str(ask.get("call") or "ask")
+        call = str(ask.get("call") or step)
+        try_no = int(ask.get("try") or 0)
         why = str(ask.get("why") or "")
         tried = str(ask.get("tried") or "")
         session = ask.get("session") if isinstance(ask.get("session"), dict) else {}
         with foundation.tx() as c:
+            if try_no > 0 and asks_store.has_open_attempt_ask(c, run_id, step, try_no):
+                raise contract.Problem(
+                    "already_open",
+                    f"An open ask already exists for {run_id} step {step} try {try_no}.",
+                )
             asks_store.ask_add(
                 ask_id, run_id, run["repo"] or "", str(run["issue"] or ""), step, call, why, tried,
-                questions, session, recovery_route="owner",
+                questions, session, recovery_route="owner", try_no=try_no,
             )
             item = inbox_store.get_open_by_subject(f"ask:{ask_id}", connect=lambda: nullcontext(c))
         if not item:

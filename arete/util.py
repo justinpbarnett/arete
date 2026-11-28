@@ -664,6 +664,10 @@ def mark_holder(f: TextIO, pid: int) -> None:
     f.flush()
 
 
+_SELF_LOCKS_GUARD = threading.Lock()
+_SELF_LOCKS: dict[tuple[int, str], int] = {}
+
+
 def lock_file(name: str) -> TextIO:
     paths.ensure_dirs()
     return open(paths.LOCKS_DIR / f"{name}.lock", "a")
@@ -671,8 +675,50 @@ def lock_file(name: str) -> TextIO:
 
 @contextmanager
 def lock(name: str, wait: bool = False):
+    path = paths.LOCKS_DIR / f"{name}.lock"
     with lock_file(name) as f:
-        yield take_lock(f, wait)
+        got = take_lock(f, wait)
+        key = (os.getpid(), str(path))
+        if got:
+            with _SELF_LOCKS_GUARD:
+                _SELF_LOCKS[key] = _SELF_LOCKS.get(key, 0) + 1
+        try:
+            yield got
+        finally:
+            if got:
+                with _SELF_LOCKS_GUARD:
+                    left = _SELF_LOCKS.get(key, 0) - 1
+                    if left <= 0:
+                        _SELF_LOCKS.pop(key, None)
+                    else:
+                        _SELF_LOCKS[key] = left
+
+
+def lock_held_by_self(name: str, *, path: Path | None = None) -> bool:
+    target = path if path is not None else (paths.LOCKS_DIR / f"{name}.lock")
+    with _SELF_LOCKS_GUARD:
+        return _SELF_LOCKS.get((os.getpid(), str(target)), 0) > 0
+
+
+def serve_lock_held_by_other() -> bool:
+    db_locks = paths.DB_FILE.parent / "locks"
+    lock_path = (paths.LOCKS_DIR if paths.LOCKS_DIR.parent == paths.DB_FILE.parent else db_locks) / "serve.lock"
+    if lock_held_by_self("serve", path=lock_path):
+        return False
+    try:
+        with lock_path.open() as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            holder = lock_path.read_text(encoding="utf-8", errors="ignore").strip()
+            if holder == str(os.getpid()):
+                return False
+        except OSError:
+            pass
+        return True
+    except FileNotFoundError:
+        return False
+    return False
 
 
 def hold_lock(name: str) -> TextIO:

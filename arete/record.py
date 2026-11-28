@@ -255,6 +255,8 @@ def attach_pin(run_id: str, resolution, *, pid: int | None = None) -> None:
 
 
 def claim(run_id: str, *, pid: int | None = None, resolution=None, **fields) -> bool:
+    from . import worker_lease
+
     actual_pid = os.getpid() if pid is None else pid
     blob_rows: tuple[tuple[str, str, int], ...] = ()
     update_fields = {
@@ -279,6 +281,33 @@ def claim(run_id: str, *, pid: int | None = None, resolution=None, **fields) -> 
             update_fields["adw_version"] = resolution.adw_version
         if "adw_rule" not in fields and resolution.adw_rule is not None:
             update_fields["adw_rule"] = resolution.adw_rule
+    if (adopted := worker_lease.current()) is not None and adopted.run_id == run_id:
+        with (blob_store.lock() if resolution is not None else contextlib.nullcontext()):
+            if resolution is not None:
+                blob_rows = resolution.write_blobs()
+        pin_payload: dict[str, object] | None = None
+        if resolution is not None:
+            pin_payload = {
+                "blob_rows": [list(r) for r in blob_rows],
+                "settings_snapshots": resolution.settings_snapshots or {},
+            }
+        try:
+            res = adopted.note(
+                status="running",
+                expect=["queued", "running"],
+                fields=update_fields,
+                **({"pin": pin_payload} if pin_payload is not None else {}),
+            )
+        except worker_lease.WorkerError as err:
+            if err.status == 409 and err.code == "invalid_state":
+                return False
+            raise
+        if resolution is not None:
+            existing = res.get("run") or run_store.run_get(run_id)
+            if existing is not None:
+                resolution.payer = existing.get("payer")
+            util.write_durably(paths.RUNS_DIR / run_id / "resolved.json", resolution.resolved_bytes, 0o600)
+        return True
     with (blob_store.lock() if resolution is not None else contextlib.nullcontext()):
         if resolution is not None:
             blob_rows = resolution.write_blobs()
@@ -315,18 +344,53 @@ def read_launch(run_id: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _serialize_step_call(res, seconds: float) -> dict[str, object]:
+    return {
+        "ok": bool(res.ok),
+        "text": str(getattr(res, "text", "") or ""),
+        "error": str(getattr(res, "error", "") or ""),
+        "runner": str(getattr(res, "runner", "") or ""),
+        "model": str(getattr(res, "model", "") or ""),
+        "provider": str(getattr(res, "provider", "") or ""),
+        "auth_mode": str(getattr(res, "auth_mode", "") or ""),
+        "cost_usd": float(getattr(res, "cost_usd", 0.0) or 0.0),
+        "cost_nusd": getattr(res, "cost_nusd", None),
+        "paid_nusd": getattr(res, "paid_nusd", None),
+        "price_version": str(getattr(res, "price_version", "") or ""),
+        "tokens_in": int(getattr(res, "tokens_in", 0) or 0),
+        "tokens_out": int(getattr(res, "tokens_out", 0) or 0),
+        "cache_read": int(getattr(res, "cache_read", 0) or 0),
+        "cache_write": int(getattr(res, "cache_write", 0) or 0),
+        "first_context_tokens": int(getattr(res, "first_context_tokens", 0) or 0),
+        "turns": int(getattr(res, "turns", 0) or 0),
+        "seconds": round(float(seconds or 0.0), 2),
+        "api_seconds": round(float(getattr(res, "api_seconds", 0.0) or 0.0), 2),
+        "paid_usd": float(getattr(res, "paid_usd", 0.0) or 0.0),
+        "effort": str(getattr(res, "effort", "") or ""),
+        "credential": str(getattr(res, "credential", "") or ""),
+    }
+
+
 def step(run_id: str, name: str, res, seconds: float, effort: str = "", tier: str = "", kind: str = "",
          try_no: int = 0, auth_mode: str = "", *, inputs: Sequence[dict] = (), settings_sha: str = "",
          settings_snapshots: dict[str, str] | None = None,
          blob_rows: tuple[tuple[str, str, int], ...] = (),
          prompt_version: str = "", prompt_level: str = "", schema_version: str = "",
          step_id: int | None = None, chat_id: int | None = None, device: str = "",
-         account_id: str | None = None, runner_version: str = "", unread: int = 0) -> None:
+         account_id: str | None = None, runner_version: str = "", unread: int = 0,
+         atom: str = "", ab: str = "", ab_side: str = "", ab_arm: dict | None = None,
+         record_name: str = "", started_at: str = "", auth_modes: Sequence[str] = (),
+         paid_usd: float | None = None, credential: str = "", billing_context: dict | None = None,
+         first_unknown: str = "", write_mark: bool = False) -> None:
     steps(run_id, name, [(res, seconds)], effort, tier, kind, try_no, auth_mode,
           inputs=inputs, settings_sha=settings_sha, settings_snapshots=settings_snapshots,
           blob_rows=blob_rows, prompt_version=prompt_version, prompt_level=prompt_level,
           schema_version=schema_version, step_id=step_id, chat_id=chat_id, device=device,
-          account_id=account_id, runner_version=runner_version, unread=unread)
+          account_id=account_id, runner_version=runner_version, unread=unread,
+          atom=atom, ab=ab, ab_side=ab_side, ab_arm=ab_arm,
+          record_name=record_name, started_at=started_at, auth_modes=auth_modes,
+          paid_usd=paid_usd, credential=credential, billing_context=billing_context,
+          first_unknown=first_unknown, write_mark=write_mark)
 
 
 def steps(run_id: str, name: str, calls, effort: str = "", tier: str = "", kind: str = "",
@@ -335,12 +399,110 @@ def steps(run_id: str, name: str, calls, effort: str = "", tier: str = "", kind:
           blob_rows: tuple[tuple[str, str, int], ...] = (),
           prompt_version: str = "", prompt_level: str = "", schema_version: str = "",
           step_id: int | None = None, chat_id: int | None = None, device: str = "",
-          account_id: str | None = None, runner_version: str = "", unread: int = 0) -> None:
-    run_store.insert_steps(run_id, name, calls, effort, tier, kind, try_no, auth_mode,
-                           inputs=inputs, settings_sha=settings_sha, settings_snapshots=settings_snapshots,
-                           blob_rows=blob_rows, prompt_version=prompt_version, prompt_level=prompt_level,
-                           schema_version=schema_version, step_id=step_id, chat_id=chat_id, device=device,
-                           account_id=account_id, runner_version=runner_version, unread=unread)
+          account_id: str | None = None, runner_version: str = "", unread: int = 0,
+          atom: str = "", ab: str = "", ab_side: str = "", ab_arm: dict | None = None,
+          record_name: str = "", started_at: str = "", auth_modes: Sequence[str] = (),
+          paid_usd: float | None = None, credential: str = "", billing_context: dict | None = None,
+          first_unknown: str = "", write_mark: bool = False) -> None:
+    from . import worker_lease
+
+    call_list = list(calls)
+    if (adopted := worker_lease.current()) is not None and adopted.run_id == run_id:
+        primary_res = call_list[0][0] if call_list else agent.Result(ok=True)
+        effective_try = int(try_no) if try_no and int(try_no) > 0 else 1
+        payload: dict[str, object] = {
+            "step": name,
+            "status": "done" if primary_res.ok else "fault",
+            "ok": bool(primary_res.ok),
+            "calls": [_serialize_step_call(r, s) for r, s in call_list],
+            "effort": effort or "",
+            "tier": tier or "",
+            "kind": kind or "",
+            "auth_mode": auth_mode or "",
+            "inputs": list(inputs),
+            "settings_sha": settings_sha or "",
+            "blob_rows": [list(br) for br in blob_rows],
+            "prompt_version": prompt_version or "",
+            "prompt_level": prompt_level or "",
+            "schema_version": schema_version or "",
+            "device": device or "",
+            "runner_version": runner_version or "",
+            "unread": int(unread or 0),
+            "write_mark": bool(write_mark),
+        }
+        if settings_snapshots:
+            payload["settings_snapshots"] = settings_snapshots
+        if step_id is not None:
+            payload["step_id"] = int(step_id)
+        if chat_id is not None:
+            payload["chat_id"] = int(chat_id)
+        if account_id is not None:
+            payload["account_id"] = account_id
+        if atom:
+            payload["atom"] = atom
+        if ab:
+            payload["ab"] = ab
+        if ab_side:
+            payload["ab_side"] = ab_side
+        if ab_arm is not None:
+            payload["ab_arm"] = ab_arm
+        if record_name:
+            payload["record"] = record_name
+        if started_at:
+            payload["at"] = started_at
+        if auth_modes:
+            payload["auth_modes"] = list(auth_modes)
+        if paid_usd is not None:
+            payload["paid_usd"] = float(paid_usd)
+        if credential:
+            payload["credential"] = credential
+        if billing_context is not None:
+            payload["billing_context"] = billing_context
+        if first_unknown:
+            payload["first_unknown"] = first_unknown
+        adopted.report_step(name, effective_try, payload)
+        return
+
+    with foundation.tx():
+        run_store.insert_steps(run_id, name, call_list, effort, tier, kind, try_no, auth_mode,
+                               inputs=inputs, settings_sha=settings_sha, settings_snapshots=settings_snapshots,
+                               blob_rows=blob_rows, prompt_version=prompt_version, prompt_level=prompt_level,
+                               schema_version=schema_version, step_id=step_id, chat_id=chat_id, device=device,
+                               account_id=account_id, runner_version=runner_version, unread=unread)
+        labels = {k: v for k, v in (("atom", atom), ("ab", ab), ("ab_side", ab_side)) if v}
+        if labels:
+            effective_try = int(try_no) if try_no and int(try_no) > 0 else run_store.step_tries(run_id, name)
+            run_store.label_step(run_id, name, effective_try, **labels)
+        if ab and atom and ab_arm is not None:
+            run_store.hold_ab(run_id, atom, ab, ab_side, ab_arm)
+        if write_mark and call_list:
+            primary_res = call_list[0][0]
+            mark_kw: dict[str, object] = {
+                "at": started_at or util.iso(),
+                "step": name,
+                "record": record_name,
+                "runner": primary_res.runner,
+                "model": primary_res.model,
+                "ok": primary_res.ok,
+                "auth_mode": primary_res.auth_mode or auth_mode,
+                "provider": primary_res.provider,
+                "seconds": round(sum(s for _, s in call_list), 1),
+                "cost_usd": sum(r.cost_usd for r, _ in call_list),
+                "turns": sum(r.turns for r, _ in call_list),
+            }
+            if atom:
+                mark_kw["atom"] = atom
+            if auth_modes:
+                mark_kw["auth_modes"] = list(auth_modes)
+            if paid_usd is not None:
+                mark_kw["paid_usd"] = paid_usd
+            if credential:
+                mark_kw["credential"] = credential
+            if effort:
+                mark_kw["effort"] = effort
+            if primary_res.error:
+                mark_kw["error"] = util.first_line(primary_res.error, 300)
+            foundation.after_commit(lambda rid=run_id, kw=mark_kw: mark(rid, "agent", **kw))
 
 
 def correct(run_id: str, usd: float, why: str, auth_mode: str = "subscription") -> None:
@@ -370,25 +532,37 @@ def correct(run_id: str, usd: float, why: str, auth_mode: str = "subscription") 
     )
 
 
-def label_step(run_id: str, step: str, try_no: int, **labels) -> None:
-    run_store.label_step(run_id, step, try_no, **labels)
-
-
-def hold_ab(run_id: str, role: str, name: str, side: str, arm: dict) -> None:
-    run_store.hold_ab(run_id, role, name, side, arm)
-
-
 def metered_spent(run_id: str) -> float:
     return run_store.paid_by_run([run_id]).get(run_id, 0.0)
 
 
 def note(run_id: str, *, base_version=None, **fields) -> None:
+    from . import worker_lease
+
     if "status" in fields:
-        raise ValueError("use move to change a run\'s status")
+        raise ValueError("use move to change a run's status")
+    if (adopted := worker_lease.current()) is not None and adopted.run_id == run_id:
+        adopted.note(fields=fields, **({"base_version": base_version} if base_version is not None else {}))
+        return
     run_store.note(run_id, base_version=base_version, **fields)
 
 
 def move(run_id: str, to: str, expect: tuple[str, ...], *, base_version=None, **fields) -> bool:
+    from . import worker_lease
+
+    if (adopted := worker_lease.current()) is not None and adopted.run_id == run_id:
+        try:
+            adopted.note(
+                status=to,
+                expect=list(expect),
+                fields=fields,
+                **({"base_version": base_version} if base_version is not None else {}),
+            )
+            return True
+        except worker_lease.WorkerError as err:
+            if err.status == 409 and err.code == "invalid_state":
+                return False
+            raise
     return run_store.move(run_id, to, expect, base_version=base_version, **fields)
 
 
@@ -419,15 +593,29 @@ def stop_asked(run_id: str) -> bool:
 
 
 def settle(run_id: str, status: str, end_line: str = "", *, base_version=None, **fields) -> dict | None:
+    from . import worker_lease
+
+    if (adopted := worker_lease.current()) is not None and adopted.run_id == run_id:
+        return adopted.settle(
+            status,
+            end_line=end_line,
+            fields=fields,
+            **({"base_version": base_version} if base_version is not None else {}),
+        )
     if paths.DB_FILE.exists():
         with contextlib.suppress(sqlite3.Error, OSError, foundation.NoDatabase, foundation.IncompatibleSchema):
             if open_rows := run_store.open_steps(run_id):
                 rebuild_turn_index(run_id, step_ids={r["id"] for r in open_rows}, missing_only=True)
-    fields = {"status": status, "finished": util.iso(), **fields}
-    settled = run_store.settle(run_id, fields, end_line, base_version)
+    finished_at = util.iso()
+    settle_fields = {"status": status, "finished": finished_at, **fields}
+    settled = run_store.settle(run_id, settle_fields, end_line, base_version)
     if settled is None:
         return None
-    mark(run_id, "result", at=fields.pop("finished"), **fields)
+    mark_extra = {k: v for k, v in settle_fields.items() if k != "finished"}
+    if foundation.in_write():
+        foundation.after_commit(lambda rid=run_id, at=finished_at, extra=mark_extra: mark(rid, "result", at=at, **extra))
+    else:
+        mark(run_id, "result", at=finished_at, **mark_extra)
     return settled
 
 
@@ -492,13 +680,9 @@ def dead_status(row: dict) -> str:
 
 @contextmanager
 def dead(row: dict):
-    if not row.get("lock"):
-        yield not util.pid_alive(row.get("pid"))
-    elif util.lock_is_held(row["lock"]):
-        yield False
-    else:
-        with util.lock(row["lock"]) as free:
-            yield free
+    from . import leases
+
+    yield not leases.is_live(row)
 
 
 def interrupt(row: dict, notes: Sequence[str] = (), *, base_version=None) -> dict | None:
@@ -513,18 +697,27 @@ def interrupt(row: dict, notes: Sequence[str] = (), *, base_version=None) -> dic
         settled = settle(run_id, status, end_line=f"{status}: {summary}", summary=summary, base_version=base_version)
         if settled and row["kind"] in TICKET_KINDS and (row["kind"] != "pipeline" or status == "failed"):
             insights_store.release_interrupted_feedback(run_id)
-    if settled and not util.pid_alive(row.get("pid")):
-        util.end_session(row.get("pid"))
     if settled and row["kind"] == "draft":
         shutil.rmtree(paths.draft_dir(row["id"]), ignore_errors=True)
     return settled
 
 
 def reap(*, tickets: bool, then: Callable[[dict], None] = lambda row: None, release_claims: bool = True) -> list[dict]:
+    from .store import devices as device_store
+
     settled = []
+    now = util.now()
+    now_iso = util.iso(now)
     for row in run_store.runs_marked_running():
-        if ((row["kind"] in TICKET_KINDS) != tickets
-                or (util.now() - util.parse_iso(row["started"])).total_seconds() < SETTLE_GRACE_SECONDS):
+        if (row["kind"] in TICKET_KINDS) != tickets:
+            continue
+        lease_row = (
+            device_store.lease_get(int(row["lease_id"]))
+            if row.get("lease_id") is not None
+            else device_store.latest_lease_for_run(str(row["id"]))
+        )
+        lease_expired = lease_row is not None and (lease_row["released"] is not None or lease_row["expires"] < now_iso)
+        if not lease_expired and (now - util.parse_iso(row["started"])).total_seconds() < SETTLE_GRACE_SECONDS:
             continue
         with dead(row) as gone:
             if gone and (done := interrupt(row)):
@@ -670,11 +863,28 @@ class Recorder:
         self.waiting.daemon = True
         self.path: Path | None = None
         self.fd: int | None = None
-        try:
-            self.path, self.fd = fresh_record(paths.record_dir(run_id), slug(step))
-        except OSError as e:
-            self.fail(e)
-        if self.model or self.runner == "replay" or self.fd is None:
+        from . import worker_lease
+
+        adopted = worker_lease.current()
+        self._worker = adopted if (adopted is not None and run_id and adopted.run_id == run_id) else None
+        self._stream_name: str = ""
+        if self._worker is not None:
+            folder = paths.record_dir(run_id)
+            base_slug = slug(step)
+            for n in itertools.count(1):
+                candidate = folder / f"{base_slug if n == 1 else f'{base_slug}-{n}'}{RECORD_SUFFIX}"
+                if candidate.name == TIMELINE or candidate.exists():
+                    continue
+                self.path = candidate
+                break
+            stream_tag = str(step_id) if step_id is not None else (self.path.name.removesuffix(RECORD_SUFFIX) if self.path else base_slug)
+            self._stream_name = f"record:{stream_tag}"
+        else:
+            try:
+                self.path, self.fd = fresh_record(paths.record_dir(run_id), slug(step))
+            except OSError as e:
+                self.fail(e)
+        if self.model or self.runner == "replay" or (self.fd is None and self._worker is None):
             self.release()
         else:
             self.waiting.start()
@@ -769,7 +979,14 @@ class Recorder:
                     if self._billing_context is not None
                     else None
                 )
-                if self.step_id is not None and self.path is not None and span is not None and paths.DB_FILE.exists():
+                if (
+                    self._worker is None
+                    and foundation.is_writer()
+                    and self.step_id is not None
+                    and self.path is not None
+                    and span is not None
+                    and paths.DB_FILE.exists()
+                ):
                     with contextlib.suppress(sqlite3.Error, OSError, foundation.NoDatabase, foundation.IncompatibleSchema):
                         run_store.insert_turn(
                             self.step_id,
@@ -840,7 +1057,7 @@ class Recorder:
                 if observe:
                     self._observe_written(observe, span)
 
-    def finish(self, res: agent.Result, seconds: float) -> None:
+    def finish(self, res: agent.Result, seconds: float, *, write_mark: bool = False) -> None:
         self.end({"ok": res.ok, "error": res.error, "text": res.text, "structured": res.structured,
                   "cost_usd": res.cost_usd, "cost_nusd": res.cost_nusd, "paid_nusd": res.paid_nusd,
                   "price_version": res.price_version, "reference_price_version": res.reference_price_version,
@@ -859,9 +1076,9 @@ class Recorder:
                                 "cache_read": c.cache_read, "cache_write": c.cache_write, "turns": c.turns,
                                 "reference_usd": c.reference_usd, "quote": c.quote} for c in res.calls]}
                      if res.calls else {}),
-                  "session": res.session.id, "seconds": round(seconds, 1)})
+                  "session": res.session.id, "seconds": round(seconds, 1)}, write_mark=write_mark)
 
-    def end(self, result: dict) -> None:
+    def end(self, result: dict, *, write_mark: bool = False) -> None:
         if self.ended:
             return
         self.ended = True
@@ -870,14 +1087,10 @@ class Recorder:
         self.release()
         self.write({"arete": "result", **result})
         self.close()
-        mark(self.run_id, "agent", at=self.at, step=self.step, record=self.path.name if self.path else "",
-             runner=self.runner, model=result.get("model") or self.model, ok=result["ok"],
-             auth_mode=result["auth_mode"], provider=result.get("provider", self.header.get("provider", "")),
-             **({"atom": self.header["atom"]} if self.header.get("atom") else {}),
-             **{k: result[k] for k in ("auth_modes", "paid_usd", "credential", "effort") if k in result},
-             seconds=result["seconds"], **{k: result[k] for k in ("cost_usd", "turns") if k in result},
-             **({"error": util.first_line(scrub.text(result["error"], "record", self.subject, extra=self.hidden), 300)}
-                if result["error"] else {}))
+        if write_mark and self._worker is None:
+            mark(self.run_id, "agent", step=self.step, started=self.at,
+                 record=self.path.name if self.path else "", subject=self.subject,
+                 hidden=self.hidden, **{k: v for k, v in result.items() if k not in ("text", "structured")})
 
     def write(self, entry: dict) -> tuple[int, int] | None:
         with self.lock:
@@ -885,6 +1098,16 @@ class Recorder:
                                        extra=self.hidden))
 
     def put(self, text: str) -> tuple[int, int] | None:
+        if self._worker is not None and self._stream_name:
+            import base64
+
+            blob = gzip.compress(f"{text}\n".encode(errors="replace"))
+            self._worker.spool_line(
+                self._stream_name,
+                {"member_b64": base64.b64encode(blob).decode("ascii")},
+                filename=self.path.name if self.path else "",
+            )
+            return 0, len(blob)
         if self.fd is None:
             return None
         try:
@@ -1112,6 +1335,8 @@ def run_status(run_id: str) -> str:
 
 
 def follow(run_id: str, step: str) -> Iterator[str]:
+    from . import run_streams
+
     path = find_record(run_id, step)
     if not path and (step in ("steps", TIMELINE) or run_status(run_id) != "running"):
         raise FileNotFoundError(step)
@@ -1120,6 +1345,7 @@ def follow(run_id: str, step: str) -> Iterator[str]:
     report = AppendedLines(run_lines.path(run_id), compressed=False)
     ended = False
     while True:
+        gen = run_streams.generation(run_id)
         if source is None and (path := find_record(run_id, step)):
             source = AppendedLines(path)
         if source is not None:
@@ -1140,7 +1366,7 @@ def follow(run_id: str, step: str) -> Iterator[str]:
         for entry in entries(report.read()):
             ended |= entry.get("event") == run_lines.END
         if not ended:
-            time.sleep(run_lines.FOLLOW_POLL_SECONDS)
+            run_streams.wait(run_id, gen, run_lines.FOLLOW_POLL_SECONDS)
 
 
 def lines(path: Path) -> Iterator[dict]:

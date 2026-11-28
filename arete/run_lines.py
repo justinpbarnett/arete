@@ -118,12 +118,21 @@ def recover_tail(f, check: Callable[[], None] | None) -> int:
 
 
 def write(run_id: str, event: str, *, event_id: str = "", **fields) -> dict:
+    from . import run_streams, worker_lease
+
     line = {"ts": util.iso(), "run": run_id, "seq": 0, "event": event, "engine": codebase.STAMP,
             **{k: v for k, v in fields.items() if k not in FIXED}}
     if event_id:
         line["event_id"] = event_id
-    target = path(run_id)
     check = _append_guard.get()
+    if check is None and (adopted := worker_lease.current()) is not None and adopted.run_id == run_id:
+        seq = adopted.spool_line("run", {"line": dict(line)})
+        line["seq"] = seq
+        text = scrub.text(json.dumps(line, ensure_ascii=False, default=str), "run_lines", f"{run_id}/{event}")
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+        return line
+    target = path(run_id)
     try:
         if check:
             check()
@@ -141,6 +150,7 @@ def write(run_id: str, event: str, *, event_id: str = "", **fields) -> dict:
             append_bytes(f, text.encode() + b"\n", check)
             if event_id:
                 os.fsync(f.fileno())
+        run_streams.notify(run_id)
     except OSError as e:
         if check or event_id:
             raise
@@ -148,7 +158,7 @@ def write(run_id: str, event: str, *, event_id: str = "", **fields) -> dict:
         print(f"{util.iso()} could not write {event} to {target}: {e}", file=sys.stderr, flush=True)
     if event in ("step_start", "step_end"):
         step, attempt = str(fields.get("step", "")), fields.get("try", 1)
-        if paths.DB_FILE.exists():
+        if paths.DB_FILE.exists() and foundation.is_writer():
             with principals.acting(f"run:{run_id}/{step}"), foundation.tx():
                 row = run_store.run_get(run_id)
                 step_ver = run_store.step_version(run_id, step, int(attempt) if isinstance(attempt, int) else 1)
@@ -172,8 +182,11 @@ def read(run_id: str) -> list[dict]:
 
 
 def follow(run_id: str, start: int = 0, ended: Callable[[], bool] = lambda: False) -> Iterator[dict]:
+    from . import run_streams
+
     target, offset, rest = path(run_id), 0, b""
     while True:
+        gen = run_streams.generation(run_id)
         try:
             with open(target, "rb") as f:
                 f.seek(offset)
@@ -192,7 +205,7 @@ def follow(run_id: str, start: int = 0, ended: Callable[[], bool] = lambda: Fals
         if not chunk:
             if ended():
                 return
-            time.sleep(FOLLOW_POLL_SECONDS)
+            run_streams.wait(run_id, gen, FOLLOW_POLL_SECONDS)
 
 
 def last_step(run_id: str) -> str:

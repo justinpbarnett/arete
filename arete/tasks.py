@@ -158,9 +158,7 @@ def live_run(repo: str, tid: str) -> dict | None:
         return None
     if row["status"] == "queued":
         return row
-    if row.get("lease_id") is not None:
-        return row if leases.is_live(row) else None
-    return row if slots.holding([row], "pipeline") else None
+    return row if leases.is_live(row) else None
 
 
 def run_ids(repo: str, tid: str) -> list[str]:
@@ -290,10 +288,7 @@ def begin(cfg: config.Config, repo: config.Repo, tid: str, force: bool, poller_p
                 if existing:
                     if existing["status"] == "queued":
                         return answer(tid, repo.name, existing["id"], "running", "already running")
-                    if existing.get("lease_id") is not None:
-                        if leases.is_live(existing, conn=c):
-                            raise control.Busy(f"run {existing['id']}", run_id=existing["id"])
-                    elif slots.holding([existing], "pipeline"):
+                    if leases.is_live(existing, conn=c):
                         raise control.Busy(f"run {existing['id']}", run_id=existing["id"])
                 interrupted_settled = [
                     r for r in lease_settled
@@ -1177,11 +1172,7 @@ def run_step(run_id: str, step: str, sets, base_version=None) -> dict:
         if row["status"] == "running":
             from . import leases
 
-            gone = not leases.is_live(row) if row.get("lease_id") is not None else False
-            if not gone and row.get("lease_id") is None:
-                with record.dead(row) as dead_flag:
-                    gone = dead_flag
-            if gone:
+            if not leases.is_live(row):
                 with events.collect_receipts() as recovered:
                     if settled := record.interrupt(row, base_version=base_version):
                         pipeline.tell_ticket_run_died(cfg, settled)

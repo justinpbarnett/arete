@@ -116,6 +116,7 @@ def http_json(
 def spawn_carry_process(loop_name: str, item_id: int) -> subprocess.Popen:
     code = (
         f"import sys; sys.path.insert(0, {str(Path(loop_run.__file__).resolve().parent.parent)!r}); "
+        "from arete.store import db as foundation; foundation.mark_writer(True); "
         f"from arete import loop_run; loop_run.launch({loop_name!r}, item={item_id!r}, detach=False)"
     )
     env = {k: os.environ[k] for k in os.environ}
@@ -468,6 +469,8 @@ p1 = spawn_carry_process("sleeper", item_id)
 run1_id = wait_for(lambda: marker.read_text(encoding="utf-8").strip() if marker.exists() else "")
 os.kill(p1.pid, signal.SIGKILL)
 p1.wait(timeout=5)
+with foundation.tx(fenced=False) as c:
+    c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (run1_id,))
 with mock.patch.object(record, "SETTLE_GRACE_SECONDS", 0):
     record.reap(tickets=False)
 
@@ -486,6 +489,8 @@ first_log_line = (paths.RUNS_DIR / run2_id / "run.log").read_text(encoding="utf-
 assert f"continues {run1_id}" in first_log_line, first_log_line
 os.kill(p2.pid, signal.SIGKILL)
 p2.wait(timeout=5)
+with foundation.tx(fenced=False) as c:
+    c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (run2_id,))
 with mock.patch.object(record, "SETTLE_GRACE_SECONDS", 0):
     record.reap(tickets=False)
 
@@ -502,9 +507,11 @@ seen_attempts = []
 for _ in range(3):
     marker.unlink(missing_ok=True)
     proc = spawn_carry_process("triple", item3)
-    wait_for(lambda: marker.read_text(encoding="utf-8").strip() if marker.exists() else "")
+    rid3 = wait_for(lambda: marker.read_text(encoding="utf-8").strip() if marker.exists() else "")
     os.kill(proc.pid, signal.SIGKILL)
     proc.wait(timeout=5)
+    with foundation.tx(fenced=False) as c:
+        c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (rid3,))
     with mock.patch.object(record, "SETTLE_GRACE_SECONDS", 0):
         record.reap(tickets=False)
     row = loop_store.queue_item(item3)
@@ -543,6 +550,7 @@ marker.unlink(missing_ok=True)
 p1 = spawn_carry_process("worker", id1)
 r1 = wait_for(lambda: marker.read_text(encoding="utf-8").strip() if marker.exists() else "")
 wait_for(lambda: (run_store.run_get(r1) or {}).get("pid"))
+control.register_spawned(r1, p1)
 control.stop_run(r1)
 p1.wait(timeout=5)
 row1 = loop_store.queue_item(id1)
@@ -556,6 +564,8 @@ p2 = spawn_carry_process("worker", id2)
 r2 = wait_for(lambda: marker.read_text(encoding="utf-8").strip() if marker.exists() else "")
 os.kill(p2.pid, signal.SIGKILL)
 p2.wait(timeout=5)
+with foundation.tx(fenced=False) as c:
+    c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (r2,))
 stopped = control.stop_run(r2)
 assert stopped.get("was") == "gone", stopped
 with mock.patch.object(record, "SETTLE_GRACE_SECONDS", 0):
@@ -701,7 +711,8 @@ worker_script.write_text(
     f"import json, os, sys, time\n"
     f"sys.path.insert(0, {pkg_root!r})\n"
     "from pathlib import Path\n"
-    "from arete.store import loops as loop_store\n"
+    "from arete.store import db as foundation, loops as loop_store\n"
+    "foundation.mark_writer(True)\n"
     "role, rounds, gate_dir = sys.argv[1], int(sys.argv[2]), Path(sys.argv[3])\n"
     "results = []\n"
     "for r in range(rounds):\n"
@@ -755,11 +766,13 @@ setup_env({
 })
 first_sched = loop_store.enqueue("ticker", "ticker", "", "every", [])
 proc = spawn_carry_process("ticker", first_sched)
-wait_for(lambda: marker.read_text(encoding="utf-8").strip() if marker.exists() else "")
+rid_t = wait_for(lambda: marker.read_text(encoding="utf-8").strip() if marker.exists() else "")
 twin_sched = loop_store.enqueue("ticker", "ticker", "", "every", [])
 assert twin_sched > 0 and twin_sched != first_sched
 os.kill(proc.pid, signal.SIGKILL)
 proc.wait(timeout=5)
+with foundation.tx(fenced=False) as c:
+    c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (rid_t,))
 with mock.patch.object(record, "SETTLE_GRACE_SECONDS", 0):
     record.reap(tickets=False)
 waiting_ticker = [row for row in loop_store.pending() if row["loop"] == "ticker" and row["trigger"] == "every"]
@@ -806,8 +819,10 @@ import json, os, subprocess, sys
 sys.path.insert(0, {pkg_root!r})
 from unittest import mock
 from arete import control, inbox, loop_run, loops, record, serve
+from arete.store import db as foundation
 from arete.store import loops as loop_store
 
+foundation.mark_writer(True)
 srv = serve.Server()
 assert not hasattr(srv, "restarted")
 srv.load()

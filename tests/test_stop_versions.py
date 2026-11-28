@@ -33,10 +33,16 @@ class StopVersionTests(unittest.TestCase):
         self.assertEqual(progress["version"], before["version"] + 2)
         self.assertEqual((progress["measured_at"], progress["cost_usd"]), (measured_at, 0.25))
 
-        with (mock.patch.object(record.util, "pid_alive", return_value=True),
-              mock.patch.object(control.os, "killpg") as signal_group):
-            self.assertEqual(control.stop_run(run, before["version"], public=True),
-                             {"id": run, "stopped": True, "pid": pid})
+        fake_proc = mock.Mock(pid=pid)
+        fake_proc.poll.return_value = None
+        control.register_spawned(run, fake_proc)
+        try:
+            with mock.patch.object(control.os, "killpg") as signal_group:
+                self.assertEqual(control.stop_run(run, before["version"], public=True),
+                                 {"id": run, "stopped": True, "pid": pid})
+        finally:
+            with control._SPAWNED_LOCK:
+                control._SPAWNED_PROCS.pop(run, None)
 
         signal_group.assert_called_once_with(pid, signal.SIGTERM)
         self.assertTrue(runs.run_get(run)["stop_asked"])

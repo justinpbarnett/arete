@@ -25,6 +25,9 @@ log = logging.getLogger(__name__)
 
 @contextmanager
 def activity(name, version=None):
+    if not db.is_writer():
+        yield
+        return
     if factory.generation.get() is not None:
         factory.admit(version=version)
         yield

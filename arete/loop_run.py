@@ -135,13 +135,27 @@ class LoopRun:
         return paths.scratch_dir(self.id)
 
     def log(self, kind: str, text: str) -> None:
+        from . import worker_lease
+
+        ts = util.iso()
+        line = f"{ts} [{self.loop.name}] {text}"
+        if (adopted := worker_lease.current()) is not None and adopted.run_id == self.id:
+            adopted.spool_line("log", {"kind": kind, "text": text, "raw": line, "ts": ts})
+            return
         self.write_log(text)
         run_store.add_feed(self.id, kind, text)
 
     def write_log(self, text: str) -> None:
+        from . import worker_lease
+
+        ts = util.iso()
+        line = f"{ts} [{self.loop.name}] {text}"
+        if (adopted := worker_lease.current()) is not None and adopted.run_id == self.id:
+            adopted.spool_line("log", {"kind": "", "text": text, "raw": line, "ts": ts})
+            return
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
         with open(self.log_file, "a") as f:
-            f.write(f"{util.iso()} [{self.loop.name}] {text}\n")
+            f.write(f"{line}\n")
 
     def room(self) -> float | None:
         tightest = loops.tightest_limit(self.loop, self.cfg, record.metered_spent(self.id))
@@ -453,7 +467,7 @@ def launch(name: str, *, item: int | None = None, events: list[dict] | None = No
                       trigger="try" if trial else (fire["trigger"] if fire else "manual"),
                       events=list(events or (fire["payload"] if fire else [])))
         continues_id = (fire.get("last_run") or None) if fire else None
-        restart_kind = "interrupted" if continues_id else ""
+        restart_kind = (fire.get("last_restart") or ("interrupted" if continues_id else "")) if fire else ""
         with principals.acting(started_by_val):
             record.start("loop", run_id=run.id, status="queued" if detach else "running",
                          lock=lock_name, pid=None if detach else os.getpid(),
@@ -514,8 +528,14 @@ def carry_opened(run_id: str) -> str:
 
 
 def carry(run: LoopRun) -> str:
+    from . import worker_lease
+
+    adopted = worker_lease.current()
+    worker_leased = adopted is not None and adopted.run_id == run.id
     if spent := spent_limit(run.loop, run.cfg):
         summary = f"budget: {spent} is spent, so its input waits in the queue"
+        if worker_leased:
+            return settle(run, "skipped", summary, claim_how="release", claim_count_attempt=False)
         with foundation.tx() as c:
             loop_store.end_claim(c, run.id, "release", summary, count_attempt=False)
             return settle(run, "skipped", summary)
@@ -543,6 +563,28 @@ def carry(run: LoopRun) -> str:
     if factory.interrupted(run.id):
         if status != "done":
             return settle(run, "interrupted", "Paused by the factory switch")
+    claim_how = "dead" if status == "failed" else how
+    claim_count_attempt = True
+    if getattr(run, "_release_without_count", False):
+        claim_how = "release"
+        claim_count_attempt = False
+    if worker_leased:
+        device_wait = None
+        if device_error is not None and run.loop.device:
+            device_wait = {
+                "subject": f"config:loop/{run.loop.name}",
+                "blocker": f"device:{run.loop.device}",
+                "reason": util.one_line(str(device_error), 500),
+            }
+        return settle(
+            run,
+            status,
+            summary,
+            claim_how=claim_how,
+            claim_count_attempt=claim_count_attempt,
+            claim_max_attempts=run.loop.max_attempts,
+            device_wait=device_wait,
+        )
     with foundation.tx() as c:
         if device_error is not None and run.loop.device:
             device_store.open_wait(
@@ -552,14 +594,46 @@ def carry(run: LoopRun) -> str:
                 util.one_line(str(device_error), 500),
             )
         loop_store.end_claim(
-            c, run.id, "dead" if status == "failed" else how, summary, max_attempts=run.loop.max_attempts
+            c,
+            run.id,
+            claim_how,
+            summary,
+            count_attempt=claim_count_attempt,
+            max_attempts=run.loop.max_attempts,
         )
         return settle(run, status, summary)
 
 
-def settle(run: LoopRun, status: str, summary: str) -> str:
+def settle(
+    run: LoopRun,
+    status: str,
+    summary: str,
+    *,
+    claim_how: str = "",
+    claim_count_attempt: bool = True,
+    claim_max_attempts: int | None = None,
+    device_wait: dict | None = None,
+) -> str:
+    from . import worker_lease
+
     end_line = f"{status}: {summary} ({util.paid_note(record.metered_spent(run.id))})"
     run.write_log(end_line)
+    if (adopted := worker_lease.current()) is not None and adopted.run_id == run.id:
+        settle_kw: dict[str, object] = {
+            "summary": summary[:500],
+            "end_line": end_line,
+            "claim_count_attempt": claim_count_attempt,
+        }
+        if claim_how:
+            settle_kw["claim_how"] = claim_how
+        if claim_max_attempts is not None:
+            settle_kw["claim_max_attempts"] = int(claim_max_attempts)
+        if device_wait is not None:
+            settle_kw["device_wait"] = device_wait
+        if run.loop.name == "poll" and not run.trial:
+            settle_kw["poll_source"] = {"loop": run.loop.name}
+        adopted.settle(status, **settle_kw)
+        return status
     record.settle(run.id, status, end_line=end_line, summary=summary[:500])
     if run.loop.name == "poll" and not run.trial:
         from .store import sources as source_store
@@ -590,6 +664,14 @@ def settle(run: LoopRun, status: str, summary: str) -> str:
 
 
 def feed_output(run: LoopRun):
+    from . import worker_lease
+
+    adopted = worker_lease.current()
+    if adopted is not None and adopted.run_id == run.id:
+        def spool_show(line: str) -> None:
+            adopted.spool_line("log", {"kind": "out", "text": line, "raw": line, "ts": util.iso()})
+        return spool_show
+
     shown = 0
 
     def show(line: str) -> None:
@@ -632,8 +714,12 @@ def command_loop(run: LoopRun) -> tuple[str, str]:
     run.log("start", f"$ {shlex.join(argv)}" + (f" on {run.device.name}" if run.device.remote else ""))
     started = time.monotonic()
     timeout = None if releasejourneys.builtin(loop) and not run.device.remote else loop.timeout_minutes * 60
+    from . import worker_lease
+
+    adopted_cmd = worker_lease.current()
+    output_path = None if adopted_cmd is not None and adopted_cmd.run_id == run.id else run.log_file
     code, text = run_command(argv if run.device.remote else from_loop_folder(argv, loop), work_dir(run), timeout=timeout, env=env,
-                             device=run.device, stdin=stdin, output=run.log_file, on_line=feed_output(run),
+                             device=run.device, stdin=stdin, output=output_path, on_line=feed_output(run),
                              role=f"loop:{loop.name}", repo=loop.repo or None, subject=f"{run.id}/{loop.name}")
     lines = [line for line in text.split("\n") if line.strip()]
     found, said = [], []
@@ -649,8 +735,11 @@ def command_loop(run: LoopRun) -> tuple[str, str]:
     partial = code == mergecheck.INCOMPLETE_EXIT and mergecheck.builtin(loop) and bool(found)
     if code != 0 and not partial:
         if mergecheck.builtin(loop) and code == mergecheck.HOLD_EXIT:
-            with foundation.tx() as c:
-                loop_store.end_claim(c, run.id, "release", "", count_attempt=False)
+            if adopted_cmd is not None and adopted_cmd.run_id == run.id:
+                run._release_without_count = True
+            else:
+                with foundation.tx() as c:
+                    loop_store.end_claim(c, run.id, "release", "", count_attempt=False)
             return "skipped", "merge-check quota hold; input waits until the next UTC day"
         return "failed", f"{took}: {util.first_line(lines[-1] if lines else '', 300)}"
     if not found and (not said or mergecheck.builtin(loop)):

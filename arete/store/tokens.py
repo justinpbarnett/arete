@@ -49,6 +49,7 @@ class Credential:
     commands: frozenset[str] | None = None
     lease_id: int | None = None
     run_id: str | None = None
+    label: str = ""
 
     def allows(self, scope):
         return ("*" in self.scopes or scope in self.scopes) and (self.role == "owner" or scope == "read")
@@ -239,11 +240,17 @@ def resolve(text, *, kinds=("token", "session", "claim", "ask"), step=None, leas
     if kind in ("ask", "claim"):
         if not row["run_id"]:
             raise InvalidCredential()
-        if kind == "ask" and not step:
+        resolved_step = step
+        if kind == "ask" and not resolved_step:
+            lbl = str(row["label"] or "")
+            if lbl.startswith(f"ask:{row['run_id']}:"):
+                parts_lbl = lbl[len(f"ask:{row['run_id']}:"):].rsplit(":", 1)
+                resolved_step = parts_lbl[0] if parts_lbl and parts_lbl[0] else None
+        if kind == "ask" and not resolved_step:
             raise InvalidCredential()
         if kind == "claim" and row["uses_left"] is not None and int(row["uses_left"]) <= 0:
             raise InvalidCredential("token_expired")
-        actor = f"run:{row['run_id']}/{step or 'worker'}"
+        actor = f"run:{row['run_id']}/{resolved_step or 'worker'}"
     elif kind == "token" and row["run_id"]:
         actor = f"run:{row['run_id']}"
     else:
@@ -252,7 +259,7 @@ def resolve(text, *, kinds=("token", "session", "claim", "ask"), step=None, leas
                       meta["token_key_ref"], meta["restore_epoch"],
                       meta["token_generation"], deadline_of(row), row["profile"],
                       frozenset(json.loads(row["commands"])) if row["commands"] is not None else None,
-                      lease_id=row["lease_id"], run_id=row["run_id"])
+                      lease_id=row["lease_id"], run_id=row["run_id"], label=str(row["label"] or ""))
 
 
 def consume_claim_use(c: sqlite3.Connection, token_id: str, now_iso: str) -> bool:
