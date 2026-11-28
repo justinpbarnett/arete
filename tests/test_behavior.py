@@ -27071,7 +27071,7 @@ class RunSandboxApiAndUiTests(unittest.TestCase):
                 self.assertEqual(sbx_local["egress"], "")
                 active_local.close("", fenced=False)
 
-                r_none = record.start("loop", loop="plain")
+                r_none = record.start("loop", loop="plain", take_lease=False)
                 sbx_none = api.execute("run.sandbox", {"run": r_none})
                 self.assertIsNone(sbx_none["takeover"])
                 self.assertIsNone(sbx_none["lease"])
