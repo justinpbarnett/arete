@@ -5,7 +5,19 @@ from datetime import timedelta
 
 from .. import run_lines, util
 from ._rows import insert_sql, json_dict, validate_columns
-from .db import MONEY_BACKFILL_SCHEMA, MONEY_EXPAND_SCHEMA, db, migration_applied, reader, tx
+from .db import (
+    MONEY_BACKFILL_SCHEMA,
+    MONEY_CONTRACT_SCHEMA,
+    MONEY_EXPAND_SCHEMA,
+    db,
+    migration_applied,
+    reader,
+    tx,
+)
+
+# Vocabulary keys (vocabularies.toml [stored]):
+# - verdicts.kind -> verdicts_kind
+# - verdicts.outcome -> verdicts_outcome
 
 TABLES = {
     "usage": "configured keep_days",
@@ -66,11 +78,27 @@ EVAL_LINEAGE = ("engine_sha", "prompts_sha", "prompts_from", "context_sha", "set
 EVAL_INTERIM = frozenset(("engine_sha", "prompts_sha", "prompts_from", "settings"))
 
 
+def _eval_row(r) -> dict:
+    d = dict(r)
+    if "cost_nusd" in d and "cost_usd" not in d:
+        d["cost_usd"] = int(d["cost_nusd"] or 0) / 1_000_000_000
+    return d
+
+
 def add_eval(run_id: str, repo: str, task: str, passed: bool, seconds: float, cost: float, source: str = "",
              lineage: dict | None = None) -> None:
     lineage = lineage or {}
     cost_nusd = util.nusd(cost)
     with db() as c:
+        if migration_applied(MONEY_CONTRACT_SCHEMA, c):
+            c.execute(
+                f"INSERT INTO evals (run_id, repo, task, passed, seconds, cost_nusd, ts, source, "  # noqa: S608
+                f"{', '.join(EVAL_LINEAGE)}) VALUES ({','.join('?' * 16)})",
+                (run_id, repo, task, int(passed), seconds, cost_nusd, util.iso(), source,
+                 *("" if k in EVAL_INTERIM else lineage.get(k, 0 if k in ("after_step", "last_step") else "")
+                   for k in EVAL_LINEAGE)),
+            )
+            return
         if migration_applied(MONEY_EXPAND_SCHEMA, c):
             cost_real = (cost_nusd / 1_000_000_000) if cost_nusd is not None else cost
             c.execute(
@@ -103,7 +131,7 @@ def task_history(repo: str, task: str, limit: int = 5, source: str = BASELINE_SO
 
 def eval_rows(run_id: str) -> list[dict]:
     with reader() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM evals WHERE run_id = ? ORDER BY ts", (run_id,))]
+        return [_eval_row(r) for r in c.execute("SELECT * FROM evals WHERE run_id = ? ORDER BY ts", (run_id,))]
 
 
 def eval_history(repo: str, limit: int = 20) -> list[dict]:
@@ -129,7 +157,7 @@ def eval_history(repo: str, limit: int = 20) -> list[dict]:
 
 def evals_since(since: str, connect=reader) -> list[dict]:
     with connect() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM evals WHERE ts >= ? ORDER BY ts", (since,))]
+        return [_eval_row(r) for r in c.execute("SELECT * FROM evals WHERE ts >= ? ORDER BY ts", (since,))]
 
 
 FEEDBACK_COLUMNS = ("pr_url", "kind", "gh_id", "repo", "issue", "body", "path", "line", "hunk", "thread", "at_once",
@@ -358,7 +386,7 @@ RESEARCH_COLUMNS = ("ref", "source", "title", "url", "updated", "status", "summa
                     "moved", "delivered", "ref_id", "report_blob")
 RESEARCH_UPDATABLE_FIELDS = frozenset((*RESEARCH_COLUMNS, "report")) - {"ref"}
 CAPTURE_UPDATABLE_FIELDS = frozenset((
-    "kind", "text", "expected", "actual", "steps", "context", "jev_cost_usd", "inspect_cost_usd",
+    "kind", "text", "expected", "actual", "steps", "context",
     "jev_cost_nusd", "inspect_cost_nusd",
     "written_title", "written_body", "written_print", "written_note", "delivery", "issue",
     "issue_url", "issue_title", "filed",
@@ -427,8 +455,8 @@ def _hydrate_research_row(r) -> dict:
     from . import blobs
 
     d = dict(r)
-    if d.get("cost_nusd") is not None:
-        d["cost"] = int(d["cost_nusd"]) / 1_000_000_000
+    if "cost_nusd" in d:
+        d["cost"] = int(d["cost_nusd"] or 0) / 1_000_000_000
     sha = d.get("report_blob")
     if sha:
         raw = blobs.read(str(sha))
@@ -551,16 +579,21 @@ OPEN_CAPTURE = "status IN ('draft', 'checking', 'filing', 'queued')"
 EDITABLE_CAPTURE = "status IN ('draft', 'checking')"
 
 
+def _hydrate_capture_row(r) -> dict:
+    d = dict(r)
+    if "jev_cost_nusd" in d:
+        d["jev_cost_usd"] = int(d["jev_cost_nusd"] or 0) / 1_000_000_000
+    if "inspect_cost_nusd" in d:
+        d["inspect_cost_usd"] = int(d["inspect_cost_nusd"] or 0) / 1_000_000_000
+    return d
+
+
 def capture_draft(connect=reader) -> dict | None:
     with connect() as c:
         r = c.execute(f"SELECT * FROM captures WHERE {OPEN_CAPTURE}").fetchone()  # noqa: S608
         if not r:
             return None
-        draft = dict(r)
-        if draft.get("jev_cost_nusd") is not None:
-            draft["jev_cost_usd"] = int(draft["jev_cost_nusd"]) / 1_000_000_000
-        if draft.get("inspect_cost_nusd") is not None:
-            draft["inspect_cost_usd"] = int(draft["inspect_cost_nusd"]) / 1_000_000_000
+        draft = _hydrate_capture_row(r)
         draft["evidence"] = [{**dict(e), "inspection": json_dict(e["inspection"])} for e in c.execute(
             "SELECT * FROM capture_evidence WHERE capture = ? ORDER BY id", (draft["id"],))]
         draft["checks"] = {k["name"]: {**dict(k), "detail": json_dict(k["detail"])} for k in c.execute(
@@ -621,7 +654,7 @@ def capture_filed_row(draft_id: int | None = None, connect=reader) -> dict | Non
             r = c.execute("SELECT * FROM captures WHERE status = 'filed' ORDER BY filed DESC, id DESC").fetchone()
         else:
             r = c.execute("SELECT * FROM captures WHERE status = 'filed' AND id = ?", (draft_id,)).fetchone()
-        return dict(r) if r else None
+        return _hydrate_capture_row(r) if r else None
 
 
 def capture_filing(connect=reader) -> bool:
@@ -637,7 +670,12 @@ def capture_check_done(draft_id: int, name: str, result: str, reason: str, detai
             "AND result = 'running' AND EXISTS (SELECT 1 FROM captures WHERE id = ? AND status = 'checking')",
             (result, reason, json.dumps(detail), util.iso(), draft_id, name, draft_id)).rowcount
         if changed:
-            if migration_applied(MONEY_EXPAND_SCHEMA, c):
+            if migration_applied(MONEY_CONTRACT_SCHEMA, c):
+                c.execute(
+                    "UPDATE captures SET jev_cost_nusd = COALESCE(jev_cost_nusd, 0) + ? WHERE id = ?",
+                    (cost_nusd, draft_id),
+                )
+            elif migration_applied(MONEY_EXPAND_SCHEMA, c):
                 c.execute(
                     "UPDATE captures SET jev_cost_nusd = COALESCE(jev_cost_nusd, 0) + ?, "
                     "jev_cost_usd = (COALESCE(jev_cost_nusd, 0) + ?) / 1000000000.0 WHERE id = ?",
@@ -656,7 +694,12 @@ def capture_inspected(evidence_id: int, sha256: str, inspection: dict, cost: flo
         if not row:
             return False
         c.execute("UPDATE capture_evidence SET inspection = ? WHERE id = ?", (json.dumps(inspection), evidence_id))
-        if migration_applied(MONEY_EXPAND_SCHEMA, c):
+        if migration_applied(MONEY_CONTRACT_SCHEMA, c):
+            c.execute(
+                "UPDATE captures SET inspect_cost_nusd = COALESCE(inspect_cost_nusd, 0) + ? WHERE id = ?",
+                (cost_nusd, row["capture"]),
+            )
+        elif migration_applied(MONEY_EXPAND_SCHEMA, c):
             c.execute(
                 "UPDATE captures SET inspect_cost_nusd = COALESCE(inspect_cost_nusd, 0) + ?, "
                 "inspect_cost_usd = (COALESCE(inspect_cost_nusd, 0) + ?) / 1000000000.0 WHERE id = ?",

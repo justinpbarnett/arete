@@ -216,7 +216,7 @@ owner_id = principals.owner()
 tid_label = task_store.task_add("replay-sample", "Seed task", title="Seed task")
 tid_num = int(task_store.task_get(tid_label)["num"])
 
-# 1. Migrate legacy snapshot to prices/models.toml and materialize prices/billing.toml
+# 1. Import reference catalogue v1 to prices/models.toml and materialize prices/billing.toml
 snap_v1 = prices.parse({
     "schema": 1,
     "source": "catalog-v1",
@@ -231,11 +231,10 @@ snap_v1 = prices.parse({
         "rates": [{"input": 2.0, "output": 4.0}],
     }],
 })
-prices.store(snap_v1)
-models_v1_id = prices.migrate_snapshot()
+imported_v1 = prices.import_models(snap_v1, actor=owner_id)
+models_v1_id = imported_v1["content_version"]
 assert models_v1_id and models_v1_id.startswith("prices/models@")
-# Idempotent second migration
-assert prices.migrate_snapshot() == models_v1_id
+assert not (paths.STATE_DIR / "price-snapshot.json").exists()
 
 billing_v1_toml = prices.render_billing_toml(
     {
@@ -296,7 +295,7 @@ drafts.activate(draft_obj["id"], actor=owner_id, base_version=base_ver)
 billing_v2 = prices.load_billing()
 assert billing_v2.content_version != billing_v1.content_version
 
-# Verify invalid draft is refused and mirror stays at v2
+# Verify invalid draft is refused and live models remain at v2 without creating price-snapshot.json
 bad_snap = dict(snap_v2)
 bad_snap["observed"] = "2099-01-01T00:00:00Z"
 try:
@@ -304,7 +303,8 @@ try:
     raise AssertionError("expected refusal for future observation")
 except ValueError:
     pass
-assert prices.load_snapshot_file()["version"] == snap_v2["version"]
+assert prices.load()["version"] == snap_v2["version"]
+assert not (paths.STATE_DIR / "price-snapshot.json").exists()
 
 # Execute pricing under pin1 -> MUST use original v1 rates for BOTH reference quote and billing!
 at = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
@@ -498,14 +498,36 @@ with foundation.tx() as c:
     )
 
 since = util.iso(now - timedelta(days=1))
-before_paid_by_run = run_store.paid_by_run(["r-mix", "r-loop"])
-before_loop_spent = run_store.loop_spent_since(since, "scout")
-before_paid_since = control.paid_since(since)["total_usd"]
-before_route = control.step_costs("route", days=1)
-before_ab = control.ab_report("exp1", days=7)
-before_run_board = board.run_board("r-mix")["models"]
+# Compute pre-migration expected totals directly from seeded REAL rows using legacy agent.billing_of.
+with foundation.reader() as c:
+    pre_rows = [dict(r) for r in c.execute("SELECT * FROM steps ORDER BY id")]
+pre_local = ("ollama",)
+before_paid_by_run = {}
+for sr in pre_rows:
+    if agent.billing_of(sr, pre_local) == "api_key":
+        before_paid_by_run[sr["run_id"]] = before_paid_by_run.get(sr["run_id"], 0.0) + float(sr["cost_usd"] or 0.0)
+before_loop_spent = before_paid_by_run.get("r-loop", 0.0)
+before_paid_since = sum(before_paid_by_run.values())
+before_route_paid = before_paid_since
+before_route_sub = sum(
+    float(sr["cost_usd"] or 0.0) for sr in pre_rows if agent.billing_of(sr, pre_local) == "subscription"
+)
+before_ab_paid = before_paid_by_run["r-mix"]
+before_ab_sub = sum(
+    float(sr["cost_usd"] or 0.0)
+    for sr in pre_rows
+    if sr["run_id"] == "r-mix" and agent.billing_of(sr, pre_local) == "subscription"
+)
+before_run_board = {}
+for sr in pre_rows:
+    if sr["run_id"] != "r-mix":
+        continue
+    m = sr["model"] or "no model"
+    before_run_board[m] = before_run_board.get(m, 0.0) + (
+        float(sr["cost_usd"] or 0.0) if agent.billing_of(sr, pre_local) == "api_key" else 0.0
+    )
 
-# Apply m0070 + m0071
+# Apply m0072 + m0073 + ... + m0080
 foundation.migrate()
 assert foundation.MONEY_INTEGER_READERS_CAPABILITY in foundation.PROCESS_CAPABILITIES
 
@@ -528,8 +550,8 @@ assert run_store.backfill_legacy_cost() == 0
 ts_earlier = util.iso(now - timedelta(days=45))
 with foundation.tx() as c:
     c.execute(
-        "INSERT INTO runs (id, kind, repo, issue_key, status, started, finished, cost_usd, cost_nusd, task_id) "
-        "VALUES ('r-repriced', 'pipeline', 'replay-sample', '12', 'done', ?, ?, 2.0, 2000000000, ?)",
+        "INSERT INTO runs (id, kind, repo, issue_key, status, started, finished, cost_nusd, task_id) "
+        "VALUES ('r-repriced', 'pipeline', 'replay-sample', '12', 'done', ?, ?, 2000000000, ?)",
         (ts_earlier, ts_earlier, tid_num),
     )
 added = run_store.backfill_legacy_cost({"r-repriced": 5.0})
@@ -548,13 +570,13 @@ assert abs(run_store.paid_by_run(["r-mix", "r-loop"])["r-loop"] - before_paid_by
 assert abs(run_store.loop_spent_since(since, "scout") - before_loop_spent) < 1e-9
 assert abs(control.paid_since(since)["total_usd"] - before_paid_since) < 1e-9
 after_route = control.step_costs("route", days=1)
-assert abs(after_route["paid_usd"] - before_route["paid_usd"]) < 1e-9
-assert abs(after_route["subscription_usd"] - before_route["subscription_usd"]) < 1e-9
+assert abs(after_route["paid_usd"] - before_route_paid) < 1e-9
+assert abs(after_route["subscription_usd"] - before_route_sub) < 1e-9
 after_ab = control.ab_report("exp1", days=7)
-assert abs(after_ab[0]["sides"]["arm"]["paid_usd"] - before_ab[0]["sides"]["arm"]["paid_usd"]) < 1e-9
-assert abs(after_ab[0]["sides"]["arm"]["subscription_usd"] - before_ab[0]["sides"]["arm"]["subscription_usd"]) < 1e-9
+assert abs(after_ab[0]["sides"]["arm"]["paid_usd"] - before_ab_paid) < 1e-9
+assert abs(after_ab[0]["sides"]["arm"]["subscription_usd"] - before_ab_sub) < 1e-9
 after_rb = board.run_board("r-mix")["models"]
-assert {(m["model"], round(m["paid"], 6)) for m in after_rb} == {(m["model"], round(m["paid"], 6)) for m in before_run_board}
+assert {(m["model"], round(m["paid"], 6)) for m in after_rb} == {(m, round(p, 6)) for m, p in before_run_board.items()}
 
 # Now empty SUBSCRIPTION_RUNNERS & KEY_PROVIDERS, reload modules, and mark openrouter local -> numbers MUST NOT CHANGE!
 agent.SUBSCRIPTION_RUNNERS = frozenset()
@@ -574,13 +596,13 @@ assert abs(run_store.paid_by_run(["r-mix", "r-loop"])["r-mix"] - before_paid_by_
 assert abs(run_store.loop_spent_since(since, "scout") - before_loop_spent) < 1e-9
 assert abs(control.paid_since(since)["total_usd"] - before_paid_since) < 1e-9
 after_route2 = control.step_costs("route", days=1)
-assert abs(after_route2["paid_usd"] - before_route["paid_usd"]) < 1e-9
-assert abs(after_route2["subscription_usd"] - before_route["subscription_usd"]) < 1e-9
+assert abs(after_route2["paid_usd"] - before_route_paid) < 1e-9
+assert abs(after_route2["subscription_usd"] - before_route_sub) < 1e-9
 after_ab2 = control.ab_report("exp1", days=7)
-assert abs(after_ab2[0]["sides"]["arm"]["paid_usd"] - before_ab[0]["sides"]["arm"]["paid_usd"]) < 1e-9
-assert abs(after_ab2[0]["sides"]["arm"]["subscription_usd"] - before_ab[0]["sides"]["arm"]["subscription_usd"]) < 1e-9
+assert abs(after_ab2[0]["sides"]["arm"]["paid_usd"] - before_ab_paid) < 1e-9
+assert abs(after_ab2[0]["sides"]["arm"]["subscription_usd"] - before_ab_sub) < 1e-9
 after_rb2 = board.run_board("r-mix")["models"]
-assert {(m["model"], round(m["paid"], 6)) for m in after_rb2} == {(m["model"], round(m["paid"], 6)) for m in before_run_board}
+assert {(m["model"], round(m["paid"], 6)) for m in after_rb2} == {(m, round(p, 6)) for m, p in before_run_board.items()}
 
 print("MONEY_RESULT=" + json.dumps({"ok": True}))
 """

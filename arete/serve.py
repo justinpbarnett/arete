@@ -543,7 +543,9 @@ class Server:
         return True
 
     def start_derived(self) -> list[dict]:
+        from . import bands as _bands  # noqa: F401
         from . import derived
+        from . import derived_stores as _derived_stores  # noqa: F401
 
         rebuilt = derived.rebuild_stale_on_startup(contracts_waiting=self.contracts_waiting, say=self.say)
         self.derived_started = True

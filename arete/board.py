@@ -721,33 +721,26 @@ def incidents_board() -> dict:
 def incident_repair(repair: dict, number: int, runs: list[dict], paid: dict[str, int] | dict[str, float]) -> dict:
     # Support both integer nUSD maps (preferred) and legacy float dollar maps.
     is_nusd = any(type(v) is int for v in paid.values()) if paid else True
-    if is_nusd:
-        listed = [
-            {
-                "id": r["id"],
-                "status": r["status"],
-                "started": r["started"],
-                "finished": r["finished"],
-                "pr_url": r["pr_url"] or "",
-                "paid": int(paid.get(r["id"], 0)) / 1_000_000_000,
-            }
-            for r in runs
-        ]
-        total_nusd = sum(int(paid.get(r["id"], 0)) for r in runs)
-        total_paid = total_nusd / 1_000_000_000
-    else:
-        listed = [
-            {
-                "id": r["id"],
-                "status": r["status"],
-                "started": r["started"],
-                "finished": r["finished"],
-                "pr_url": r["pr_url"] or "",
-                "paid": float(paid.get(r["id"], 0.0)),
-            }
-            for r in runs
-        ]
-        total_paid = sum(r["paid"] for r in listed)
+    listed = [
+        {
+            "id": r["id"],
+            "status": r["status"],
+            "started": r["started"],
+            "finished": r["finished"],
+            "pr_url": r["pr_url"] or "",
+            "paid": (
+                int(paid.get(r["id"], 0)) / 1_000_000_000
+                if is_nusd
+                else int(util.nusd(paid.get(r["id"], 0)) or 0) / 1_000_000_000
+            ),
+        }
+        for r in runs
+    ]
+    total_nusd = sum(
+        int(paid.get(r["id"], 0)) if is_nusd else int(util.nusd(paid.get(r["id"], 0)) or 0)
+        for r in runs
+    )
+    total_paid = total_nusd / 1_000_000_000
     return {"attempt": number, "repo": repair["repo"], "task": repair["task"], "started": repair["started"],
             "ended": repair["ended"], "outcome": repair["outcome"], "runs": listed, "paid": total_paid}
 
@@ -843,11 +836,7 @@ def run_board(run_id: str, *, messages_after=0, include_ticket_progress: bool = 
                 "queued_at": s.get("queued_at") or s.get("ts"),
                 "model": s.get("model") or "",
                 "account": s.get("account_id"),
-                "cost_usd": (
-                    int(s["cost_nusd"]) / 1_000_000_000
-                    if s.get("cost_nusd") is not None
-                    else float(s.get("cost_usd") or 0.0)
-                ),
+                "cost_usd": int(s.get("cost_nusd") or 0) / 1_000_000_000,
             }
             for s in step_rows
         ]
@@ -857,16 +846,8 @@ def run_board(run_id: str, *, messages_after=0, include_ticket_progress: bool = 
                 continue
             billing = control.billing_of(s)
             metered = billing == "api_key"
-            step_cost_nusd = (
-                int(s["cost_nusd"])
-                if s.get("cost_nusd") is not None
-                else int(util.nusd(float(s.get("cost_usd") or 0.0)) or 0)
-            )
-            step_paid_nusd = (
-                int(s["paid_nusd"])
-                if s.get("paid_nusd") is not None
-                else (step_cost_nusd if metered else 0)
-            )
+            step_cost_nusd = int(s.get("cost_nusd") or 0)
+            step_paid_nusd = int(s.get("paid_nusd") or 0)
             key = (s["model"] or "no model", s["runner"] or "no runner", billing)
             row = models.setdefault(key, {"model": key[0], "runner": key[1], "metered": metered,
                                           "auth_mode": billing, "billing": billing, "paid_nusd": 0,
@@ -1057,11 +1038,11 @@ def repo_trend(name: str, rows: list[dict], paid: dict[str, int] | dict[str, flo
     shipped, failed = outcomes["shipped"], outcomes["failed"]
     finished = [seconds_between(r["started"], r["finished"]) for r in rows if r["finished"]]
     is_nusd = any(type(v) is int for v in paid.values()) if paid else True
-    paid_val = (
-        sum(int(paid.get(r["id"], 0)) for r in rows) / 1_000_000_000
-        if is_nusd
-        else sum(float(paid.get(r["id"], 0.0)) for r in rows)
+    paid_nusd = sum(
+        int(paid.get(r["id"], 0)) if is_nusd else int(util.nusd(paid.get(r["id"], 0)) or 0)
+        for r in rows
     )
+    paid_val = paid_nusd / 1_000_000_000
     return {
         "repo": name, "runs": len(rows), "shipped": shipped, "failed": failed,
         "pass_rate": round(shipped / (shipped + failed), 2) if shipped + failed else None,

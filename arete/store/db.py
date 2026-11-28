@@ -227,6 +227,7 @@ RUNS_ONE_LIVE_SCHEMA = 76
 INTAKE_EXPAND_SCHEMA = 77
 INTAKE_BACKFILL_SCHEMA = 78
 INTAKE_SEEN_CONTRACT_SCHEMA = 79
+MONEY_CONTRACT_SCHEMA = 80
 TASK_ADMISSION_CAPABILITY = "task_admission_v1"
 ACTIVE_LINE_VALIDATOR_CAPABILITY = "active_line_validator_v1"
 MONEY_INTEGER_READERS_CAPABILITY = "money_integer_readers_v1"
@@ -430,12 +431,70 @@ def incompatible_line_writers(conn) -> list[str]:
     return blockers
 
 
+def _money_contract_process_blockers(beat: dict, n: int) -> list[str]:
+    from .. import control
+
+    blockers: list[str] = []
+    if problem := workspace_serve_blocker(beat, n):
+        blockers.append(problem)
+    elif util.lock_is_held("serve"):
+        status = control.database_beat()
+        if not isinstance(status, dict) or not _has_capability(status.get("capabilities"), MONEY_INTEGER_READERS_CAPABILITY):
+            pid = status.get("pid") if isinstance(status, dict) else None
+            blockers.append(f"serve {pid or 'lock'} lacks {MONEY_INTEGER_READERS_CAPABILITY}")
+    elif paths.DB_FILE.parent.resolve() != paths.STATE_DIR.resolve() and util.pid_alive(beat.get("pid")):
+        if type(beat.get("schema")) is not int or beat["schema"] < n:
+            blockers.append(f"serve {beat.get('pid')}")
+        elif not _has_capability(beat.get("capabilities"), MONEY_INTEGER_READERS_CAPABILITY):
+            blockers.append(f"serve {beat.get('pid')} lacks {MONEY_INTEGER_READERS_CAPABILITY}")
+    server = util.read_json(paths.DB_FILE.with_name(paths.SERVER_FILE.name), {})
+    if isinstance(server, dict) and util.pid_alive(server.get("pid")):
+        if not _has_capability(server.get("capabilities"), MONEY_INTEGER_READERS_CAPABILITY):
+            blockers.append(f"dashboard {server.get('pid')} lacks {MONEY_INTEGER_READERS_CAPABILITY}")
+        elif type(server.get("schema")) is not int or server["schema"] < n:
+            blockers.append(f"dashboard {server.get('pid')}")
+    return blockers
+
+
 def contract_blockers(conn, n):
     from .. import control, launch_lease, record
 
     workspace_contract = n == WORKSPACE_CONTRACT_SCHEMA
     task_identity_contract = n == TASK_IDENTITY_CONTRACT_SCHEMA
+    money_contract = n == MONEY_CONTRACT_SCHEMA
     blockers = [f"launch lease {name}" for name in launch_lease.held_launches()] if workspace_contract else []
+    if money_contract:
+        run_cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+        cap_expr = "capabilities" if "capabilities" in run_cols else "NULL AS capabilities"
+        for row in conn.execute(
+            f"SELECT id, pid, lock, started, finished, status, schema_version, {cap_expr} "  # noqa: S608
+            "FROM runs WHERE status IN ('running', 'queued')"
+        ):
+            row = dict(row)
+            incompatible = (
+                row["schema_version"] is None
+                or int(row["schema_version"]) < n
+                or not _has_capability(row.get("capabilities"), MONEY_INTEGER_READERS_CAPABILITY)
+            )
+            if not incompatible:
+                continue
+            if row["status"] == "running":
+                with record.dead(row) as gone:
+                    if not gone:
+                        blockers.append(f"run {row['id']} lacks {MONEY_INTEGER_READERS_CAPABILITY}")
+            else:
+                blockers.append(f"queued run {row['id']} lacks {MONEY_INTEGER_READERS_CAPABILITY}")
+        beat, seen = util.read_json_snapshot(paths.DB_FILE.with_name(control.BEAT_FILE.name), {})
+        if not isinstance(beat, dict):
+            beat = {}
+        blockers.extend(_money_contract_process_blockers(beat, n))
+        if blockers:
+            children = live_serve_children(heartbeat_serve_children(beat, seen) | inherited_serve_children())
+            blockers.extend(f"inherited child {pid}" for pid in sorted({pid for pid, _ in children}))
+        else:
+            children = live_serve_children(inherited_serve_children())
+            blockers.extend(f"inherited child {pid}" for pid in sorted({pid for pid, _ in children}))
+        return blockers
     if task_identity_contract:
         run_cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
         has_caps = "capabilities" in run_cols
@@ -825,6 +884,11 @@ def migrate(contracts=True, *, workspace_snapshots: Path | None = None, through:
                 if migration.n == DEVICES_CONTRACT_SCHEMA:
                     with suppress(OSError):
                         (paths.STATE_DIR / "devices.json").unlink()
+                elif migration.n == MONEY_CONTRACT_SCHEMA:
+                    with suppress(OSError):
+                        (paths.STATE_DIR / "price-snapshot.json").unlink()
+                    with suppress(OSError):
+                        paths.DB_FILE.with_name("price-snapshot.json").unlink()
                 version = migration.n
                 print(f"applied {migration.name}", flush=True)
             backup.finish_restore()
