@@ -29628,3 +29628,532 @@ class TaskScreenAndActivityTests(unittest.TestCase):
         self.assertEqual(screen["task"]["id"], tid)
         self.assertEqual(len(screen["comments"]), 1)
         self.assertEqual(screen["comments"][0]["body"], "Keep this note once")
+
+
+class AdwCanvasUiTests(unittest.TestCase):
+    def test_adw_canvas_assets_served_and_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        _, served = dashboard.web_snapshot()
+
+        expected_files = (
+            "ui-adws.js",
+            "ui-canvas.js",
+            "ui-canvas.css",
+            "ui-canvas-nodes.js",
+            "ui-canvas-wires.js",
+            "ui-minimap.js",
+            "ui-adws-panel.js",
+            "ui-adws-pickers.js",
+            "ui-canvas-edit.js",
+            "ui-adws-drafts.js",
+        )
+        texts: dict[str, str] = {}
+        for filename in expected_files:
+            raw = (web / filename).read_text(encoding="utf-8")
+            texts[filename] = raw
+            self.assertIn(f"/{filename}", served)
+            self.assertEqual(served[f"/{filename}"][0], raw.encode("utf-8"))
+            for forbidden in ("style=", "innerHTML", "insertAdjacentHTML"):
+                self.assertNotIn(forbidden, raw, f"{filename} must not contain {forbidden}")
+
+        # #411 checks
+        canvas_js = texts["ui-canvas.js"]
+        for token in ("0.4", "1.5", "0.25", "data-view"):
+            self.assertIn(token, canvas_js)
+        for name in ("ui-adws.js", "ui-canvas.js", "ui-canvas.css"):
+            self.assertNotIn("setPointerCapture", texts[name])
+            self.assertNotIn("loop", texts[name].lower(), f"{name} must not show the word loop")
+
+        # #412 checks
+        for name in ("ui-canvas-nodes.js", "ui-canvas-wires.js", "ui-minimap.js"):
+            self.assertIn("createElementNS", texts[name], f"{name} must use createElementNS")
+        self.assertIn("data-node", texts["ui-canvas-nodes.js"])
+        self.assertIn("data-pin", texts["ui-canvas-nodes.js"])
+        self.assertIn("data-wire", texts["ui-canvas-wires.js"])
+        self.assertIn("adwvf", texts["ui-minimap.js"])
+        self.assertIn("adwmini", texts["ui-canvas.css"])
+        self.assertNotIn("setPointerCapture", texts["ui-minimap.js"])
+
+        # #413 checks
+        panel_js = texts["ui-adws-panel.js"]
+        self.assertIn("base_version", panel_js)
+        self.assertIn("/draft", panel_js)
+        self.assertNotIn("onclick", panel_js.lower())
+
+        # #414 checks
+        pickers_js = texts["ui-adws-pickers.js"]
+        for mode in ("prompts", "roles", "steps", "triggers", "pins"):
+            self.assertIn(mode, pickers_js)
+
+        # #415 checks
+        edit_js = texts["ui-canvas-edit.js"]
+        for token in ("/draft", "/check"):
+            self.assertIn(token, edit_js)
+        for forbidden in ("setPointerCapture", "onclick"):
+            self.assertNotIn(forbidden, edit_js.lower())
+
+        drafts_js = texts["ui-adws-drafts.js"]
+        for token in ("/check", "/activate", "/discard"):
+            self.assertIn(token, drafts_js)
+        self.assertNotIn("setInterval", drafts_js)
+
+    def test_adw_canvas_ui_behavior_offline(self):
+        root = Path(__file__).resolve().parents[1]
+        from arete import adw_library
+        lib_json = json.dumps(adw_library.load())
+        script = f"""
+import assert from "node:assert/strict";
+import {{ createCanvasView, ZOOM_MIN, ZOOM_MAX, FIT_MIN }} from "./arete/web/ui-canvas.js";
+import {{ computeGraphLayout, nodePorts, pinText }} from "./arete/web/ui-canvas-nodes.js";
+import {{ WIRE_STYLES, retryLabelText }} from "./arete/web/ui-canvas-wires.js";
+import {{ pickerModes, openPalette, palette, closePalette }} from "./arete/web/ui-palette.js";
+import {{
+  openModelPicker, openNodePrompt, openPinPicker, openPromptPicker, openStepPicker, openTriggerPicker,
+  promptPickerRows, stepPickerRows,
+}} from "./arete/web/ui-adws-pickers.js";
+import {{
+  compatiblePinCandidates, edgeIdOf, extractCheckFindings, findFreeSpot, formatCheckNotice,
+  pinSide, pinsCompatible, whyIncompatible,
+}} from "./arete/web/ui-canvas-edit.js";
+import {{
+  acceptAdwProposal, buildLiveMarks, countGraphChanges, declineAdwProposal,
+  discardAdwDraft, draftSummaryText, publishAdwDraft,
+}} from "./arete/web/ui-adws-drafts.js";
+import {{ applyFieldEditToGraph, runTriggerControl, sendAdwFieldDraft }} from "./arete/web/ui-adws-panel.js";
+import {{ parseAdwGraph, parseAdwRoute, serializeAdwGraph }} from "./arete/web/ui-adws.js";
+import {{ adws as adwsMeta }} from "./arete/web/ui-data.js";
+import {{ notice, staleWrite }} from "./arete/web/ui-notice.js";
+import {{ undo }} from "./arete/web/ui-undo.js";
+
+const lib = {lib_json};
+
+// Minimal fake DOM element for canvas pan/zoom tests
+function makeEl(cls = "") {{
+  const attrs = new Map();
+  const listeners = new Map();
+  const classes = new Set(cls ? cls.split(" ") : []);
+  const el = {{
+    style: {{}},
+    textContent: "",
+    clientWidth: 900,
+    clientHeight: 600,
+    children: [],
+    classList: {{
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+    }},
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => attrs.get(k) ?? null,
+    contains: (t) => t === el || el.children.includes(t),
+    getBoundingClientRect: () => ({{ left: 0, top: 0, width: 900, height: 600 }}),
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: (type) => listeners.delete(type),
+    dispatch: (type, ev) => listeners.get(type)?.(ev),
+    querySelector: (sel) => {{
+      if (sel === ".adwlayer") return el._layer;
+      if (sel === ".adwzoom") return el._zoom;
+      if (sel === ".adwvf") return el._vf;
+      return null;
+    }},
+  }};
+  el._layer = {{ style: {{}} }};
+  el._zoom = {{ textContent: "" }};
+  el._vf = {{ attrs: new Map(), setAttribute(k, v) {{ this.attrs.set(k, String(v)); }} }};
+  return el;
+}}
+
+// 1. Route & metadata checks (#411)
+assert.equal(adwsMeta().list, "/api/v1/config/adw");
+assert.equal(adwsMeta().library, "/api/v1/config/library/adw");
+assert.equal(adwsMeta().stats("feature"), "/api/v1/config/adw/feature/stats");
+assert.deepEqual(parseAdwRoute({{ path: ["feature", "plan"] }}), {{ name: "feature", node: "plan", pin: null, wire: "" }});
+assert.deepEqual(parseAdwRoute({{ path: ["feature", "wire", "plan_done_implement"] }}), {{ name: "feature", node: "", pin: null, wire: "plan_done_implement" }});
+assert.deepEqual(parseAdwRoute({{ path: ["feature", "plan", "pin", "task"] }}), {{ name: "feature", node: "plan", pin: {{ node: "plan", port: "task", dir: "" }}, wire: "" }});
+
+// 2. Graph parse, layout, ports, pins, wires (#411, #412)
+const sampleToml = `
+schema = 1
+name = "feature"
+
+[[trigger]]
+id = "t_manual"
+kind = "manual"
+x = 0
+y = 0
+
+[[node]]
+id = "plan"
+step = "plan"
+name = "Plan"
+x = 160
+y = 0
+
+[[node]]
+id = "implement"
+step = "implement"
+name = "Implement"
+x = 320
+y = 0
+
+[[node]]
+id = "checks"
+step = "checks"
+name = "Checks"
+x = 480
+y = 0
+
+[[node]]
+id = "done"
+finish = "done"
+name = "Done"
+x = 640
+y = 0
+
+[[wire]]
+from = "t_manual.done"
+to = "plan.in"
+kind = "pass"
+
+[[wire]]
+from = "plan.pass"
+to = "implement.in"
+kind = "pass"
+
+[[wire]]
+from = "plan.plan"
+to = "implement.plan"
+kind = "data"
+
+[[wire]]
+from = "implement.pass"
+to = "checks.in"
+kind = "pass"
+
+[[wire]]
+from = "checks.fail"
+to = "implement.in"
+kind = "retry"
+tries = "setting:check_repair.tries"
+label = "up to 3 tries"
+
+[[wire]]
+from = "checks.pass"
+to = "done.in"
+kind = "pass"
+`;
+
+const graph = parseAdwGraph(sampleToml, "feature", lib);
+assert.equal(graph.nodes.length, 5);
+assert.equal(graph.edges.length, 6);
+assert.equal(edgeIdOf("plan", "done", "implement", "in"), "plan_done_implement");
+assert.equal(edgeIdOf("checks", "fail", "implement", "in"), "checks_fail_implement");
+assert.equal(edgeIdOf("plan", "plan", "implement", "plan"), "plan_plan_implement_plan");
+
+const planNode = graph.nodes.find((n) => n.id === "plan");
+const planPorts = nodePorts(planNode, graph, lib);
+assert.deepEqual(planPorts.ins, ["in", "task", "tree"]);
+assert.deepEqual(planPorts.outs, ["pass", "fail", "plan"]);
+assert.equal(pinText("in", "", true, lib, true), "▶ in");
+assert.equal(pinText("pass", "", true, lib, true), "✓ pass");
+assert.equal(pinText("fail", "", true, lib, true), "✕ fail");
+assert.ok(pinText("plan", "plan", false, lib, true).includes("●") && pinText("plan", "plan", false, lib, true).includes("≡"));
+assert.ok(pinText("tree", "tree", false, lib, false).includes("○") && pinText("tree", "tree", false, lib, false).includes("⋔"));
+
+const trigNode = graph.nodes.find((n) => n.id === "t_manual");
+const trigPorts = nodePorts(trigNode, graph, lib);
+assert.deepEqual(trigPorts.ins, []);
+assert.ok(trigPorts.outs.includes("done") && trigPorts.outs.includes("task"));
+
+assert.equal(new Set([WIRE_STYLES.pass.dash, WIRE_STYLES.fail.dash, WIRE_STYLES.retry.dash]).size, 3);
+assert.notEqual(WIRE_STYLES.pass.width, WIRE_STYLES.data.width);
+assert.equal(retryLabelText(graph.edges.find((e) => e.kind === "retry")), "up to 3 tries");
+
+// 3. Canvas viewport pan, Shift+wheel, Ctrl+wheel clamp, fit, centerNode (#411)
+const layout = computeGraphLayout(graph, lib, {{}}, 1600);
+const geo = {{
+  id: "feature",
+  W: layout.W,
+  H: layout.H,
+  left: Math.min(...Object.values(layout.pos).map((p) => p.x)),
+  top: Math.min(...Object.values(layout.pos).map((p) => p.y)),
+  bottom: Math.max(...Object.values(layout.pos).map((p) => p.y + p.h)),
+  nodes: Object.fromEntries(graph.nodes.map((n) => [n.id, [layout.pos[n.id].x, layout.pos[n.id].y, layout.K.NW, layout.pos[n.id].h]])),
+  wires: {{}},
+}};
+const vp = makeEl("adwvp");
+const view = createCanvasView();
+view.bind(vp);
+view.sync(vp, geo, {{}}, "");
+const openParts = vp.getAttribute("data-view").split(",").map(Number);
+assert.ok(openParts[2] >= 50 && openParts[2] <= 100, `opening zoom ${{openParts[2]}}`);
+
+// Wheel pan 150, 60
+const beforeX = view.state.x;
+const beforeY = view.state.y;
+vp.dispatch("wheel", {{ target: vp, deltaX: 150, deltaY: 60, ctrlKey: false, shiftKey: false, clientX: 450, clientY: 300, preventDefault() {{}} }});
+assert.equal(Math.round(view.state.x - beforeX), -150);
+assert.equal(Math.round(view.state.y - beforeY), -60);
+
+// Shift+wheel 0, 200
+const sx0 = view.state.x;
+vp.dispatch("wheel", {{ target: vp, deltaX: 0, deltaY: 200, ctrlKey: false, shiftKey: true, clientX: 450, clientY: 300, preventDefault() {{}} }});
+assert.equal(Math.round(view.state.x - sx0), -200);
+
+// Ctrl+wheel zoom clamp 0.4..1.5 and pointer stability
+vp.dispatch("wheel", {{ target: vp, deltaX: 0, deltaY: -300, ctrlKey: true, shiftKey: false, clientX: 400, clientY: 250, preventDefault() {{}} }});
+assert.equal(view.state.k, ZOOM_MAX);
+vp.dispatch("wheel", {{ target: vp, deltaX: 0, deltaY: 300, ctrlKey: true, shiftKey: false, clientX: 400, clientY: 250, preventDefault() {{}} }});
+assert.equal(view.state.k, ZOOM_MIN);
+
+view.fit();
+assert.ok(view.state.k >= FIT_MIN);
+view.centerNode("plan");
+assert.equal(Math.round(view.state.k * 100), 100);
+
+// 4. Pickers (#414)
+for (const mode of ["prompts", "roles", "steps", "triggers", "pins"]) {{
+  assert.ok(pickerModes[mode], `missing picker mode ${{mode}}`);
+}}
+const pRows = promptPickerRows({{
+  prompts: [
+    {{ name: "plan", path: "arete/prompts/plan.md", version: 3, description: "Plan work" }},
+    {{ name: "review", path: "arete/prompts/review.md", version: 2, description: "Review diff" }},
+    {{ name: "learn", path: "arete/prompts/learn.md", version: 1, description: "Distill lessons" }},
+  ],
+  adwName: "feature",
+  currentAdwPrompts: ["plan.md"],
+  otherAdwPrompts: ["review.md"],
+}});
+assert.deepEqual(pRows.map((r) => r.group), ["None", "This ADW", "Other ADWs", "Other"]);
+const sRows = stepPickerRows({{ steps: lib.steps }});
+const firstScript = sRows.findIndex((r) => r.group === "Script");
+const lastAgent = sRows.findLastIndex((r) => r.group === "Agent");
+assert.ok(lastAgent < firstScript, "Agent steps must come before Script steps");
+const diffSteps = stepPickerRows({{ steps: lib.steps, typeFilter: {{ flow: false, type: "diff" }} }});
+assert.ok(diffSteps.length > 0 && diffSteps.every((r) => r.step.in.some((p) => p.type === "diff")));
+
+globalThis.document = {{ activeElement: null }};
+globalThis.location = {{ hash: "#adws/feature/plan" }};
+openPromptPicker({{ prompts: [{{ name: "plan", path: "arete/prompts/plan.md" }}], current: "arete/prompts/plan.md", currentAdwPrompts: ["plan.md"] }});
+assert.equal(palette.value.mode, "prompts");
+closePalette();
+openModelPicker({{ roles: [{{ role: "plan", model: "opus" }}], defaultRole: "plan" }});
+assert.equal(palette.value.mode, "roles");
+assert.equal(palette.value.rows[0].title, "Default");
+closePalette();
+openStepPicker({{ steps: lib.steps }});
+assert.equal(palette.value.mode, "steps");
+closePalette();
+openTriggerPicker({{ triggers: lib.triggers }});
+assert.equal(palette.value.mode, "triggers");
+closePalette();
+const cands = compatiblePinCandidates(graph, lib, "t_manual:task:out");
+assert.ok(cands.some((c) => c.label === "plan.task"));
+openPinPicker({{ pins: cands }});
+assert.equal(palette.value.mode, "pins");
+closePalette();
+openNodePrompt("plan.md");
+assert.equal(globalThis.location.hash, "#prompts/arete/prompts/plan.md");
+
+// 5. Wire compatibility, wrong-type notice, free spot (#415)
+const diffOut = pinSide(graph, lib, "implement:diff:out");
+const treeIn = pinSide(graph, lib, "plan:tree:in");
+const taskOut = pinSide(graph, lib, "t_manual:task:out");
+const taskIn = pinSide(graph, lib, "plan:task:in");
+assert.equal(pinsCompatible(diffOut, treeIn), false);
+assert.equal(whyIncompatible(diffOut, treeIn), "tree does not take a diff");
+assert.equal(pinsCompatible(taskOut, taskIn), true);
+const spot = findFreeSpot(graph, planNode);
+assert.ok(!graph.nodes.some((n) => n.x === spot.x && n.y === spot.y));
+
+// 6. Field editing, draft counts, publish/check/rollback, discard, proposals, live marks (#413, #415)
+const e1 = applyFieldEditToGraph(graph, {{ kind: "node", targetId: "plan", field: "tries", rawValue: "5" }});
+assert.equal(e1.graph.nodes.find((n) => n.id === "plan").tries, 5);
+assert.equal(countGraphChanges(graph, e1.graph, true), 1);
+assert.equal(draftSummaryText(14, 1), "ADW live v14 · draft v15 · 1 change");
+const e2 = applyFieldEditToGraph(e1.graph, {{ kind: "node", targetId: "plan", field: "timeout", rawValue: "20" }});
+const e3 = applyFieldEditToGraph(e2.graph, {{ kind: "node", targetId: "plan", field: "when", rawValue: "documents" }});
+assert.equal(countGraphChanges(graph, e3.graph, true), 3);
+assert.equal(draftSummaryText(14, 3), "ADW live v14 · draft v15 · 3 changes");
+
+const calls = [];
+let checkOk = false;
+globalThis.fetch = async (url, opts = {{}}) => {{
+  const target = String(url);
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  calls.push({{ url: target, method: opts.method || "GET", body }});
+  if (target.endsWith("/draft") && opts.method === "PUT") {{
+    if (body.base_version === 99) {{
+      return Response.json({{ code: "version_conflict", error: "stale", current: {{ version: 15 }} }}, {{ status: 409 }});
+    }}
+    return Response.json({{ draft: {{ id: "CD-1", state: "valid" }}, report: {{ ok: true, stages: [] }} }}, {{ status: 201 }});
+  }}
+  if (target.endsWith("/check")) {{
+    if (!checkOk) {{
+      return Response.json({{
+        report: {{
+          ok: false,
+          stages: [{{ name: "graph", ok: false, problems: ["bad wire"], findings: [{{ code: "type_mismatch", node: "plan", pin: "tree", message: "bad wire" }}] }}],
+        }},
+      }});
+    }}
+    return Response.json({{ report: {{ ok: true, stages: [{{ name: "graph", ok: true, problems: [], findings: [] }}] }} }});
+  }}
+  if (target.endsWith("/activate")) {{
+    return Response.json({{ draft: {{ id: "CD-1", state: "active" }}, commit: "abc", version: 15 }});
+  }}
+  if (target.endsWith("/rollback")) {{
+    return Response.json({{ draft: {{ id: "CD-2", state: "active" }}, commit: "def", version: 16 }});
+  }}
+  if (target.endsWith("/discard")) {{
+    return Response.json({{ draft: {{ id: "CD-1", state: "discarded" }} }});
+  }}
+  if (target.includes("/api/loops/")) {{
+    return Response.json({{ ok: true }});
+  }}
+  return Response.json({{}});
+}};
+
+// 409 conflict handling
+let threwConflict = false;
+try {{
+  await sendAdwFieldDraft({{ adwName: "feature", body: serializeAdwGraph(e1.graph), baseVersion: 99 }});
+}} catch (err) {{
+  threwConflict = Boolean(err.conflict);
+}}
+assert.equal(threwConflict, true);
+assert.ok(staleWrite.value.length > 0);
+
+// Failing check blocks publish and marks failing node
+let failedNodes = [];
+const blocked = await publishAdwDraft({{
+  adwName: "feature",
+  draft: {{ id: "CD-1" }},
+  body: serializeAdwGraph(e3.graph),
+  liveVersion: 14,
+  previousTo: 14,
+  onCheckFailed: (_r, parsed) => {{ failedNodes = parsed.nodeIds; }},
+}});
+assert.equal(blocked.ok, false);
+assert.deepEqual(failedNodes, ["plan"]);
+assert.ok(notice.value.includes("plan.tree"));
+assert.equal(calls.filter((c) => c.url.endsWith("/activate")).length, 0);
+
+// Passing check activates and u rolls back
+checkOk = true;
+const published = await publishAdwDraft({{
+  adwName: "feature",
+  draft: {{ id: "CD-1" }},
+  body: serializeAdwGraph(e3.graph),
+  liveVersion: 14,
+  previousTo: 14,
+}});
+assert.equal(published.ok, true);
+assert.equal(notice.value, "Published feature v15 · u to undo");
+await undo();
+assert.equal(calls.filter((c) => c.url.endsWith("/rollback")).length, 1);
+
+// Discard draft
+await discardAdwDraft({{ adwName: "feature", draft: {{ id: "CD-1" }} }});
+assert.ok(calls.some((c) => c.url === "/api/v1/drafts/CD-1/discard"));
+
+// Proposal accept & decline
+await acceptAdwProposal({{
+  adwName: "feature",
+  proposal: {{ id: "CD-9", body: serializeAdwGraph(e3.graph), why: "add checks" }},
+  currentGraph: graph,
+  baseVersion: 14,
+  parseGraph: (t, n) => parseAdwGraph(t, n, lib),
+  serializeGraph: serializeAdwGraph,
+}});
+assert.ok(calls.some((c) => c.url === "/api/v1/drafts/CD-9/discard"));
+await declineAdwProposal({{ proposal: {{ id: "CD-10" }} }});
+assert.ok(calls.some((c) => c.url === "/api/v1/drafts/CD-10/discard"));
+
+// Trigger schedule controls
+await runTriggerControl("maintain", "enable");
+await runTriggerControl("maintain", "disable");
+await runTriggerControl("maintain", "start");
+assert.ok(calls.some((c) => c.url === "/api/loops/maintain/enable"));
+assert.ok(calls.some((c) => c.url === "/api/loops/maintain/disable"));
+assert.ok(calls.some((c) => c.url === "/api/loops/maintain/start"));
+
+// Live marks
+const marks = buildLiveMarks({{
+  graph,
+  adwName: "feature",
+  stats: {{ nodes: {{ plan: {{ runs: 7, passRate: 86, medianSeconds: 42 }} }} }},
+  runs: [
+    {{ id: "r1", adw: "feature", status: "running", step: "implement" }},
+    {{ id: "r2", adw: "feature", status: "needs-info", step: "plan", reason: "approval" }},
+    {{ id: "r3", adw: "feature", status: "failed", step: "checks", error_kind: "lint" }},
+  ],
+  checkFindings: extractCheckFindings({{ ok: false, stages: [{{ name: "graph", ok: false, findings: [{{ node: "checks", pin: "tree", code: "missing_input" }}] }}] }}),
+}});
+assert.equal(marks.plan.runs, 7);
+assert.equal(marks.plan.needsYou, "approval");
+assert.equal(marks.implement.running, "r1");
+assert.ok(marks.checks.fault);
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            capture_output=True, text=True, timeout=15, check=False, cwd=root,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_adw_config_ask_and_graph_check_api(self):
+        db.migrate()
+        actor = principals.seed_owner("adw-ui@example.test")
+        auth = {"Authorization": fixture_bearer(actor), "Content-Type": "application/json"}
+
+        bad_graph = """schema = 1
+name = "feature"
+
+[[trigger]]
+id = "t_manual"
+kind = "manual"
+x = 0
+y = 0
+
+[[node]]
+id = "plan"
+step = "plan"
+x = 160
+y = 0
+
+[[node]]
+id = "implement"
+step = "implement"
+x = 320
+y = 0
+
+[[wire]]
+from = "implement.diff"
+to = "plan.tree"
+kind = "data"
+"""
+        check_body = json.dumps({"body": bad_graph}).encode()
+        st, _, raw = VersionedApiTests.wire_exchange(
+            "POST", "/api/v1/config/adw/feature/check",
+            {**auth, "Idempotency-Key": "c" * 32, "Content-Length": str(len(check_body))},
+            check_body,
+        )
+        self.assertEqual(st, 200, raw.decode())
+        report = json.loads(raw)["report"]
+        self.assertFalse(report["ok"])
+        graph_stage = next(s for s in report["stages"] if s["name"] == "graph")
+        self.assertTrue(any(f["code"] == "type_mismatch" and f["node"] == "plan" and f["pin"] == "tree" for f in graph_stage["findings"]))
+
+        ask_body = json.dumps({"instruction": "Add a review step", "base_version": 0}).encode()
+        with mock.patch("arete.control.detach"):
+            st_ask, _, raw_ask = VersionedApiTests.wire_exchange(
+                "POST", "/api/v1/config/adw/feature/ask",
+                {**auth, "Idempotency-Key": "d" * 32, "Content-Length": str(len(ask_body))},
+                ask_body,
+            )
+        self.assertEqual(st_ask, 202, raw_ask.decode())
+        run_obj = json.loads(raw_ask)["run"]
+        self.assertIn("adw/feature", run_obj["summary"])
+
