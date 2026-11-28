@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 38
+MINOR = 39
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -1648,6 +1648,12 @@ SOURCE_POLL_RESULT = {"anyOf": [SOURCE_POLL_DONE, SOURCE_POLL_ACCEPTED]}
 
 LOOP["properties"]["sources"] = {"type": "array", "items": {"anyOf": [SOURCE, STRING]}}
 
+_INTAKE_ITEM_REQUIRED = [
+    "id", "source", "source_version", "poll_id", "external_key", "external_rev",
+    "kind", "title", "author", "origin_url", "trust", "quarantined", "raw",
+    "raw_blob", "raw_sha256", "rule", "rule_version", "status", "refuse_reason",
+    "shape", "received", "version",
+]
 INTAKE_ITEM = obj({
     "id": STRING,
     "source": STRING,
@@ -1671,7 +1677,17 @@ INTAKE_ITEM = obj({
     "shape": STRING,
     "received": STRING,
     "version": INTEGER,
-})
+    "candidate_count": {**INTEGER, "minimum": 0},
+}, _INTAKE_ITEM_REQUIRED)
+INTAKE_CANDIDATE_MATCH = obj({
+    "task": STRING,
+    "confidence": NULL_NUM,
+}, ["task", "confidence"])
+_INTAKE_CANDIDATE_REQUIRED = [
+    "item", "n", "kind", "action", "title", "quote_start", "quote_end",
+    "fields", "match_task", "match_confidence", "state", "task_id",
+    "extracted_by", "version",
+]
 INTAKE_CANDIDATE = obj({
     "item": STRING,
     "n": INTEGER,
@@ -1680,14 +1696,39 @@ INTAKE_CANDIDATE = obj({
     "title": STRING,
     "quote_start": NULL_INT,
     "quote_end": NULL_INT,
+    "quote": NULL_TEXT,
     "fields": mapping(JSON),
     "match_task": NULL_TEXT,
     "match_confidence": NULL_NUM,
+    "match": {**INTAKE_CANDIDATE_MATCH, "type": ["object", "null"]},
     "state": {**STRING, "enum": ["proposed", "accepted", "linked", "dismissed"]},
     "task_id": NULL_TEXT,
+    "task": NULL_TEXT,
     "extracted_by": NULL_INT,
     "version": INTEGER,
-})
+}, _INTAKE_CANDIDATE_REQUIRED)
+EVENT_ENVELOPE = obj({
+    "id": STRING,
+    "seq": INTEGER,
+    "epoch": STRING,
+    "at": STRING,
+    "kind": STRING,
+    "subject": STRING,
+    "ver": NULL_INT,
+    "task": NULL_TEXT,
+    "class": STRING,
+    "shape": INTEGER,
+    "actor": STRING,
+    "actor_name": NULL_TEXT,
+    "cause_seq": NULL_INT,
+    "idem": NULL_TEXT,
+    "via": NULL_TEXT,
+    "data": mapping(JSON),
+}, ["id", "seq", "epoch", "at", "kind", "subject", "actor", "data"], additional=JSON)
+EVENT_RESET = obj({
+    "kind": {**STRING, "enum": ["reset"]},
+    "reason": {**STRING, "enum": ["epoch", "too_old", "too_far"]},
+}, ["kind", "reason"])
 INTAKE_ADD_INPUT = obj({
     "text": STRING,
     "blob": STRING,
@@ -1790,6 +1831,22 @@ OPERATIONS += [
               }),
               obj({"task": STRING}, ["task"]),
               {"task": "T-1"}),
+    operation("event.page", "events/page",
+              envelope({
+                  "events": array(EVENT_ENVELOPE),
+                  "next": STRING,
+                  "reset": {**EVENT_RESET, "type": ["object", "null"]},
+              }),
+              obj({
+                  "since": STRING,
+                  "subject": STRING,
+                  "task": STRING,
+                  "class": STRING,
+                  "idem": STRING,
+                  "kinds": STRING,
+                  "run": STRING,
+                  "turns": STRING,
+              }, [])),
 ]
 for _op in OPERATIONS:
     if _op["name"] in ("run.stop", "serve.install"):

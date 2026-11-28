@@ -88,7 +88,7 @@ def registry_problems(registry):
         if path in RESERVED_PATHS or path == "/api/v1" or not path.startswith("/api/v1/"):
             yield f"{name} uses reserved or invalid path {path}"
         for field in sorted(RESERVED_FIELDS & operation["input"].get("properties", {}).keys()):
-            if name == "inbox.raise" and field == "subject":
+            if name in ("inbox.raise", "event.page") and field == "subject":
                 continue
             if name in ("project.restore", "line.restore", "view.restore") and field == "seq":
                 continue

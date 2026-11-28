@@ -17,7 +17,7 @@ from urllib.parse import quote, unquote
 
 from . import (
     IMPORTED_NS, __version__, api_http, attention, bands, board, codebase, config, configcheck, configitems,
-    configkinds, configrepo, contract, control, credential_http, devices, drafts, events, floor, inbox,
+    configkinds, configrepo, contract, control, credential_http, devices, drafts, event_stream, events, floor, inbox,
     intake_service, leases, loop_run, loops, outbox, paths, pi, record, refusals, secretstore, settings, sources,
     stats, tasks, ticket_media, tool_events, triage, util, webhooks, webpush,
 )
@@ -484,6 +484,8 @@ def read_with_validator(name, values, handler, *, conn=None):
 
 
 def read(name, values, handler, *, conn=None):
+    if name == "event.page":
+        return event_stream.page(values, conn=conn)
     if name == "factory.get":
         from .store import factory
         return {"factory": factory.view()}

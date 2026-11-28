@@ -182,6 +182,7 @@ def decode_item(row) -> dict:
         "shape": str(d.get("shape") or ""),
         "received": str(d["received"]),
         "version": int(d.get("version") or 1),
+        "candidate_count": int(d.get("candidate_count") or 0),
     }
 
 
@@ -189,22 +190,41 @@ def public_item(item: dict) -> dict:
     return {k: v for k, v in item.items() if k != "num"}
 
 
-def decode_candidate(row) -> dict:
+def decode_candidate(row, *, raw_body: str | None = None) -> dict:
     d = dict(row)
     item_num = int(d["item"])
+    q_start = int(d["quote_start"]) if d.get("quote_start") is not None else None
+    q_end = int(d["quote_end"]) if d.get("quote_end") is not None else None
+    quote: str | None = None
+    if (
+        raw_body is not None
+        and q_start is not None
+        and q_end is not None
+        and 0 <= q_start <= q_end <= len(raw_body)
+    ):
+        quote = raw_body[q_start:q_end]
+    raw_match_task = d.get("match_task")
+    match_task = raw_match_task.strip() or None if isinstance(raw_match_task, str) else None
+    match_confidence = float(d["match_confidence"]) if d.get("match_confidence") is not None else None
+    match = {"task": match_task, "confidence": match_confidence} if match_task is not None else None
+    raw_task_id = d.get("task_id")
+    task_id = raw_task_id.strip() or None if isinstance(raw_task_id, str) else None
     return {
         "item": format_id(item_num),
         "n": int(d["n"]),
         "kind": str(d["kind"]),
         "action": str(d["action"]),
         "title": str(d["title"]),
-        "quote_start": int(d["quote_start"]) if d.get("quote_start") is not None else None,
-        "quote_end": int(d["quote_end"]) if d.get("quote_end") is not None else None,
+        "quote_start": q_start,
+        "quote_end": q_end,
+        "quote": quote,
         "fields": json_dict(d.get("fields")),
-        "match_task": d.get("match_task"),
-        "match_confidence": float(d["match_confidence"]) if d.get("match_confidence") is not None else None,
+        "match_task": match_task,
+        "match_confidence": match_confidence,
+        "match": match,
         "state": str(d["state"]),
-        "task_id": d.get("task_id"),
+        "task_id": task_id,
+        "task": task_id,
         "extracted_by": int(d["extracted_by"]) if d.get("extracted_by") is not None else None,
         "version": int(d.get("version") or 1),
     }
@@ -278,6 +298,13 @@ def insert_item(
     return (int(existing["id"]) if existing is not None else None), False
 
 
+_ITEM_SELECT = (
+    "SELECT intake_items.*, "
+    "(SELECT COUNT(*) FROM intake_candidates ic WHERE ic.item = intake_items.id) AS candidate_count "
+    "FROM intake_items"
+)
+
+
 def get_item(item_id: str | int, *, connect=reader) -> dict | None:
     num = parse_id(item_id)
     if num is None:
@@ -285,7 +312,7 @@ def get_item(item_id: str | int, *, connect=reader) -> dict | None:
     with connect() as c:
         if not available(c):
             return None
-        row = c.execute("SELECT * FROM intake_items WHERE id = ?", (num,)).fetchone()
+        row = c.execute(f"{_ITEM_SELECT} WHERE id = ?", (num,)).fetchone()  # noqa: S608
         return decode_item(row) if row is not None else None
 
 
@@ -318,28 +345,31 @@ def list_items(
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         args.append(max(1, min(int(limit), 1000)))
         rows = c.execute(
-            f"SELECT * FROM intake_items{where} ORDER BY id DESC LIMIT ?",  # noqa: S608
+            f"{_ITEM_SELECT}{where} ORDER BY id DESC LIMIT ?",  # noqa: S608
             args,
         ).fetchall()
         return [decode_item(r) for r in rows]
 
 
-def candidates_for(item_id: str | int, *, connect=reader) -> list[dict]:
+def candidates_for(item_id: str | int, *, connect=reader, raw_body: str | None = None) -> list[dict]:
     num = parse_id(item_id)
     if num is None:
         return []
     with connect() as c:
         if not available(c):
             return []
+        if raw_body is None:
+            item_row = c.execute("SELECT raw, raw_blob FROM intake_items WHERE id = ?", (num,)).fetchone()
+            raw_body = raw_text(dict(item_row)) if item_row is not None else None
         rows = c.execute(
             "SELECT * FROM intake_candidates WHERE item = ? ORDER BY n",
             (num,),
         ).fetchall()
-        return [decode_candidate(r) for r in rows]
+        return [decode_candidate(r, raw_body=raw_body) for r in rows]
 
 
-def candidates_for_conn(c, item_id: str | int) -> list[dict]:
-    return candidates_for(item_id, connect=lambda: nullcontext(c))
+def candidates_for_conn(c, item_id: str | int, *, raw_body: str | None = None) -> list[dict]:
+    return candidates_for(item_id, connect=lambda: nullcontext(c), raw_body=raw_body)
 
 
 def item_identities(source: str, *, connect=reader) -> set[tuple[str, str]]:
@@ -391,7 +421,7 @@ def seen_driver_keys(source: str, *, connect=reader) -> set[str]:
 
 def newest_for_key(c, source: str, external_key: str) -> dict | None:
     row = c.execute(
-        "SELECT * FROM intake_items WHERE source = ? AND external_key = ? "
+        f"{_ITEM_SELECT} WHERE source = ? AND external_key = ? "  # noqa: S608
         "ORDER BY received DESC, id DESC LIMIT 1",
         (source, external_key),
     ).fetchone()
