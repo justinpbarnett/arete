@@ -6,7 +6,7 @@ import re
 import struct
 import zlib
 
-COLOR_NAMES = ("ground", "ink", "act")
+COLOR_NAMES = ("canvas", "ink", "accent")
 ICON_SIZES = (180, 192, 512)
 
 
@@ -15,7 +15,7 @@ def colors_from_css(css: bytes) -> dict[str, str]:
     for name in COLOR_NAMES:
         hit = re.search(rb"--" + name.encode() + rb"\s*:\s*(#[0-9a-fA-F]{6})\b", css)
         if not hit:
-            raise RuntimeError(f"pattern.css lost the --{name} colour, so the app files could not use it.")
+            raise RuntimeError(f"ui-tokens.css lost the --{name} colour, so the app files could not use it.")
         found[name] = hit[1].decode()
     return found
 
@@ -51,10 +51,10 @@ def icon(size: int, ground: str, act: str) -> bytes:
 
 
 def icons(colors: dict[str, str]) -> dict[str, bytes]:
-    return {f"/icon-{size}.png": icon(size, colors["ground"], colors["act"]) for size in ICON_SIZES}
+    return {f"/icon-{size}.png": icon(size, colors["canvas"], colors["accent"]) for size in ICON_SIZES}
 
 
 def manifest(body: bytes, colors: dict[str, str]) -> bytes:
     data = json.loads(body)
-    data["background_color"] = data["theme_color"] = colors["ground"]
+    data["background_color"] = data["theme_color"] = colors["canvas"]
     return json.dumps(data, indent=2).encode() + b"\n"

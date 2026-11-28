@@ -751,10 +751,7 @@ with mock.patch.object(api_http, "log_request"), mock.patch("socket.getfqdn", re
                 assert data["stale"] is True
                 etag = headers["ETag"]
                 api.request("GET", f"/api/v1/insights/{chart}", headers={"If-None-Match": etag}, status=304)
-                # Unversioned alias
-                alias_h, alias_raw = api.request("GET", f"/api/insights/{chart}")
-                assert json.loads(alias_raw)["chart"] == chart
-                assert alias_h["ETag"] == etag
+                api.request("GET", f"/api/insights/{chart}", status=404)
 
             # Stored cost matches across GET /api/v1/insights/cost, GET /api/runs/<id>, board.outcomes, and `arete costs --json`
             cost_resp = api.read(f"/api/v1/insights/cost?run_id={r_fwd}")

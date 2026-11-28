@@ -207,7 +207,7 @@ def status_lines(run_id: str, offline: bool) -> int:
 
             panel = board.panel(lambda: board.live(run_store.runs_marked_running(connect=foundation.reader)))
         else:
-            panel = client.field(client.call("GET", "/api/live"), "live")
+            panel = client.field(client.field(client.call("GET", "/api/v1/screen?view=live"), "view"), "live")
         if "error" in panel:
             emit({"error": panel["error"]})
             return 1

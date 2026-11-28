@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 46
+MINOR = 47
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -2320,19 +2320,11 @@ SESSION_INPUT = fields("prompt device model runner tools repo budget_usd")
 ALIAS_INPUTS = {
     "post_task": fields("repo prompt title kind ticket force"),
     "post_usage": BY_NAME["usage.record"]["input"],
-    "post_settings": obj({"max_parallel": JSON,
-                          "models": {**mapping(STRING), "type": ["object", "null"]},
-                          "base_version": INTEGER}, []),
     "post_capture": fields("kind text expected actual steps"),
     "post_capture_context": obj({"view": JSON, "screen": JSON,
                                  "detail": {**fields("kind id"), "type": ["object", "null"]}}, []),
     "post_capture_submit": fields("id revision"),
-    "post_chat_new": fields("project"),
-    "post_loop_new": fields("sentence name repo model"),
     "post_incident_switch": fields("on"),
-    "post_push_subscribe": obj({"endpoint": JSON, "expirationTime": JSON, "label": JSON,
-                                "keys": fields("auth p256dh")}, []),
-    "post_push_remove": fields("id"),
     "post_sessions": SESSION_INPUT,
     "post_approval": fields("approve"),
 }
@@ -2350,8 +2342,6 @@ def alias_input(provider, rest):
         if rest.endswith("/file"):
             return obj({"draft": STRING}, [])
         return fields("text") if rest.endswith("/send") else obj({})
-    if provider == "post_session":
-        return fields("text") if rest.endswith("/send") else obj({})
     if provider == "post_triage":
         return fields("questions answers repo") if rest.endswith("/send") else fields("force")
     if provider == "post_ask":
@@ -2365,26 +2355,16 @@ def alias_input(provider, rest):
 
 ALIAS_ROUTES = (
     ("GET", "/api/meta", "get_meta"),
-    ("GET", "/api/push", "get_push"),
-    ("GET", "/api/sidebar", "get_sidebar"),
-    ("GET", "/api/live", "get_live"),
     ("GET", "/api/runs", "get_runs"),
     ("GET", "/api/runs/*", "get_run"),
     ("GET", "/api/tasks", "get_tasks"),
     ("GET", "/api/tasks/*", "get_task"),
     ("GET", "/api/asks", "get_asks"),
-    ("GET", "/api/health", "get_health"),
-    ("GET", "/api/triage", "get_triage"),
-    ("GET", "/api/outcomes", "get_outcomes"),
-    ("GET", "/api/insights/*", "get_insight"),
-    ("GET", "/api/find", "get_find"),
     ("GET", "/api/usage", "get_usage"),
-    ("GET", "/api/settings", "get_settings"),
     ("GET", "/api/capture", "get_capture"),
     ("GET", "/api/chats", "get_chats"),
     ("GET", "/api/chats/*", "get_chat"),
     ("GET", "/api/log/*", "get_log"),
-    ("GET", "/api/loops", "get_loops"),
     ("GET", "/api/loops/*", "get_loop"),
     ("GET", "/api/incidents", "get_incidents"),
     ("GET", "/api/incidents/*", "get_incident"),
@@ -2397,35 +2377,25 @@ ALIAS_ROUTES = (
     ("POST", "/api/capture/context/drop", "post_capture_context_drop"),
     ("POST", "/api/capture/discard", "post_capture_discard"),
     ("POST", "/api/capture/evidence/*", "post_capture_evidence"),
-    ("POST", "/api/settings", "post_settings"),
-    ("POST", "/api/chats/new", "post_chat_new"),
     ("POST", "/api/chats/*", "post_chat"),
     ("POST", "/api/incidents/switch", "post_incident_switch"),
     ("POST", "/api/incidents/*", "post_incident"),
-    ("POST", "/api/loops/new", "post_loop_new"),
     ("POST", "/api/loops/*", "post_loop"),
     ("POST", "/api/runs/*", "post_run"),
-    ("POST", "/api/push/subscribe", "post_push_subscribe"),
-    ("POST", "/api/push/remove", "post_push_remove"),
-    ("POST", "/api/push/test", "post_push_test"),
     ("POST", "/api/asks/*", "post_ask"),
     ("POST", "/api/approvals/*", "post_approval"),
     ("POST", "/api/tasks", "post_task"),
     ("POST", "/api/sessions", "post_sessions"),
-    ("POST", "/api/sessions/*", "post_session"),
-    ("POST", "/api/devices/*", "post_device"),
-    ("POST", "/api/triage/refresh", "post_triage_refresh"),
     ("POST", "/api/triage/*", "post_triage"),
     ("POST", "/api/checks/run", "post_checks_run"),
     ("POST", "/api/skipped/*", "post_skipped"),
     ("POST", "/api/proposals/*", "post_proposal"),
-    ("POST", "/api/serve/install", "post_serve_install"),
 )
 ALIAS_VARIANTS = {"post_run": ("stop", "answer", "resume", "repair", "steps/{step}"),
                   "post_chat": ("send", "file", "drop", "sessions", "sessions/{session}/stop"),
-                  "post_session": ("send", "stop"), "post_triage": ("send", "research"),
+                  "post_triage": ("send", "research"),
                   "post_incident": ("dismiss", "retry", "cancel"),
-                  "post_loop": ("enable", "disable", "start", "try"), "post_device": ("probe",),
+                  "post_loop": ("enable", "disable", "start", "try"),
                   "post_proposal": ("done", "approve", "reject"), "post_skipped": ("run",),
                   "post_ask": ("answer",), "post_capture_evidence": ("drop",),
                   "get_chat": ("sessions", "sessions/{session}/report")}
@@ -2435,11 +2405,8 @@ DEPRECATED_ALIASES = frozenset((
     ("POST", "/api/sessions"),
     ("POST", "/api/runs/*"),
     ("POST", "/api/asks/*"),
-    ("POST", "/api/loops/new"),
     ("POST", "/api/loops/*"),
-    ("POST", "/api/chats/new"),
     ("POST", "/api/chats/*"),
-    ("POST", "/api/triage/refresh"),
     ("POST", "/api/triage/*"),
     ("POST", "/api/checks/run"),
 ))

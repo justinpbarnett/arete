@@ -5604,7 +5604,7 @@ def read_health(handlers, cfg, port, inside_serve, host):
     node = tailnet.Node((address,), frozenset({address}), address)
     logins = tailnet.Logins(SimpleNamespace(whois=lambda _: api_check.LOGIN))
     server = SimpleNamespace(node=node, logins=logins, inside_serve=inside_serve, tls=True)
-    for route in ("/api/health", "/api/v1/health"):
+    for route in ("/api/v1/health",):
         wire = f"GET {route} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n"
         reply = BytesIO()
         handlers.open(Mock(makefile=lambda *_: BytesIO(wire.encode()), sendall=reply.write), (address, 0), server)
@@ -6798,7 +6798,7 @@ timeout_minutes = 40
                     assert "heartbeat" in fired, fired
                     api.request("GET", "/", status=200, headers={"Accept": "text/html"})
                     api.read("/api/v1/settings")
-                    health_raw = api.request("GET", "/api/health", status=200)[1].decode()
+                    health_raw = api.request("GET", "/api/v1/screen?view=health", status=200)[1].decode()
                     assert "future_key" in health_raw, health_raw
                     beat_data = control.serve_beat()
                     assert "future_key" in beat_data.get("config_problem", ""), beat_data
@@ -7664,7 +7664,7 @@ class _CliThroughServeCase(unittest.TestCase):
     ONLINE_VARIANTS = {
         "poll --dry-run": "POST /api/v1/sources/{source}/poll",
         "status --json r1": "GET /api/runs/{run}/events",
-        "status --json": "GET /api/live",
+        "status --json": "GET /api/v1/screen?view=live",
         "record pin r1": None,
         "record unpin r1": None,
         "approve 1 --reject": "POST /api/approvals/{id}",
@@ -9221,8 +9221,8 @@ class VerifyFaultTests(unittest.TestCase):
             ("GET", f"/api/v1/line-stream?run={run}&after=0"),
             ("GET", f"/api/v1/steps?run={run}"),
             ("GET", f"/api/v1/steps/1?run={run}"),
-            ("POST", f"/api/sessions/{run}/send"),
-            ("POST", f"/api/sessions/{run}/stop"),
+            ("POST", f"/api/v1/runs/{run}/steer"),
+            ("POST", f"/api/v1/runs/{run}/stop"),
             ("GET", f"/api/chats/{chat_id}/sessions/{run}/report"),
             ("POST", f"/api/chats/{chat_id}/sessions/{run}/stop"),
         )
@@ -9233,7 +9233,8 @@ class VerifyFaultTests(unittest.TestCase):
                     run_store.note(run, summary=f"Updated after arming {route}")
                 current = run_store.run_get(run)
                 body = {} if method == "POST" else None
-                status, problem = self.request(endpoint, method, route, body=body)
+                headers = {"Idempotency-Key": "fault-conflict-key"} if method == "POST" and route.startswith("/api/v1/") else ()
+                status, problem = self.request(endpoint, method, route, body=body, headers=headers)
                 self.assertEqual(status, 409)
                 contract.validate(problem, schema)
                 self.assertEqual(problem["current"], api.run_object(current))
@@ -9762,7 +9763,7 @@ class VersionedApiTests(unittest.TestCase):
         self.assertEqual(response.getheader("Arete-Seq"), stream["next"])
         self.assertEqual(stream["events"][-1]["id"], stream["next"])
         request("/api/v1/missing", status=404)
-        request("/api/sidebar", headers={"X-Arete-Client": "mcp/0.9"}, status=400)
+        request("/api/chats", headers={"X-Arete-Client": "mcp/0.9"}, status=400)
         with mock.patch.object(tasks, "start", side_effect=AssertionError("unknown field reached task start")), \
                 mock.patch.object(dashboard.api_http, "record_alias", wraps=dashboard.api_http.record_alias) as record:
             refused, _ = request("/api/tasks", body={"colour": "not an input"}, status=422)
@@ -9770,11 +9771,11 @@ class VersionedApiTests(unittest.TestCase):
         self.assertEqual(refused["fields"], ["colour"])
         with mock.patch.object(db, "tx", side_effect=AssertionError("GET opened a write transaction")), \
                 mock.patch.object(chat, "recover", side_effect=AssertionError("GET recovered chat files")):
-            sidebar, _ = request("/api/sidebar")
-            live, _ = request("/api/live")
+            request("/api/sidebar", status=404)
+            request("/api/live", status=404)
+            screen, _ = request("/api/v1/screen?view=live")
             request("/api/chats")
-            self.assertEqual(sidebar["seq"], live["seq"])
-            self.assertEqual(sidebar["running"], len(live["live"]["rows"]["runs"]))
+            self.assertEqual(screen["sidebar"]["running"], len(screen["view"]["live"]["rows"]["runs"]))
             batch, response = request("/api/v1/batch", body={"requests": [
                 {"operation": "screen.get"}, {"operation": "task.list"}, {"operation": "meta.get"}]})
             contract.validate(batch, contract.BY_NAME["batch.run"]["result"])
@@ -10806,21 +10807,13 @@ class CredentialDashboardTests(unittest.TestCase):
     def test_dashboard_write_401_shows_pairing_guidance(self):
         result = subprocess.run(["node", "--input-type=module", "-e", """
             import assert from "node:assert/strict";
-            import { readFileSync } from "node:fs";
-            import { fileURLToPath } from "node:url";
-            import { constants, runInThisContext } from "node:vm";
             import { visit } from "./arete/web/ui-data.js";
             import { Shell } from "./arete/web/ui-shell.js";
             import { prepareWrite, sendWrite } from "./arete/web/ui-write.js";
 
             globalThis.matchMedia = () => ({});
-            globalThis.noteServedCode = () => {};
-            const classic = fileURLToPath(new URL("./arete/web/common.js", import.meta.url));
-            const call = runInThisContext(readFileSync(classic, "utf8") + "\\ncall", {
-              filename: classic, importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
-            });
-            const route = "/api/settings";
-            const writes = [() => call(route, {}), () => sendWrite(prepareWrite(route))];
+            const route = "/api/v1/settings";
+            const write = () => sendWrite(prepareWrite(route));
             globalThis.fetch = async () => Response.json({ error: "unauthenticated" }, { status: 401 });
             globalThis.location = { protocol: "https:" };
             const shell = () => JSON.stringify(Shell({ route: { screen: "floor", path: [] }, snapshot: {}, resources: {} }));
@@ -10828,29 +10821,28 @@ class CredentialDashboardTests(unittest.TestCase):
             assert.doesNotMatch(shell(), /Enter a pairing code/);
             for (const [protocol, guidance] of [["https:", /\\/pair\\b/], ["http:", /pairing needs HTTPS/]]) {
               globalThis.location.protocol = protocol;
-              for (const write of writes) await assert.rejects(write, { status: 401, message: guidance });
+              await assert.rejects(write, { status: 401, message: guidance });
               assert.doesNotMatch(shell(), /Enter a pairing code|pairing needs HTTPS/);
             }
             globalThis.location.protocol = "https:";
-            await assert.rejects(call(route), { status: 401, message: "unauthenticated" });
             await assert.rejects(sendWrite(prepareWrite("/api/v1/auth/pairings/claim")),
               { status: 401, message: "unauthenticated" });
             globalThis.fetch = async () => Response.json({ error: "scope_missing" }, { status: 403 });
-            for (const write of writes) await assert.rejects(write, { status: 403, message: "scope_missing" });
+            await assert.rejects(write, { status: 403, message: "scope_missing" });
         """], capture_output=True, text=True, timeout=8, check=False, cwd=Path(__file__).resolve().parents[1])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class CredentialSessionStopTests(_CredentialCase):
     @credential_test
-    def test_legacy_stop_requires_a_session_run(self, _):
+    def test_legacy_session_stop_alias_retired_and_v1_stops_session(self, _):
         runs = [support.start_pipeline(pid=None), record.start("loop", pid=None)]
         session = record.start("session", pid=None, take_lease=False)
         with self.listen() as server:
-            token = self.issue(server, self.pair(server), scopes=("session:write",))["text"]
-            for run in (*runs, "missing"):
-                self.request(server, "POST", f"/api/sessions/{run}/stop", bearer=token, status=404)
-            result, _ = self.request(server, "POST", f"/api/sessions/{session}/stop", bearer=token)
+            token = self.issue(server, self.pair(server), scopes=("run:write",))["text"]
+            self.request(server, "POST", f"/api/sessions/{session}/stop", bearer=self.owner_text, status=404)
+            ver = run_store.run_get(session)["version"]
+            result, _ = self.request(server, "POST", f"/api/v1/runs/{session}/stop", bearer=token, body={"base_version": ver})
             self.assertTrue(result["stopped"])
         for run in runs:
             row = run_store.run_get(run)
@@ -10971,7 +10963,8 @@ class CredentialWriteTests(_CredentialCase):
     def test_bearer_push_subscription_keeps_person_contact(self, _):
         body = {"endpoint": "https://127.0.0.1/push", "keys": {"p256dh": "fixture", "auth": "fixture"}}
         with self.listen() as server, mock.patch.object(webpush, "public_key", return_value="fixture"):
-            self.request(server, "POST", "/api/push/subscribe", bearer=self.owner_text, body=body)
+            cookie = self.pair(server)
+            self.request(server, "POST", "/api/v1/push/subscriptions", cookie=cookie, body=body, status=201)
         row, = webpush.push_store.push_list()
         self.assertEqual(webpush.subject(config.load(), row), f"mailto:{self.LOGIN}")
 
@@ -12264,10 +12257,6 @@ with api_server(scopes=('read', 'config:activate', 'settings:write')) as (api, _
                 {'base_version': 4, 'values': {'max_parallel': 'x'}},
                 status=422, headers={'Idempotency-Key': 'bad-val-1'})
     assert configrepo.live_sha() == tip_4
-
-    # Frozen alias POST /api/settings without base_version -> 200, version 5
-    _, legacy_raw = api.request('POST', '/api/settings', {'max_parallel': 3})
-    assert json.loads(legacy_raw)['version'] == 5
 """)
 
 
@@ -13072,7 +13061,8 @@ class InboxTests(_InboxCase):
             self.assertEqual(len(raised_events), 115)
             self.assertEqual(posts, [])
 
-            live, _ = self.http(server, "GET", "/api/live", cookie=cookie)
+            live_screen, _ = self.http(server, "GET", "/api/v1/screen?view=live", cookie=cookie)
+            live = live_screen["view"]
             self.assertEqual([w["ticket"] for w in live["dependency_waits"]["rows"]], ["fixture#203"])
             self.assertEqual(sorted(s["ticket"] for s in live["needs_you"]["skipped"]["rows"]),
                              ["fixture#201", "fixture#202"])
@@ -13103,8 +13093,8 @@ class InboxTests(_InboxCase):
             poll.save_skips(skips)
             self.assertEqual([t.id for t in picked], [blocker_id])
 
-            live, _ = self.http(server, "GET", "/api/live", cookie=cookie)
-            sidebar, _ = self.http(server, "GET", "/api/sidebar", cookie=cookie)
+            live_screen, _ = self.http(server, "GET", "/api/v1/screen?view=live", cookie=cookie)
+            live, sidebar = live_screen["view"], live_screen["sidebar"]
             self.assertEqual([w["ticket"] for w in live["dependency_waits"]["rows"]], [f"fixture {waiter_id}"])
             self.assertEqual({s["ticket"] for s in live["needs_you"]["skipped"]["rows"]},
                              {f"fixture {parked_id}", f"fixture {mixed_id}"})
@@ -13131,7 +13121,7 @@ class InboxTests(_InboxCase):
             picked2 = list(poll.fresh_candidates(repo, local, skips2, set(), set(), (), None))
             poll.save_skips(skips2)
             self.assertIn(waiter_id, [t.id for t in picked2])
-            live2, _ = self.http(server, "GET", "/api/live", cookie=cookie)
+            live2 = self.http(server, "GET", "/api/v1/screen?view=live", cookie=cookie)[0]["view"]
             self.assertEqual(live2["dependency_waits"]["rows"], [])
 
     @inbox_test
@@ -13165,7 +13155,7 @@ class InboxTests(_InboxCase):
             items = self.http(server1, "GET", self.INBOX, cookie=cookie)[0]["items"]
             by_sub = {it["subject"]: it for it in items}
             appr1, appr2, prop = by_sub[f"approval:{a1}"], by_sub[f"approval:{a2}"], by_sub[f"draft:{pid}"]
-            self.assertEqual(self.http(server1, "GET", "/api/sidebar", cookie=cookie)[0]["needs_you"], 3)
+            self.assertEqual(self.http(server1, "GET", "/api/v1/screen?view=live", cookie=cookie)[0]["sidebar"]["needs_you"], 3)
 
             snoozed, _ = self.http(server1, "POST", f"{self.INBOX}/{appr1['id']}/snooze",
                                    body={"until": tomorrow, "base_version": appr1["version"]}, cookie=cookie)
@@ -13174,8 +13164,9 @@ class InboxTests(_InboxCase):
                                    body={"reason": "Next week", "base_version": prop["version"]}, cookie=cookie)
             self.assertEqual(shelved["item"]["state"], "shelved")
 
-            self.assertEqual(self.http(server1, "GET", "/api/sidebar", cookie=cookie)[0]["needs_you"], 1)
-            live, _ = self.http(server1, "GET", "/api/live", cookie=cookie)
+            screen1 = self.http(server1, "GET", "/api/v1/screen?view=live", cookie=cookie)[0]
+            self.assertEqual(screen1["sidebar"]["needs_you"], 1)
+            live = screen1["view"]
             self.assertEqual(set(live["needs_you"]), {"approvals", "evidence", "skipped", "proposals", "ready", "draft"})
             self.assertEqual([a["id"] for a in live["needs_you"]["approvals"]["rows"]], [a2])
             self.assertEqual(live["needs_you"]["proposals"]["rows"], {"memory": [], "hand": [], "approve": [], "pending": []})
@@ -13595,10 +13586,8 @@ class InboxPushTests(_InboxCase):
                                    cookie=cookie, status=201)
             self.assertEqual((updated["subscription"]["id"], updated["subscription"]["label"]), ("PS-1", "Renamed"))
 
-            # Alias /api/push still returns legacy shape.
-            alias, _ = self.http(server, "GET", "/api/push", cookie=cookie)
-            self.assertIn("key", alias)
-            self.assertEqual([d["label"] for d in alias["devices"]], ["Renamed"])
+            # Retired alias /api/push returns 404.
+            self.http(server, "GET", "/api/push", cookie=cookie, status=404)
 
             # Non-https remote endpoint and non-loopback endpoint in scratch state refused with 422 validation.
             self.http(server, "POST", self.PUSH,
@@ -16964,9 +16953,9 @@ with host.patched(), live_server() as port:
     assert got_after["device"]["tools"] == ["claude", "pi"]
     assert got_after["device"]["runners"] == ["claude", "pi"]
 
-    # 3. Legacy alias POST /api/devices/box/probe still answers.
-    st, legacy = req(port, "POST", "/api/devices/box/probe", {})
-    assert st == 200 and legacy["ok"] is True, (st, legacy)
+    # 3. Retired alias POST /api/devices/box/probe returns 404.
+    st, _ = req(port, "POST", "/api/devices/box/probe", {})
+    assert st == 404, st
 
     # 4. Slow probe (sleeps 3s) under Prefer: wait=1 -> 202 accepted with watch in <2s, event arrives under idem!
     orig_probe = devices.probe
@@ -19517,10 +19506,10 @@ with api_server() as (port, _, req):
         st, hdr, raw = req("POST", "/api/sessions", {"prompt": "hi"}, headers={"Idempotency-Key": "alias-session-1"})
         alias_checks["POST /api/sessions"] = (st, hdr.get("deprecation"), "id" in json.loads(raw))
         record.settle(json.loads(raw)["id"], "done")
-        # /api/chats/new
-        st, hdr, raw = req("POST", "/api/chats/new", {"project": ""}, headers={"Idempotency-Key": "alias-chat-new"})
-        new_cid = json.loads(raw)["id"]
-        alias_checks["POST /api/chats/new"] = (st, hdr.get("deprecation"), isinstance(new_cid, int))
+        # Create chat via v1 for remaining /api/chats/{n}/* alias checks
+        st_cn, _, raw_cn = req("POST", "/api/v1/chats", {"project": ""}, headers={"Idempotency-Key": "v1-chat-new"})
+        assert st_cn in (200, 201), (st_cn, raw_cn)
+        new_cid = json.loads(raw_cn)["chat"]["id"]
         # /api/chats/{n}/send
         with mock.patch.object(chat, "answer", side_effect=lambda cid_, text_, mid_, proj_, *, run_id="": (record.settle(run_id, "done"), chat_store.chat_say(cid_, "arete", "ok", busy=0))):
             st, hdr, raw = req("POST", f"/api/chats/{new_cid}/send", {"text": "hey"}, headers={"Idempotency-Key": "alias-chat-send"})
@@ -19529,21 +19518,15 @@ with api_server() as (port, _, req):
         st, hdr, raw = req("POST", f"/api/chats/{new_cid}/sessions", {"prompt": "check"}, headers={"Idempotency-Key": "alias-chat-sess"})
         alias_checks["POST /api/chats/{n}/sessions"] = (st, hdr.get("deprecation"), "id" in json.loads(raw))
         record.settle(json.loads(raw)["id"], "done")
-        # /api/triage/refresh
-        st, hdr, raw = req("POST", "/api/triage/refresh", {}, headers={"Idempotency-Key": "alias-triage-ref"})
-        alias_checks["POST /api/triage/refresh"] = (st, hdr.get("deprecation"), "run" in json.loads(raw))
         # /api/checks/run
         st, hdr, raw = req("POST", "/api/checks/run", {}, headers={"Idempotency-Key": "alias-checks-run"})
         alias_checks["POST /api/checks/run"] = (st, hdr.get("deprecation"), json.loads(raw).get("ok") is True)
-        # /api/loops/{n}/start, /try, /new
+        # /api/loops/{n}/start, /try
         st, hdr, raw = req("POST", "/api/loops/poll/start", {}, headers={"Idempotency-Key": "alias-loop-start"})
         alias_checks["POST /api/loops/{n}/start"] = (st, hdr.get("deprecation"), "id" in json.loads(raw))
         record.settle(json.loads(raw)["id"], "done")
         st, hdr, raw = req("POST", "/api/loops/poll/try", {}, headers={"Idempotency-Key": "alias-loop-try"})
         alias_checks["POST /api/loops/{n}/try"] = (st, hdr.get("deprecation"), "id" in json.loads(raw))
-        record.settle(json.loads(raw)["id"], "done")
-        st, hdr, raw = req("POST", "/api/loops/new", {"sentence": "watch builds"}, headers={"Idempotency-Key": "alias-loop-new"})
-        alias_checks["POST /api/loops/new"] = (st, hdr.get("deprecation"), "id" in json.loads(raw))
         record.settle(json.loads(raw)["id"], "done")
         # /api/triage/{ref}/research
         cand = triage.Candidate("demo#7", "7", "Demo", "https://example.invalid/7", "old")
@@ -19617,8 +19600,7 @@ emit({
         for name, (status, dep, ok) in res["alias_checks"].items():
             self.assertEqual((status, dep, ok), (200, "true", True), f"alias {name}: {(status, dep, ok)}")
         for expected_dep in (
-            "POST /api/tasks", "POST /api/sessions", "POST /api/loops/new",
-            "POST /api/chats/new", "POST /api/triage/refresh", "POST /api/checks/run",
+            "POST /api/tasks", "POST /api/sessions", "POST /api/checks/run",
         ):
             self.assertIn(expected_dep, res["deprecated_paths"])
         self.assertTrue(res["dry_no_row"])
@@ -23653,11 +23635,11 @@ with api_check.offline():
             body={"base_version": max(1, sg["settings"]["version"]), "values": {"max_parallel_per_repo": 2}},
         )
         assert st_su == 422 and su["code"] == "unknown_field", (st_su, su)
-        st_al, al = http_json(
+        st_al, _ = http_json(
             port, "POST", "/api/settings", token=token, key="alias-bad-limit",
             body={"max_parallel_per_repo": 2},
         )
-        assert st_al == 422 and al["code"] == "unknown_field", (st_al, al)
+        assert st_al == 404, st_al
 
     pkg_dir = Path(arete.__file__).resolve().parent
     hits = [
@@ -33632,4 +33614,271 @@ class OutboxAndTaskTabsUiTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+
+
+class UiCutoverAndClassicRetirementTests(unittest.TestCase):
+    RETIRED_JS_STEMS = (
+        "feedback", "console", "sessions", "incidents",
+        "said-line", "asks", "triage", "health", "outcomes",
+        "common", "redraw", "live", "loops", "settings", "usage",
+        "start", "routing", "new-code", "run-page", "find",
+        "refresh", "keys", "loaders", "runs", "tracking",
+    )
+    RETIRED_FILES = (
+        *(f"{stem}.js" for stem in RETIRED_JS_STEMS),
+        "index" + ".html",
+        "app" + ".css",
+        "pattern" + ".css",
+    )
+
+    def test_web_snapshot_serves_ui_at_root_with_marks_tokens_icons_and_retires_classic_files(self):
+        from arete import install_files
+
+        web = Path(__file__).resolve().parents[1] / "arete" / "web"
+        self.assertEqual(install_files.COLOR_NAMES, ("canvas", "ink", "accent"))
+        colors = install_files.colors_from_css((web / "ui-tokens.css").read_bytes())
+        with self.assertRaisesRegex(RuntimeError, r"ui-tokens\.css.*--canvas"):
+            install_files.colors_from_css(b":root { --ink: #111111; --accent: #222222; }")
+
+        code, served = dashboard.web_snapshot()
+        self.assertIn("/", served)
+        self.assertIn("/ui.html", served)
+        self.assertNotIn("/classic", served)
+        for name in self.RETIRED_FILES:
+            self.assertFalse((web / name).exists(), f"retired file still exists: {name}")
+            self.assertNotIn(f"/{name}", served, f"retired asset still served: /{name}")
+
+        root_bytes, root_type = served["/"]
+        ui_bytes, ui_type = served["/ui.html"]
+        self.assertEqual(root_type, "text/html; charset=utf-8")
+        self.assertEqual(ui_type, "text/html; charset=utf-8")
+        self.assertEqual(root_bytes, ui_bytes)
+        self.assertIn(f'<meta name="arete-code" content="{code}">'.encode(), root_bytes)
+        self.assertIn(f'<meta name="theme-color" content="{colors["canvas"]}">'.encode(), root_bytes)
+        self.assertNotIn(dashboard.CODE_MARK, root_bytes)
+        self.assertNotIn(dashboard.THEME_MARK, root_bytes)
+
+        manifest = json.loads(served["/manifest.webmanifest"][0])
+        self.assertEqual(manifest["start_url"], "/")
+        self.assertEqual(manifest["theme_color"], colors["canvas"])
+        self.assertEqual(manifest["background_color"], colors["canvas"])
+        for size in install_files.ICON_SIZES:
+            png_bytes, png_type = served[f"/icon-{size}.png"]
+            self.assertEqual(png_type, "image/png")
+            self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        with mock.patch.object(dashboard, "WEB_DIR", web):
+            bad_files = {f: f.read_bytes() for f in dashboard.web_files()}
+            bad_ui = web / "ui.html"
+            bad_files[bad_ui] = bad_files[bad_ui].replace(dashboard.CODE_MARK, b"")
+            with (mock.patch.object(Path, "read_bytes", lambda p: bad_files[p]),
+                  self.assertRaisesRegex(RuntimeError, r"ui\.html lost")):
+                dashboard.web_snapshot()
+
+    def test_cutover_http_routes_retired_aliases_and_usage_live(self):
+        from arete import credential_http, install_files
+        from arete.store import tokens
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(support.workspace_state(root))
+        db.migrate()
+        owner_id = principals.seed_owner("owner@example.invalid")
+        tokens.init_owner()
+        _, bearer = tokens.issue(owner_id, "cutover-test", ("*",), profile="full")
+        node = SimpleNamespace(name="127.0.0.1", names={"127.0.0.1", "localhost"})
+        logins = SimpleNamespace(of=lambda _: "owner@example.invalid", node_key=lambda _: "", credentials=credential_http.Traffic())
+        server = tailnet.Server("127.0.0.1", 0, node, logins, False, dashboard.Handler, dashboard.Redirect)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def fetch(path: str, *, auth: bool = False):
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            headers = {"Authorization": f"Bearer {bearer}"} if auth else {}
+            try:
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, dict(resp.getheaders()), resp.read()
+            finally:
+                conn.close()
+
+        web = Path(__file__).resolve().parents[1] / "arete" / "web"
+        canvas = install_files.colors_from_css((web / "ui-tokens.css").read_bytes())["canvas"]
+
+        st, hdrs, body = fetch("/")
+        self.assertEqual(st, 200)
+        code = hdrs.get("X-Arete-Code")
+        self.assertTrue(code)
+        self.assertIn(f'<meta name="arete-code" content="{code}">'.encode(), body)
+        self.assertIn(f'<meta name="theme-color" content="{canvas}">'.encode(), body)
+
+        gone_paths = (
+            "/classic",
+            "/" + "app" + ".css",
+            "/" + "pattern" + ".css",
+            "/" + "index" + ".html",
+            "/" + "feedback" + ".js",
+            "/api/live",
+            "/api/sidebar",
+        )
+        for gone in gone_paths:
+            st_gone, _, _ = fetch(gone, auth=True)
+            self.assertEqual(st_gone, 404, f"expected 404 for {gone}, got {st_gone}")
+
+        st_usage, _, usage_body = fetch("/api/usage?days=1", auth=True)
+        self.assertEqual(st_usage, 200)
+        self.assertIn("views", json.loads(usage_body))
+
+        st_man, _, man_body = fetch("/manifest.webmanifest")
+        self.assertEqual(st_man, 200)
+        self.assertEqual(json.loads(man_body)["theme_color"], canvas)
+
+        for size in install_files.ICON_SIZES:
+            st_ic, ic_hdrs, ic_body = fetch(f"/icon-{size}.png")
+            self.assertEqual(st_ic, 200)
+            self.assertEqual(ic_hdrs.get("Content-Type"), "image/png")
+            self.assertTrue(ic_body.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_legacy_hash_routing_new_code_notice_and_sw_triage_click_offline(self):
+        result = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            import { runInNewContext } from "node:vm";
+            import { parse, resolveAskHash } from "./arete/web/ui-router.js";
+            import { newCodeReady, setPageCode } from "./arete/web/ui-notice.js";
+            import { webFetch } from "./arete/web/ui-request.js";
+            import { Shell } from "./arete/web/ui-shell.js";
+
+            globalThis.matchMedia = () => ({});
+            globalThis.location = { host: "localhost", protocol: "http:", hash: "#triage/TR-7", reload() { reloaded.push(globalThis.location.hash); } };
+            const reloaded = [];
+
+            // 1. Legacy hash mappings
+            const cases = [
+              ["#live", { screen: "floor", hash: "#floor" }],
+              ["#runs", { screen: "run", hash: "#run" }],
+              ["#sessions", { screen: "run", hash: "#run" }],
+              ["#run/r-1", { screen: "run", hash: "#run/r-1" }],
+              ["#session/s-2", { screen: "run", hash: "#run/s-2" }],
+              ["#loops", { screen: "adws", hash: "#adws" }],
+              ["#loop/poll", { screen: "adws", hash: "#adws" }],
+              ["#ticket/T-42", { screen: "task", hash: "#task/T-42" }],
+              ["#outcomes", { screen: "insights", hash: "#insights" }],
+              ["#trends", { screen: "insights", hash: "#insights" }],
+              ["#health", { screen: "settings", hash: "#settings/health" }],
+              ["#fleet", { screen: "settings", hash: "#settings/health" }],
+              ["#incidents", { screen: "triage", hash: "#triage" }],
+              ["#incident/9", { screen: "triage", hash: "#triage" }],
+              ["#settings", { screen: "settings", hash: "#settings/health" }],
+              ["#usage", { screen: "settings", hash: "#settings/about" }],
+              ["#triage", { screen: "triage", hash: "#triage" }],
+              ["#launch", { screen: "floor", hash: "#floor", legacyAction: "launch" }],
+              ["#chat", { screen: "floor", hash: "#floor", legacyAction: "chat" }],
+              ["#ask/a-7", { screen: "triage", hash: "#triage", legacyAction: "ask", askId: "a-7" }],
+            ];
+            for (const [raw, expected] of cases) {
+              const parsed = parse(raw);
+              for (const [k, v] of Object.entries(expected)) {
+                assert.equal(parsed[k], v, `${raw}: expected ${k}=${v}, got ${parsed[k]}`);
+              }
+            }
+
+            // #ask/<id> resolution against /api/v1/inbox?kind=ask
+            const resolvedAsk = await resolveAskHash("a-7", async (url) => {
+              assert.equal(url, "/api/v1/inbox?kind=ask");
+              return Response.json({ items: [{ id: "TR-99", subject: "ask:a-7" }] });
+            });
+            assert.equal(resolvedAsk, "#triage/TR-99");
+            const missingAsk = await resolveAskHash("none", async () => Response.json({ items: [] }));
+            assert.equal(missingAsk, null);
+
+            // 2. New code check + Reload notice preserving hash
+            setPageCode("code111");
+            assert.equal(newCodeReady.value, false);
+            globalThis.fetch = async () => new Response("{}", { status: 200, headers: { "X-Arete-Code": "code111" } });
+            await webFetch("/api/v1/meta");
+            assert.equal(newCodeReady.value, false);
+            globalThis.fetch = async () => new Response("{}", { status: 200, headers: { "X-Arete-Code": "code222" } });
+            await webFetch("/api/v1/meta");
+            assert.equal(newCodeReady.value, true);
+
+            const tree = Shell({ route: parse("#triage/TR-7"), snapshot: {}, resources: {}, now: Date.now(), retry: () => {}, runs: {}, prompts: {} });
+            const findNodes = (node, pred, out = []) => {
+              if (!node || typeof node !== "object") return out;
+              if (Array.isArray(node)) { node.forEach((c) => findNodes(c, pred, out)); return out; }
+              if (pred(node)) out.push(node);
+              if (node.props?.children) findNodes(node.props.children, pred, out);
+              return out;
+            };
+            const banner = findNodes(tree, (n) => n.props?.["data-state"] === "new-code")[0];
+            assert.ok(banner, "expected new-code notice banner");
+            assert.match(JSON.stringify(banner), /New code is ready\\. Reload\\./);
+            const reloadBtn = findNodes(banner, (n) => n.props?.["data-act"] === "reload-code")[0];
+            assert.ok(reloadBtn, "expected Reload button");
+            reloadBtn.props.onClick();
+            assert.deepEqual(reloaded, ["#triage/TR-7"]);
+            setPageCode("");
+
+            // 3. Service worker notificationclick opens /#triage/TR-<id> or /
+            const listeners = {};
+            const opened = [];
+            const posted = [];
+            let focused = 0;
+            let openWindows = [];
+            const swSelf = {
+              addEventListener(type, fn) { listeners[type] = fn; },
+              skipWaiting() {},
+              clients: {
+                claim() {},
+                async matchAll() { return openWindows; },
+                async openWindow(url) { opened.push(url); },
+              },
+            };
+            runInNewContext(readFileSync("./arete/web/sw.js", "utf8"), {
+              self: swSelf,
+              encodeURIComponent,
+              String,
+              Array,
+              Set,
+              Map,
+              Promise,
+              Error,
+            });
+            assert.equal(typeof listeners.notificationclick, "function");
+
+            async function fireClick(notification) {
+              let closed = false;
+              let pending;
+              listeners.notificationclick({
+                notification: { ...notification, close() { closed = true; } },
+                waitUntil(p) { pending = p; },
+              });
+              await pending;
+              assert.equal(closed, true);
+            }
+
+            await fireClick({ tag: "tr-42", data: {} });
+            await fireClick({ tag: "", data: {} });
+            await fireClick({ tag: "arete-waiting", data: {} });
+            assert.deepEqual(opened, ["/#triage/TR-42", "/", "/"]);
+
+            openWindows = [{ postMessage(msg) { posted.push({ ...msg }); }, focus() { focused += 1; } }];
+            await fireClick({ tag: "tr-88", data: {} });
+            assert.deepEqual(posted, [{ triage: "#triage/TR-88" }]);
+            assert.equal(focused, 1);
+            """,
+            ],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+
 

@@ -10603,10 +10603,6 @@ class ServeLoopCountsTests(unittest.TestCase):
             with self.subTest(running=running, pending=pending):
                 self.assertIn(expected, serve_line(dict(beat, running=running, pending=pending)))
 
-    def test_web_serve_sentence_labels_loop_counts(self):
-        source = (Path(__file__).resolve().parents[1] / "arete" / "web" / "loops.js").read_text()
-        self.assertRegex(source, r"Serve is up since[^\n]*loop runs? running, [^\n]*loop fires? waiting")
-
 
 class ServeTicketCountsTests(unittest.TestCase):
     def test_serve_line_labels_ticket_counts(self):
@@ -10655,10 +10651,6 @@ class ServeTicketCountsTests(unittest.TestCase):
             server.beat()
             beat = write.call_args.args[1]
             self.assertEqual((beat["tickets"], beat["running"]), (None, None))
-
-    def test_web_serve_sentence_labels_ticket_counts(self):
-        source = (Path(__file__).resolve().parents[1] / "arete" / "web" / "loops.js").read_text()
-        self.assertRegex(source, r'Serve is up since[^;]*loop fires waiting[^;]*"ticket run"')
 
 
 class SavedRunPolicyTests(unittest.TestCase):

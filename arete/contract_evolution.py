@@ -446,6 +446,30 @@ def insight_result(op, operations):
     return result
 
 
+RETIRED_CLASSIC_UI_ALIASES = frozenset((
+    "GET /api/sidebar",
+    "GET /api/live",
+    "GET /api/push",
+    "GET /api/triage",
+    "GET /api/outcomes",
+    "GET /api/insights/*",
+    "GET /api/find",
+    "GET /api/health",
+    "GET /api/settings",
+    "GET /api/loops",
+    "POST /api/settings",
+    "POST /api/chats/new",
+    "POST /api/loops/new",
+    "POST /api/push/subscribe",
+    "POST /api/push/remove",
+    "POST /api/push/test",
+    "POST /api/sessions/*",
+    "POST /api/devices/*",
+    "POST /api/triage/refresh",
+    "POST /api/serve/install",
+))
+
+
 def compare(old, new):
     old_kinds, new_kinds = _config_kinds_enum(old["operations"]), _config_kinds_enum(new["operations"])
     additive_config_kinds = bool(old_kinds and new_kinds and set(old_kinds) <= set(new_kinds))
@@ -453,6 +477,7 @@ def compare(old, new):
         old.get("minor", 0) < 30 <= new.get("minor", 0)
         and "line.create" in new["operations"]
     )
+    retires_classic_ui_aliases = old.get("minor", 0) < 47 <= new.get("minor", 0)
     old_roles, new_roles = _roles_enum(old["operations"]), _roles_enum(new["operations"])
     additive_roles = bool(old_roles and new_roles and set(old_roles) <= set(new_roles))
     old_charts, new_charts = _insight_charts_enum(old["operations"]), _insight_charts_enum(new["operations"])
@@ -506,6 +531,8 @@ def compare(old, new):
     for key, before in sorted(old["aliases"].items()):
         after = new["aliases"].get(key)
         if after is None:
+            if retires_classic_ui_aliases and key in RETIRED_CLASSIC_UI_ALIASES:
+                continue
             yield before, f"alias {key}: route removed"
             continue
         for field in ("provider", "adapter", "transport"):

@@ -288,7 +288,7 @@ class CliRouteFallbackTests(unittest.TestCase):
             },
             "POST /api/incidents/switch": {}, "POST /api/incidents/1/cancel": {"stopped": "", "cooldown_until": ""},
             "POST /api/incidents/1/dismiss": {}, "POST /api/incidents/1/retry": {},
-            "GET /api/live": {"live": {"rows": {"runs": []}}},
+            "GET /api/v1/screen?view=live": {"view": {"live": {"rows": {"runs": []}}}},
             "GET /api/chats/1/sessions": {}, "POST /api/chats/1/sessions": {},
             "GET /api/chats/1/sessions/r1/report": {}, "POST /api/chats/1/sessions/r1/stop": {},
             source_list: {"seq": seq, "sources": []},
@@ -386,7 +386,7 @@ class CliRouteFallbackTests(unittest.TestCase):
                         with self.subTest(historical=historical):
                             seen.clear()
                             result = self.cli(command)
-                            if primary in config_replies or primary in (webhook, rotate, export_create, source_list, source_poll, "POST /api/v1/derived/band/demo/recompute"):
+                            if primary in config_replies or primary in (webhook, rotate, export_create, source_list, source_poll, "POST /api/v1/derived/band/demo/recompute", "GET /api/v1/screen?view=live"):
                                 code, lines, err = result
                                 self.assertEqual((code, len(lines), err), (1, 1, ""), result)
                                 self.assertEqual(json.loads(lines[0])["code"], "unknown_route")
