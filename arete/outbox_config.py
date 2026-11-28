@@ -69,12 +69,24 @@ def _known_connectors() -> frozenset[str]:
     return IMPLICIT_CONNECTORS | senders.known_connectors()
 
 
-def validate_target(name: str, data: dict[str, object], *, where: str | None = None) -> dict[str, object]:
+def validate_target(
+    name: str,
+    data: dict[str, object],
+    *,
+    where: str | None = None,
+    config_dir: Path | None = None,
+    caller: str | None = None,
+    allow_disabled: bool = False,
+) -> dict[str, object]:
     _safe_name("target", name)
     label = where or f"target/{name}"
     configschema.validate("target", data, where=label)
     connector = str(data["connector"])
     known = _known_connectors()
+    if not CONNECTOR_VALIDATORS and connector not in known:
+        from . import connectors
+
+        connectors.install_outbox_validator()
     if not CONNECTOR_VALIDATORS and connector not in known:
         raise ValueError(f"{label}.connector must be a supported connector ({', '.join(sorted(known))})")
     supported = senders.supported_kinds(connector)
@@ -82,8 +94,20 @@ def validate_target(name: str, data: dict[str, object], *, where: str | None = N
         for kind in data["kinds"]:
             if kind not in supported:
                 raise ValueError(f"{label}.kinds: unsupported kind {kind!r} for connector {connector!r}")
-    for validator in tuple(CONNECTOR_VALIDATORS):
-        validator(name, data)
+    if CONNECTOR_VALIDATORS:
+        if config_dir is not None or caller is not None or allow_disabled:
+            from . import connectors
+
+            with connectors.target_validation_context(
+                config_dir=config_dir,
+                caller=caller,
+                allow_disabled=allow_disabled,
+            ):
+                for validator in tuple(CONNECTOR_VALIDATORS):
+                    validator(name, data)
+        else:
+            for validator in tuple(CONNECTOR_VALIDATORS):
+                validator(name, data)
     return dict(data)
 
 
@@ -147,8 +171,19 @@ def _parse_toml_file(path: Path, label: str) -> tuple[dict[str, object], bytes]:
     return parsed, raw
 
 
-def _target_from_data(name: str, data: dict[str, object], *, level: str, raw: bytes, where: str) -> OutboxTarget:
-    checked = validate_target(name, data, where=where)
+def _target_from_data(
+    name: str,
+    data: dict[str, object],
+    *,
+    level: str,
+    raw: bytes,
+    where: str,
+    config_dir: Path | None = None,
+    allow_disabled: bool = False,
+) -> OutboxTarget:
+    checked = validate_target(
+        name, data, where=where, config_dir=config_dir, allow_disabled=allow_disabled
+    )
     return OutboxTarget(
         name=name,
         connector=str(checked["connector"]),
@@ -201,7 +236,15 @@ def load_targets(root: Path | None = None) -> dict[str, OutboxTarget]:
                 continue
             name = file.stem
             data, raw = _parse_toml_file(file, f"targets/{file.name}")
-            found[name] = _target_from_data(name, data, level="config", raw=raw, where=f"targets/{file.name}")
+            found[name] = _target_from_data(
+                name,
+                data,
+                level="config",
+                raw=raw,
+                where=f"targets/{file.name}",
+                config_dir=cfg_root,
+                allow_disabled=True,
+            )
     return found
 
 

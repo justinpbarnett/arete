@@ -1148,6 +1148,15 @@ def _needs_config_presence(name: str, values: dict, handler=None) -> dict | None
     """Return extra_detail dict if this config/settings write requires Gate C presence, else None."""
     actor = _config_actor(handler) if handler is not None else principals.current()
     root = paths.CONFIG_DIR.resolve()
+    if name in ("config.activate", "config.rollback", "config.delete") and configrepo.is_repo(root):
+        tip = configrepo.live_sha(root)
+        if tip and paths.DB_FILE.exists():
+            from .store import config as config_store
+
+            with foundation.reader() as c:
+                needs_sync = config_store.available(c) and tip not in config_store.indexed_commits(c)
+            if needs_sync:
+                configrepo.reconcile()
     if name == "config.activate":
         draft_id = _resolve_activate_draft_id(values)
         draft_row = drafts.get(draft_id)
@@ -1181,7 +1190,7 @@ def _needs_config_presence(name: str, values: dict, handler=None) -> dict | None
         old_bytes = configrepo.live_bytes(found["path"], root) if configrepo.is_repo(root) else None
         report = configcheck.check(
             values["kind"], values["name"], found["path"], content,
-            author=actor, config_dir=root, old_bytes=old_bytes,
+            author=actor, caller=actor, config_dir=root, old_bytes=old_bytes,
         )
         if report["ok"] and report["gate"] == "C":
             return {"kind": values["kind"], "name": values["name"], "to": values["to"],

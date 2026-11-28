@@ -10,6 +10,7 @@ const kinds = new Set(["run.started", "run.changed", "run.ended", "step.started"
   "turn.appended", "principal.changed", "task.created", "task.changed", "comment.changed",
   "project.changed", "line.changed", "view.changed", "ref.changed", "credential.changed",
   "outbox.drafted", "outbox.changed", "outbox.sent", "outbox.failed",
+  "intake.created", "intake.extracted", "intake.changed",
   "inbox.raised", "inbox.resolved", "inbox.snoozed", "inbox.shelved", "inbox.woken", "inbox.changed",
   "source.polled", "source.failed", "source.changed", "source.degraded", "device.changed",
   "draft.changed", "config.prompt.changed"]);

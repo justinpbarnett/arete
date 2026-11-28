@@ -6,7 +6,20 @@ import re
 import shutil
 from datetime import datetime, timedelta
 
-from . import contract, gh, jira, outbox_config, principals, scrub, send_github, send_loop, send_push, senders, util
+from . import (
+    connectors,
+    contract,
+    gh,
+    jira,
+    outbox_config,
+    principals,
+    scrub,
+    send_github,
+    send_loop,
+    send_push,
+    senders,
+    util,
+)
 from .store import chats as chats_store
 from .store import db as foundation
 from .store import insights as insights_store
@@ -1055,7 +1068,13 @@ def _deliver_one(item_id: int, expected_version: int, now_iso: str, *, allow_byp
             event_kind=event_kind,
         )
         return
-    except (send_push.SecretScanError, send_push.PushError, send_loop.EmailUnavailable, send_loop.LoopPermanentError) as err:
+    except (
+        connectors.ConnectorError,
+        send_push.SecretScanError,
+        send_push.PushError,
+        send_loop.EmailUnavailable,
+        send_loop.LoopPermanentError,
+    ) as err:
         short_err = util.first_line(str(err), 300)
         attempt_fields = {"outcome": "refused", "error": short_err}
         if lookup_note is not None:

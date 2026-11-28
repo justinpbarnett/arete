@@ -574,9 +574,10 @@ function update(event) {
     batch(() => { applyEvent(run, event, !run.readingBoard); publishRuns(); });
     notifyLive(event);
   } else if (event.kind.startsWith("task.") || event.kind.startsWith("inbox.") || event.kind.startsWith("outbox.")
+      || event.kind.startsWith("intake.") || event.kind.startsWith("source.")
       || event.kind === "comment.changed"
       || ["project.changed", "line.changed", "view.changed", "ref.changed", "principal.changed",
-        "draft.changed", "config.prompt.changed"].includes(event.kind)) {
+        "draft.changed", "config.prompt.changed", "config.adw.changed"].includes(event.kind)) {
     notifyLive(event);
   } else if (event.kind === "turn.appended" && event.data?.run === run.id) invalidate(run, ["transcript"]);
 }
