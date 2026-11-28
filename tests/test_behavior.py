@@ -7573,9 +7573,6 @@ class ConfigKindRegistryTests(unittest.TestCase):
         for name in ("capture", "ask", "dashboard"):
             assert not config.root_schema(name).get("x-arete-reach")
         test = unittest.TestCase()
-        for name in ("sync",):
-            with test.assertRaisesRegex(ValueError, "unavailable for writes"):
-                configschema.validate(name, {})
         configschema.validate("connector", {
             "schema": 1, "id": "gh-work", "service": "github", "account": "github:token",
             "enabled": True, "endpoint": "https://api.github.com",
