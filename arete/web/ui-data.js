@@ -61,7 +61,10 @@ export function run(id) {
     feed: (after) => `/api/feed/${name}?after=${after}`,
     log: `/api/log/${name}`,
     events: (from, follow = false) => `${root}/events?from=${from}${follow ? "&follow=1" : ""}`,
-    stop: `/api/runs/${name}/stop`,
+    stop: `/api/v1/runs/${name}/stop`,
+    steer: `/api/v1/runs/${name}/steer`,
+    sandbox: `/api/v1/runs/${name}/sandbox`,
+    diff: `/api/v1/runs/${name}/diff`,
     resume: `/api/runs/${name}/resume`,
     repair: `/api/runs/${name}/repair`,
     answer: `/api/runs/${name}/answer`,
@@ -72,15 +75,87 @@ export function run(id) {
 export const runHash = (id) => `#run/${encodeURIComponent(id)}`;
 export const taskHash = (id, repo = "") => `#task/${encodeURIComponent(id)}${repo ? `/${encodeURIComponent(repo)}` : ""}`;
 export const askHash = (id) => `#triage/ask/${encodeURIComponent(id)}`;
+export const triageHash = (id = "") => id ? `#triage/${encodeURIComponent(id)}` : "#triage";
+export const outboxHash = (id) => `#outbox/${encodeURIComponent(id)}`;
 export const taskDetail = (id, repo) => `/api/tasks/${encodeURIComponent(id)}${repo ? `?${new URLSearchParams({ repo })}` : ""}`;
+export const triageScreen = () => "/api/v1/screens/triage";
+export const inboxList = (state = "open") => `/api/v1/inbox?${new URLSearchParams({ state })}`;
+export const inboxOpen = () => "/api/v1/inbox?state=open";
+export const inboxParked = () => "/api/v1/inbox?state=snoozed,shelved";
+export const inboxItem = (id) => `/api/v1/inbox/${encodeURIComponent(id)}`;
+export const inboxResolve = (id) => `/api/v1/inbox/${encodeURIComponent(id)}/resolve`;
+export const inboxSnooze = (id) => `/api/v1/inbox/${encodeURIComponent(id)}/snooze`;
+export const inboxShelve = (id) => `/api/v1/inbox/${encodeURIComponent(id)}/shelve`;
+export const inboxReopen = (id) => `/api/v1/inbox/${encodeURIComponent(id)}/reopen`;
+export const inboxRetry = (id) => `/api/v1/inbox/${encodeURIComponent(id)}/retry`;
+export const outboxDetail = (id) => `/api/v1/outbox/${encodeURIComponent(id)}`;
+export const secretCheck = (scope, name) => `/api/v1/secrets/${encodeURIComponent(scope)}/${encodeURIComponent(name)}/check`;
+export const batchRoute = () => "/api/v1/batch";
 
 export function floor() { return { title: "Floor", subtitle: "The work in flight", queue: "Running work", focus: "Overview" }; }
 export function triage() { return { title: "Triage", subtitle: "Work that needs you", queue: "Queue", focus: "Focus" }; }
-export function board(route) { return { title: route.active === "my-work" ? "Open work" : "Board", subtitle: "Local tasks and their progress", queue: "Tasks", focus: "Overview" }; }
+export function board(view = "") {
+  const isRoute = Boolean(view && typeof view === "object");
+  const slug = isRoute ? (view.path?.[0] ?? "") : String(view ?? "");
+  const query = new URLSearchParams();
+  if (slug && slug !== "projects" && slug !== "open-work") {
+    if (isRoute && view.kind === "project") query.set("project", slug);
+    else if (!isRoute || view.kind === "view") query.set("id", slug);
+  }
+  const qs = query.toString();
+  const screenUrl = qs ? `/api/v1/screens/board?${qs}` : "/api/v1/screens/board";
+  const title = slug === "projects" ? "Projects" : slug === "open-work" ? "Open work" : slug || "Board";
+  const subtitle = slug === "projects" ? "Projects and their tasks" : "Tasks by state";
+  return {
+    title,
+    subtitle,
+    queue: slug === "projects" ? "Projects" : "Board",
+    focus: slug === "projects" ? "Project" : "Overview",
+    screen: screenUrl,
+    boardView: (id) => `/api/v1/screens/board?${new URLSearchParams({ id })}`,
+    boardProject: (project) => `/api/v1/screens/board?${new URLSearchParams({ project })}`,
+    views: "/api/v1/views",
+    view: (id) => `/api/v1/views/${encodeURIComponent(id)}`,
+    tasks: "/api/v1/tasks",
+    task: (id) => `/api/v1/tasks/${encodeURIComponent(id)}`,
+    history: (id) => `/api/v1/tasks/${encodeURIComponent(id)}/history`,
+    inbox: "/api/v1/inbox?state=open",
+  };
+}
+export function projects() {
+  return {
+    list: "/api/v1/projects",
+    views: "/api/v1/views",
+    board: "/api/v1/screens/board",
+  };
+}
 export function task() { return { title: "Task", subtitle: "Work, activity and runs", queue: "Tasks", focus: "Overview" }; }
 export function intake() { return { title: "Intake", subtitle: "Incoming work", queue: "Intake", focus: "Focus" }; }
 export function outbox() { return { title: "Outbox", subtitle: "Drafts and deliveries waiting for review", queue: "Delivery queue", focus: "Review" }; }
-export function prompts() { return { title: "Prompts", subtitle: "Prompt library", queue: "Prompts", focus: "Editor", extra: "Details" }; }
+export function prompts() {
+  return {
+    title: "Prompts",
+    subtitle: "Prompt library",
+    queue: "Prompts",
+    focus: "Prompt",
+    extra: "Details",
+    list: "/api/v1/config/prompt",
+    item: (name, level = "") => `/api/v1/config/prompt/${encodeURIComponent(name)}${level ? `?${new URLSearchParams({ level })}` : ""}`,
+    loops: "/api/v1/config/loop",
+    loopFile: (name, file = "", level = "") => {
+      const params = new URLSearchParams();
+      if (file) params.set("file", file);
+      if (level) params.set("level", level);
+      const qs = params.toString();
+      return `/api/v1/config/loop/${encodeURIComponent(name)}${qs ? `?${qs}` : ""}`;
+    },
+    adws: "/api/v1/config/adw",
+    adw: (name) => `/api/v1/config/adw/${encodeURIComponent(name)}`,
+    library: "/api/v1/config/library/adw",
+    drafts: "/api/v1/drafts",
+    hash: (path = "") => `#prompts${path ? `/${String(path).split("/").filter(Boolean).map(encodeURIComponent).join("/")}` : ""}`,
+  };
+}
 export function adws() { return { title: "ADWs", subtitle: "Agent development workflows", queue: "ADWs", focus: "Canvas", extra: "Properties" }; }
 export function insights() { return { title: "Insights", subtitle: "Work over time", queue: "Charts", focus: "Chart" }; }
 const settingsTitles = {

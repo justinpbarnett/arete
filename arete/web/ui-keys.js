@@ -4,13 +4,15 @@ import { dismissMenu } from "./ui-menu.js";
 import { paletteKey, paletteRouteChanged } from "./ui-palette.js";
 import { notice } from "./ui-notice.js";
 import { actions, perform, repeat, reasonBox, cancelReason, confirmReason } from "./ui-actions.js";
+import { sessionBox, closeSessionBox, submitSession } from "./ui-sessions.js";
 import { undo } from "./ui-undo.js";
+import { consoleOpen, toggleConsole, closeConsole } from "./ui-console.js";
 export { notice };
 
 export const screenKeys = [
   ["f", "floor", "Floor", "#floor"],
   ["t", "triage", "Triage", "#triage"],
-  ["w", "my-work", "Open work", "#board/open-work"],
+  ["w", "my-work", "My work", "#board/open-work"],
   ["b", "board", "Board", "#board"],
   ["r", "runs", "Runs", "#run"],
   ["n", "intake", "Intake", "#intake"],
@@ -20,6 +22,15 @@ export const screenKeys = [
   ["v", "insights", "Insights", "#insights"],
   [",", "settings", "Settings", "#settings/health"],
 ];
+
+const myWorkListeners = new Set();
+export function onMyWork(listener) {
+  myWorkListeners.add(listener);
+  return () => myWorkListeners.delete(listener);
+}
+export function triggerMyWork() {
+  for (const listener of myWorkListeners) listener();
+}
 
 export const sheetGroups = [
   ["Go to", screenKeys.map(([key, , label]) => [[key], label])],
@@ -40,13 +51,17 @@ export const sheetGroups = [
     [["."], "repeat on the next item"],
   ]],
   ["Anywhere", [
+    [["gc"], "Chat with Arete"],
     [[":", "Cmd K"], "command palette"], [["?"], "this sheet"],
     [["Esc"], "leave insert, close; never changes screens"],
   ]],
-  ["Palette only", [[[":"], "snooze 1 hour or to Monday, redirect, batch send, revert a prompt, merge, reply, show done, display"]]],
+  ["Palette only", [
+    [[":"], "Start a session"],
+    [[":"], "snooze 1 hour or to Monday, redirect, batch send, revert a prompt, merge, reply, show done, display"],
+  ]],
 ];
 
-const panes = ["sidebar", "queue", "focus"];
+const panes = ["sidebar", "queue", "focus", "console"];
 const textTypes = ["", "text", "search", "url", "email", "tel", "password", "number"];
 const tabSelector = '[role="tab"]:not([disabled]):not([aria-disabled="true"])';
 const fixed = { "Enter": "open", "-": "up", "[": "previous", "]": "next", "/": "search", "i": "insert", "G": "last", "j": "down", "k": "up-row", "h": "left", "l": "right" };
@@ -57,6 +72,8 @@ export const pending = signal("");
 export const sheet = signal(false);
 export const connection = signal("");
 export const readRetry = signal(null);
+export const keybarRevision = signal(0);
+export function refreshKeybar() { keybarRevision.value += 1; }
 
 const cursors = new Map();
 export const selectedItem = (id) => cursors.get(id);
@@ -112,12 +129,25 @@ export function selectItem(id, item, name = "queue") {
 
 export function actionContext() {
   const list = focusedList();
-  const row = list && cursorRow(list);
-  return list?.uiContext?.(row && itemId(row));
+  if (list?.uiContext) {
+    const row = cursorRow(list);
+    return list.uiContext(row && itemId(row));
+  }
+  const queueList = lists("queue").find((el) => el.uiContext);
+  if (queueList) {
+    const row = cursorRow(queueList);
+    return queueList.uiContext(row && itemId(row));
+  }
+  return null;
 }
 
 function destructive() {
   const context = actionContext();
+  if (context?.triage) {
+    context.destructive?.();
+    return;
+  }
+  if (context?.remove) { context.remove(); return; }
   if (context?.item) perform(actions[context.item.verb ?? "remove"], context);
 }
 
@@ -134,14 +164,19 @@ function currentIndex(list) {
 
 function place(list, row) {
   listId = list.dataset.list;
-  cursors.set(listId, itemId(row));
+  const id = itemId(row);
+  cursors.set(listId, id);
   marks();
+  list.uiSelect?.(id);
   row.scrollIntoView({ block: "nearest" });
+  list.uiSelect?.(itemId(row));
+  keybarRevision.value += 1;
 }
 
 function move(index, relative) {
   const list = focusedList();
   if (!list) return;
+  if (list.uiMove?.(index, relative)) return;
   const rows = listRows(list);
   if (!rows.length) return;
   const active = document.activeElement;
@@ -160,6 +195,7 @@ export function syncList(list) {
 }
 
 export function marks() {
+  if (pane.value === "console" && !paneElements("console").length) pane.value = "queue";
   const app = narrowRun() ? document.querySelector('.ui-app[data-screen="run"]') : null;
   if (app) {
     if (pane.value !== "sidebar") app.dataset.runPane = pane.value;
@@ -240,12 +276,14 @@ function insert() {
   const list = focusedList();
   const scope = list && cursorRow(list);
   const fields = [...(scope?.querySelectorAll("textarea, input, [contenteditable]") ?? []),
-    ...paneElements(pane.value).flatMap((el) => [...el.querySelectorAll(".ops-form textarea, .ops-form input")])];
+    ...paneElements(pane.value).flatMap((el) => [...el.querySelectorAll(".ops-form textarea, .ops-form input, .tr-detail textarea, .tr-detail input")]),
+    ...paneElements("focus").flatMap((el) => [...el.querySelectorAll(".tr-detail textarea, .tr-detail input, .ops-form textarea, .ops-form input")])];
   const box = fields.find((el) => writable(el) && usable(el));
   box?.focus();
 }
 
 function step(delta) {
+  if (focusedList()?.uiStep?.(delta)) return;
   const available = panes.filter((name) => paneElements(name).length);
   const at = available.indexOf(pane.value);
   activatePane(available[Math.max(0, Math.min(available.length - 1, (at < 0 ? 0 : at) + delta))] ?? pane.value);
@@ -273,17 +311,38 @@ function escape() {
   if (field?.isConnected && field.value) {
     field.value = "";
     field.dispatchEvent(new Event("input", { bubbles: true }));
+    searched = null;
+    return;
   }
   searched = null;
+  if (consoleOpen.peek()) {
+    closeConsole();
+    if (pane.peek() === "console") activatePane("queue");
+  }
 }
 
 function chord(key) {
   const prefix = pending.value;
   pending.value = "";
+  if (prefix === "g" && key === "c") {
+    const wasOpen = consoleOpen.peek();
+    toggleConsole();
+    if (!wasOpen) activatePane("console");
+    else if (pane.peek() === "console") activatePane("queue");
+    return true;
+  }
   if (prefix === "g" && key === "g") { move(0, false); return true; }
-  if (prefix === "g" && key === "t") { tab(1); return true; }
-  if (prefix === "g" && key === "T") { tab(-1); return true; }
-  if (prefix === "g" && key === "x") { actionContext()?.run?.open?.(); return true; }
+  if (prefix === "g" && key === "t") {
+    if (pane.peek() === "queue" && focusedList()?.uiCycleDisplay?.(1)) return true;
+    tab(1);
+    return true;
+  }
+  if (prefix === "g" && key === "T") {
+    if (pane.peek() === "queue" && focusedList()?.uiCycleDisplay?.(-1)) return true;
+    tab(-1);
+    return true;
+  }
+  if (prefix === "g" && key === "x") { (actionContext()?.openLink ?? actionContext()?.run?.open)?.(); return true; }
   if (prefix === "d" && key === "d") { destructive(); return true; }
   return prefix === "z" && key === "z";
 }
@@ -298,18 +357,50 @@ function normal(event) {
   if (pending.value && chord(key)) return true;
   if (key === "?") { toggleSheet(); return true; }
   if (key === "u") { undo(); return true; }
-  if (key === ".") { repeat(actionContext()); return true; }
+  if (key === ".") {
+    const context = actionContext();
+    if (context?.repeat) { context.repeat(); return true; }
+    repeat(context);
+    return true;
+  }
+  if (/^[1-4]$/.test(key)) {
+    const context = actionContext();
+    if (context?.pick) { context.pick(Number(key)); return true; }
+  }
+  if (key === "m") {
+    const context = actionContext();
+    if (context?.remember) { context.remember(); return true; }
+    if (context?.triage) return true;
+  }
+  if (key === "y") {
+    const context = actionContext();
+    if (context?.copy) { context.copy(); return true; }
+  }
   if (["s", "S", "R"].includes(key)) {
     const context = actionContext();
+    if (context?.triage) {
+      if (key === "s" && context.snooze) { context.snooze(); return true; }
+      if (key === "S" && context.shelve) { context.shelve(); return true; }
+      if (key === "R" && context.retry) { context.retry(); return true; }
+      if (key === "R" && readRetry.peek()) { readRetry.peek()(); return true; }
+      return key === "R";
+    }
     const action = context?.run ? (key === "R" ? context.run.retry : null)
       : context?.item && (context.setAside ?? actions[key === "s" ? "snooze" : key === "S" ? "shelve" : "repair"]);
     if (action) { perform(action, context); return true; }
     if (key === "R" && readRetry.peek()) { readRetry.peek()(); return true; }
   }
-  if (key === "c" && focusedList()?.uiCreate) { focusedList().uiCreate(); return true; }
+  if (key === "c") {
+    const target = focusedList()?.uiCreate ? focusedList() : lists("focus").find((el) => el.uiCreate);
+    if (target?.uiCreate) { target.uiCreate(); return true; }
+  }
   if (key === "g" || key === "d" || key === "z") { pending.value = key; return true; }
   const screen = screenKeys.find(([letter]) => letter === key);
-  if (screen) { go(screen[3]); return true; }
+  if (screen) {
+    if (screen[1] === "my-work") triggerMyWork();
+    go(screen[3]);
+    return true;
+  }
   const action = fixed[key];
   if (action === "down") move(1, true);
   else if (action === "up-row") move(-1, true);
@@ -350,18 +441,28 @@ function onKey(event) {
     }
     return;
   }
+  if (sessionBox.peek()) {
+    if (event.key === "Escape") { closeSessionBox(); event.target.blur?.(); mode.value = "NORMAL"; event.preventDefault(); }
+    else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      submitSession().then((ok) => { if (ok) mode.value = "NORMAL"; });
+      event.preventDefault();
+    }
+    return;
+  }
   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
     const form = event.target.closest?.(".ops-form");
     const submit = form?.querySelector('button[type="submit"]');
     if (submit && !submit.disabled) form.requestSubmit(submit);
     else if (!form) {
       const context = actionContext();
-      if (context?.primary) perform(context.primary, context);
+      if (context?.submit) context.submit();
+      else if (context?.onPrimary) context.onPrimary();
+      else if (context?.primary) perform(context.primary, context);
     }
     event.preventDefault(); return;
   }
   if (event.metaKey || event.ctrlKey || event.altKey) return;
-  if (event.key === "Escape" && !sheet.value && (dismissMenu() || focusedList()?.uiDismiss?.())) {
+  if (event.key === "Escape" && !sheet.value && (dismissMenu() || focusedList()?.uiDismiss?.() || lists("focus").some((el) => el.uiDismiss?.()))) {
     if (writable(event.target)) event.target.blur();
     mode.value = "NORMAL";
     event.preventDefault();
@@ -407,13 +508,18 @@ export function startKeys() {
 
 export function hints() {
   if (mode.value === "INSERT") return [[["Esc"], "leave"], [["Cmd Enter"], "submit"], [["Tab"], "next box"]];
+  const ctx = actionContext();
+  if (Array.isArray(ctx?.hints)) return ctx.hints;
   const list = focusedList();
   const row = list && cursorRow(list);
   const found = [[["j", "k"], "move"], [["gg", "G"], "first, last"], [["h", "l"], "pane"], [["Enter"], "open"]];
-  if (row && [...row.querySelectorAll("textarea, input, [contenteditable]")].some(writable)) found.push([["i"], "type"]);
+  const hasBox = (row && [...row.querySelectorAll("textarea, input, [contenteditable]")].some(writable))
+    || [...paneElements(pane.value), ...paneElements("focus")]
+      .some((el) => [...el.querySelectorAll(".ops-form textarea, .ops-form input")].some((field) => writable(field) && usable(field)));
+  if (hasBox) found.push([["i"], "type"]);
   if (document.querySelector("[data-search]")) found.push([["/"], "search"]);
   if (document.querySelector(tabSelector)) found.push([["gt", "gT"], "tab"]);
-  const run = list?.uiContext ? actionContext()?.run : null;
+  const run = list?.uiContext ? ctx?.run : null;
   if (run) found.push([["[", "]"], "run"], [["dd"], "stop"], [["gx"], "open"]);
   else if (list?.uiContext) found.push([["dd"], "act"], [["u"], "undo"], [["."], "repeat"]);
   if (run?.retry || readRetry.value) found.push([["⇧r"], "retry"]);

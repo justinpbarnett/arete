@@ -16,6 +16,24 @@ export function onStreamEvent(listener) {
   streamListeners.add(listener);
   return () => streamListeners.delete(listener);
 }
+const inboxListeners = new Set();
+export function onInboxEvent(listener) {
+  inboxListeners.add(listener);
+  return () => inboxListeners.delete(listener);
+}
+function notifyInbox(event) {
+  for (const listener of inboxListeners) listener(event);
+}
+const liveListeners = new Set();
+export function onLiveEvent(listener) {
+  liveListeners.add(listener);
+  return () => liveListeners.delete(listener);
+}
+function notifyLive(event) {
+  for (const listener of liveListeners) {
+    try { listener(event); } catch { continue; }
+  }
+}
 let active;
 let feed;
 let transport = null;
@@ -544,6 +562,8 @@ function update(event) {
     Object.assign(rs, blankRuns(), { id: rs.id });
     publishRuns();
     invalidate(run, all(run));
+    notifyInbox(event);
+    notifyLive(event);
   } else if (event.kind === "transport") {
     transport = event.transport;
   } else if (event.kind === "serve.beat") {
@@ -552,10 +572,18 @@ function update(event) {
       snapshot.value = snapshotOf();
     }
     if (rs.detail?.run.status === "running") invalidate(run, ["transcript"]);
+  } else if (event.kind === "credential.changed" || event.kind.startsWith("inbox.")) {
+    invalidate(run, run.screen === "settings" ? ["shell", "health"] : ["shell"]);
+    if (event.kind.startsWith("inbox.")) notifyInbox(event);
+    notifyLive(event);
   } else if (event.kind.startsWith("run.") || event.kind.startsWith("step.")
       || run.screen === "board" && (event.kind.startsWith("task.") || event.kind === "principal.changed")) {
     run.duringRead?.push(event);
     batch(() => { applyEvent(run, event, !run.readingBoard); publishRuns(); });
+    notifyLive(event);
+  } else if (event.kind.startsWith("task.") || event.kind.startsWith("inbox.")
+      || ["project.changed", "line.changed", "view.changed", "ref.changed", "principal.changed"].includes(event.kind)) {
+    notifyLive(event);
   } else if (event.kind === "turn.appended" && event.data?.run === run.id) invalidate(run, ["transcript"]);
 }
 

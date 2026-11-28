@@ -1,12 +1,18 @@
 import { h, Component } from "./vendor-preact.js";
 import { effect } from "./vendor-signals.js";
 import htm from "./vendor-htm.js";
-import { mode, pane, pending, sheet, notice, connection, readRetry, hints, sheetGroups, toggleSheet } from "./ui-keys.js";
+import { mode, pane, pending, sheet, notice, connection, readRetry, keybarRevision, hints, sheetGroups, toggleSheet } from "./ui-keys.js";
 import { Connectivity } from "./ui-states.js";
 
 import { openFeedback } from "./ui-feedback.js";
+import { openConsole } from "./ui-console.js";
 
 const html = htm.bind(h);
+
+function openChat() {
+  toggleSheet();
+  openConsole();
+}
 
 function sendFeedback() {
   toggleSheet();
@@ -19,7 +25,7 @@ export class KeyBar extends Component {
   state = { revision: 0 };
   componentDidMount() {
     this.unsubscribe = effect(() => {
-      mode.value; pane.value; pending.value; sheet.value; notice.value; connection.value; readRetry.value;
+      mode.value; pane.value; pending.value; sheet.value; notice.value; connection.value; readRetry.value; keybarRevision.value;
       this.setState({ revision: this.state.revision + 1 });
     });
   }
@@ -49,9 +55,13 @@ export function KeySheet() {
       </header>
       ${sheetGroups.map(([title, entries]) => html`<section class="sheet-group" key=${title}>
         <h3>${title}</h3>
-        <div class="sheet-grid">${entries.map(([keys, label]) => html`<div class="sheet-entry" key=${keys.join(" ")}>
+        <div class="sheet-grid">${entries.map(([keys, label]) => html`<div class="sheet-entry" key=${`${keys.join(" ")}-${label}`}>
           <span class="sheet-caps">${caps(keys)}</span><span>${label}</span></div>`)}</div>
       </section>`)}
+      <section class="sheet-group">
+        <h3>Chat</h3>
+        <button type="button" class="sheet-action" data-act="chat-with-arete" onClick=${openChat}>Chat with Arete</button>
+      </section>
       <section class="sheet-group">
         <h3>Feedback</h3>
         <button type="button" class="sheet-action" data-act="send-feedback" onClick=${sendFeedback}>Send feedback</button>
