@@ -120,14 +120,20 @@ export function repeat(context) {
 
 export function openReason(action, context) {
   if (reasonBox.peek()) return;
-  reasonBox.value = { action, context, text: "", label: `${action.label} ${action.name === "create" ? "item" : context.item.id}` };
+  reasonBox.value = { action, context, text: "", error: "", label: `${action.label} ${action.name === "create" ? "item" : context.item.id}` };
 }
 
 export function cancelReason() { reasonBox.value = null; }
 export async function confirmReason() {
   const box = reasonBox.peek();
   if (!box || box.busy) return;
-  reasonBox.value = { ...box, busy: true };
+  if (box.context?.requireReason && !box.text.trim()) {
+    const msg = "Reason is required";
+    reasonBox.value = { ...box, error: msg };
+    notice.value = msg;
+    return;
+  }
+  reasonBox.value = { ...box, busy: true, error: "" };
   const ok = await dispatch(box.action, box.context, box.text);
   if (ok) cancelReason();
   else reasonBox.value = { ...box, busy: false };
@@ -157,8 +163,10 @@ export class ReasonBox extends Component {
     if (!box) return null;
     return h("div", { class: "reason-box" }, h("label", { for: "action-reason" }, box.label),
       h("input", { id: "action-reason", value: box.text, readOnly: box.busy, autoComplete: "off",
-        placeholder: box.action.name === "create" ? "Name" : "Reason (optional)",
-        onInput: (event) => { reasonBox.value = { ...reasonBox.peek(), text: event.currentTarget.value }; } }),
+        placeholder: box.action.name === "create" ? "Name" : box.context?.requireReason ? "Reason (required)" : "Reason (optional)",
+        "aria-invalid": box.error ? "true" : undefined,
+        onInput: (event) => { reasonBox.value = { ...reasonBox.peek(), text: event.currentTarget.value, error: "" }; } }),
+      box.error ? h("span", { class: "ops-error", role: "alert" }, box.error) : null,
       h("span", null, "Cmd+Enter confirm · Esc cancel"));
   }
 }

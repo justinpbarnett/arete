@@ -7,7 +7,8 @@ import { List } from "./ui-list.js";
 import { Fault, Gate } from "./ui-states.js";
 import { InboxFocus, InboxQueue, RunQuestions, selectedInbox } from "./ui-inbox.js";
 import { TriageAndon, TriageFocus, TriageQueue, TriageSubtitle, triageAndonCount } from "./ui-triage.js";
-import { FloorFocus, FloorQueue, TaskFocus, TaskQueue } from "./ui-work.js";
+import { FloorFocus, FloorQueue, floorSubtitle } from "./ui-floor.js";
+import { TaskFocus as TaskScreenFocus, TaskQueue as TaskScreenQueue } from "./ui-task.js";
 import { BoardFocus, BoardHead, BoardQueue } from "./ui-board.js";
 import { SidebarGroups, activateMyWork, allBoardState, isHumanOwner, isMyWorkSelected, isOpenTask } from "./ui-board-projects.js";
 import { SettingsFocus, SettingsQueue } from "./ui-settings.js";
@@ -17,7 +18,7 @@ import { ReasonBox, fixture, fixtureRevision, replayLast } from "./ui-actions.js
 import { SessionBox } from "./ui-sessions.js";
 import { RunFocus, RunQueue, RunSubtitle } from "./ui-run.js";
 import { TopBar } from "./ui-topbar.js";
-import { PromptCrumbs, PromptFocus, PromptQueue, PromptSubtitle } from "./ui-prompts.js";
+import { PromptAuxiliary, PromptCrumbs, PromptFocus, PromptQueue, PromptSubtitle } from "./ui-prompts.js";
 import { browserPaired, clientNotice, staleWrite } from "./ui-notice.js";
 import { ConsoleDock, consoleOpen } from "./ui-console.js";
 
@@ -105,21 +106,27 @@ const promptsPage = (view) => ({ ...data.prompts(), subtitle: html`<${PromptSubt
 
 function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
   switch (route.screen) {
-    case "floor": return [html`${snapshot.slots == null ? null : html`<p class="slots mono">Slots ${snapshot.slots} / ${snapshot.capacity}</p>`}
-      <${FloorQueue} snapshot=${snapshot} retry=${retry} />`, html`<${FloorFocus} snapshot=${snapshot} retry=${retry} />`];
+    case "floor": return [html`<${FloorQueue} snapshot=${snapshot} now=${now} retry=${retry} />`,
+      html`<${FloorFocus} snapshot=${snapshot} now=${now} retry=${retry} />`];
     case "triage": return [html`<${TriageQueue} route=${route} now=${now} retry=${retry} />`,
       html`<${TriageFocus} route=${route} now=${now} retry=${retry} />`];
     case "outbox": return [html`<${InboxQueue} snapshot=${snapshot} route=${route} retry=${retry} />`,
       html`<${InboxFocus} snapshot=${snapshot} route=${route} retry=${retry} />`];
     case "board": return [html`<${BoardQueue} route=${route} now=${now} retry=${retry} />`,
       html`<${BoardFocus} route=${route} now=${now} />`];
-    case "task": return [html`<${TaskQueue} resource=${resources.tasks} route=${route} retry=${retry} recovering=${snapshot.live?.recovering_tasks} />`,
-      html`<${TaskFocus} resource=${resources.task} route=${route} retry=${retry} recovering=${snapshot.live?.recovering_tasks} />`];
+    case "task": return [html`<${TaskScreenQueue} route=${route} now=${now} retry=${retry} />`,
+      html`<${TaskScreenFocus} route=${route} now=${now} retry=${retry} />`];
     case "run": return [runQueueBody({ view: runs, route, retry }), html`
       ${runs.detail?.run?.status === "needs-info" ? html`<${RunQuestions} resource=${snapshot.questions} run=${runs.id} retry=${retry} />` : null}
       <${RunFocus} key=${runs.id} view=${runs} now=${now} retry=${retry} />`];
-    case "prompts": return [html`<${PromptQueue} route=${route} view=${prompts} retry=${retry} />`,
-      html`<${PromptFocus} route=${route} view=${prompts} retry=${retry} />`];
+    case "prompts": {
+      const hasAux = Boolean(prompts?.detail && prompts.selectedKind === "prompt" && (!prompts.detail.kind || prompts.detail.kind === "prompt"));
+      return [
+        html`<${PromptQueue} route=${route} view=${prompts} retry=${retry} />`,
+        html`<${PromptFocus} route=${route} view=${prompts} retry=${retry} />`,
+        hasAux ? html`<${PromptAuxiliary} route=${route} view=${prompts} />` : null,
+      ];
+    }
     case "insights": return [html`<${InsightsQueue} route=${route} />`, html`<${InsightsFocus} route=${route} />`];
     case "settings": return [html`<${SettingsQueue} route=${route} />`, html`<${SettingsFocus} route=${route} resources=${resources} now=${now} retry=${retry} />`];
     default: return [html`<${NotPorted} screen=${route.screen} />`, null];
@@ -131,11 +138,12 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
   const actionList = fixture.value;
   const counts = actionList?.counts();
   const page = route.screen === "run" ? runPage()
-    : route.screen === "triage" ? triagePage()
-      : route.screen === "prompts" ? promptsPage(prompts)
-        : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
-          : data[route.screen](route);
-  const [queue, focus] = panels({ route, snapshot, resources, now, retry, runs, prompts });
+    : route.screen === "floor" ? { ...data.floor(route), subtitle: floorSubtitle(now) }
+      : route.screen === "triage" ? triagePage()
+        : route.screen === "prompts" ? promptsPage(prompts)
+          : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
+            : data[route.screen](route);
+  const [queue, focus, auxiliary] = panels({ route, snapshot, resources, now, retry, runs, prompts });
   const parent = route.screen === "triage" && route.path[0]
     ? ["#triage", "Back to triage"]
     : selectedInbox(route) && route.screen === "outbox"
@@ -145,7 +153,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
     <${Sidebar} route=${route} snapshot=${snapshot} now=${now} />
     <main class="main">
       <${TopBar} route=${route} snapshot=${snapshot} now=${now} runs=${runs} page=${page} />
-      <header class="page-head">
+      ${route.screen === "task" ? null : html`<header class="page-head">
         ${route.screen === "prompts" ? html`<${PromptCrumbs} route=${route} view=${prompts} />` : null}
         ${route.screen === "board"
           ? html`<div class="head-row"><${BoardHead} route=${route} /><div class="head-tools"><factory-switch></factory-switch>
@@ -161,12 +169,13 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
             </div></div>
             <p class="subtitle">${page.subtitle}</p>`}
         ${counts ? html`<p class="subtitle">${counts.total} open · ${counts.needsYou} need you · ${counts.high} high · ${counts.med} med</p>` : null}
-      </header>
+      </header>`}
       ${clientNotice.value ? html`<p class="ui-state" role="status">${clientNotice.value}</p>` : null}
       ${staleWrite.value ? html`<p class="ui-state" data-state="stale" role="status">${staleWrite.value}</p>` : null}
       <div class=${`pane-grid${focus ? "" : " single"}`}>
         <${Pane} name="queue" label=${page.queue}>${actionList ? html`<${List} id="action-fixture" controller=${actionList} queue=${true} />` : queue}<//>
         ${focus ? html`<${Pane} name="focus" label=${page.focus}>${focus}<//>` : null}
+        ${auxiliary ? html`<${Pane} name="auxiliary" label=${page.extra || "Details"}>${auxiliary}<//>` : null}
       </div>
       <${KeyBar} />
       ${actionList ? html`<button class="fixture-replay" type="button" onClick=${replayLast}>Replay last request</button>` : null}

@@ -27321,9 +27321,11 @@ assert.match(focusText, /used by feature · implement/);
 assert.match(focusText, /41 runs in 7d/);
 assert.match(focusText, /pass 88%/);
 assert.doesNotMatch(focusText, /per run/);
-assert.match(focusJson, /"class":"pr-ln"/);
-assert.match(focusJson, /"class":"pr-code"/);
-assert.match(focusText, /A very long second line that wraps cleanly\\./);
+assert.match(focusJson, /"component":"PromptCodeEditor"/);
+assert.match(focusJson, /A very long second line that wraps cleanly\\./);
+assert.match(focusText, /Save as override/);
+assert.match(focusText, /Revert to default/);
+assert.match(focusText, /Against default/);
 assert.doesNotMatch(focusJson, /"type":"textarea"/);
 
 const crumbsText = textOf(expand(PromptCrumbs({ route, view })));
@@ -27331,6 +27333,7 @@ assert.match(crumbsText, /Arete.*Prompts.*build\\.md/);
 
 const shellJson = JSON.stringify(expand(Shell({ route, snapshot: {}, resources: {}, prompts: view })));
 assert.match(shellJson, /"class":"pr-crumbs"/);
+assert.match(shellJson, /"data-pane":"auxiliary"/);
 
 const loopRoute = parse("#prompts/loops/mine/loop.toml");
 assert.equal(parseLoopTarget(promptPath(loopRoute), view.loops).name, "mine");
@@ -27340,6 +27343,8 @@ const loopTree = expand(PromptFocus({ route: loopRoute, view: promptsView.value 
 const loopFocusJson = JSON.stringify(loopTree);
 const loopFocusText = textOf(loopTree);
 assert.match(loopFocusJson, /"data-readonly":"true"/);
+assert.match(loopFocusJson, /"class":"pr-ln"/);
+assert.match(loopFocusJson, /"class":"pr-code"/);
 assert.match(loopFocusText, /Mine lessons/);
 assert.match(loopFocusText, /Description/);
 assert.match(loopFocusText, /Used by/);
@@ -27351,6 +27356,401 @@ const beforeCalls = calls.length;
 notifyNewPrompt();
 assert.equal(notice.value, NEW_PROMPT_NOTICE);
 assert.equal(calls.length, beforeCalls);
+
+stopPrompts();
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            cwd=root,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class PromptEditorUiTests(unittest.TestCase):
+    def test_prompt_editor_assets_served_csp_and_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        vendor_path = root / "arete" / "web" / "vendor-codemirror.js"
+        editor_path = root / "arete" / "web" / "ui-prompt-editor.js"
+        licenses_path = root / "arete" / "web" / "vendor-LICENSES.md"
+        vendor_text = vendor_path.read_text(encoding="utf-8")
+        editor_text = editor_path.read_text(encoding="utf-8")
+        licenses_text = licenses_path.read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        self.assertIn("/vendor-codemirror.js", served)
+        self.assertIn("/ui-prompt-editor.js", served)
+        self.assertEqual(served["/vendor-codemirror.js"][0], vendor_text.encode("utf-8"))
+        self.assertEqual(served["/ui-prompt-editor.js"][0], editor_text.encode("utf-8"))
+        first_line = vendor_text.splitlines()[0]
+        for token in ("@codemirror/state 6.4.1", "@codemirror/view 6.26.3", "@codemirror/commands 6.5.0"):
+            self.assertIn(token, first_line)
+        self.assertNotIn('createElement("style")', vendor_text)
+        self.assertNotIn("createElement('style')", vendor_text)
+        self.assertIn("adoptedStyleSheets", vendor_text)
+        self.assertIn("vendor-codemirror.js", licenses_text)
+        for token in ("@codemirror/state", "@codemirror/view", "@codemirror/commands", "6.4.1", "6.26.3", "6.5.0", "MIT"):
+            self.assertIn(token, licenses_text)
+        for forbidden in ("style=", "innerHTML", "insertAdjacentHTML"):
+            self.assertNotIn(forbidden, editor_text, f"ui-prompt-editor.js must not contain {forbidden}")
+
+    def test_prompt_editor_save_diff_errors_and_revert_offline(self):
+        root = Path(__file__).resolve().parents[1]
+        script = """
+import assert from "node:assert/strict";
+import {
+  buildOverrideBody,
+  clearAllUnsaved,
+  computeLineDiff,
+  isPromptDirty,
+  parseCheckProblems,
+  revertPromptToDefault,
+  savePromptOverride,
+  setUnsavedText,
+  splitFrontMatter,
+  unsavedText,
+} from "./arete/web/ui-prompt-editor.js";
+import { confirmReason, reasonBox } from "./arete/web/ui-actions.js";
+import { notice, staleWrite } from "./arete/web/ui-notice.js";
+import { undo } from "./arete/web/ui-undo.js";
+
+const engineRaw = "---\\nschema: 1\\ninputs: [repo]\\n---\\nLine 1\\nLine 2\\nLine 3\\nLine 4\\nLine 5\\n";
+const overrideRaw = "---\\nschema: 1\\noverrides: arete/prompts/build.md\\nbase: sha256:abc\\ninputs: [repo]\\n---\\nLine 1\\nLine 2\\nLine 3\\nLine 4\\nLine 5\\n";
+assert.equal(splitFrontMatter(engineRaw).isOverride, false);
+assert.equal(splitFrontMatter(overrideRaw).isOverride, true);
+assert.equal(buildOverrideBody("Edited body\\n", engineRaw), "Edited body\\n");
+assert.ok(buildOverrideBody("Edited body\\n", overrideRaw).startsWith("---\\nschema: 1\\noverrides: arete/prompts/build.md"));
+
+const baseBody = "L1\\nL2\\nL3\\nL4\\nL5\\nL6\\n";
+const editedBody = "L1\\nL2\\nL3\\nADDED\\nL4\\nL5\\nL6\\n";
+assert.equal(computeLineDiff(baseBody, baseBody, 2).equal, true);
+const diff = computeLineDiff(baseBody, editedBody, 2);
+assert.equal(diff.equal, false);
+assert.deepEqual(
+  diff.lines.filter((l) => l.kind !== "hunk").map((l) => `${l.mark}${l.text}`),
+  [" L2", " L3", "+ADDED", " L4", " L5"],
+);
+
+setUnsavedText("prompts/build.md", editedBody, baseBody);
+assert.equal(isPromptDirty("prompts/build.md"), true);
+assert.equal(unsavedText("prompts/build.md"), editedBody);
+setUnsavedText("prompts/build.md", baseBody, baseBody);
+assert.equal(isPromptDirty("prompts/build.md"), false);
+
+const calls = [];
+let mode = "ok";
+globalThis.fetch = async (url, options = {}) => {
+  const target = String(url);
+  const method = options.method || "GET";
+  const body = options.body ? JSON.parse(options.body) : null;
+  calls.push({ url: target, method, body, key: options.headers?.get?.("Idempotency-Key") ?? options.headers?.["Idempotency-Key"] });
+  if (method === "PUT" && target === "/api/v1/config/prompt/build/draft") {
+    if (mode === "undeclared") {
+      return Response.json({
+        draft: { id: "CD-9", state: "invalid" },
+        report: { ok: false, gate: "A", stages: [{ name: "prompt", ok: false, problems: ["input_undeclared: prompts/build.md: undeclared input(s) secret_var"] }] },
+      }, { status: 201 });
+    }
+    return Response.json({ draft: { id: "CD-10", state: "valid" }, report: { ok: true, gate: "A", stages: [] } }, { status: 201 });
+  }
+  if (method === "POST" && target === "/api/v1/config/prompt/build/activate") {
+    if (mode === "conflict") {
+      return Response.json({ code: "version_conflict", error: "Version conflict", current: { version: 6 } }, { status: 409 });
+    }
+    return Response.json({ draft: { id: "CD-10", state: "active" }, commit: "abc1234", version: 6 }, { status: 200 });
+  }
+  if (method === "DELETE" && target === "/api/v1/config/prompt/build") {
+    return Response.json({ version: 7, previous_version: 6, previous_content_version: "prompt/build@deadbeef", tombstone: "prompt/build@deleted" }, { status: 200 });
+  }
+  if (method === "POST" && target === "/api/v1/config/prompt/build/rollback") {
+    return Response.json({ version: 8, commit: "def5678", draft: { id: "CD-11", state: "active" } }, { status: 200 });
+  }
+  return Response.json({ error: "unexpected" }, { status: 404 });
+};
+
+const detail = { kind: "prompt", name: "build", path: "prompts/build.md", level: "config", version: 5, content_version: "prompt/build@111111", overrides: "arete/prompts/build.md", content: overrideRaw };
+setUnsavedText(detail.path, editedBody, baseBody);
+let shownProblems = [];
+const resOk = await savePromptOverride({ detail, title: "build.md", editorText: editedBody, onProblems: (p) => { shownProblems = p; } });
+assert.equal(resOk.ok, true);
+assert.equal(calls.length, 2);
+assert.equal(calls[0].method, "PUT");
+assert.equal(calls[0].body.level, "config");
+assert.equal(calls[0].body.base_version, 5);
+assert.ok(calls[0].key);
+assert.equal(calls[1].method, "POST");
+assert.equal(calls[1].body.draft, "CD-10");
+assert.equal(calls[1].body.base_version, 5);
+assert.equal(notice.value, "Saved build.md as a local override · u to undo");
+assert.equal(isPromptDirty(detail.path), false);
+await undo();
+assert.equal(calls.at(-1).url, "/api/v1/config/prompt/build/rollback");
+assert.equal(calls.at(-1).body.to, "prompt/build@111111");
+assert.equal(calls.at(-1).body.base_version, 6);
+
+mode = "undeclared";
+const beforeBad = calls.length;
+setUnsavedText(detail.path, "Use $secret_var\\n", baseBody);
+const resBad = await savePromptOverride({ detail, title: "build.md", editorText: "Use $secret_var\\n", onProblems: (p) => { shownProblems = p; } });
+assert.equal(resBad.ok, false);
+assert.equal(calls.length, beforeBad + 1);
+assert.equal(shownProblems.length, 1);
+assert.equal(shownProblems[0].code, "input_undeclared");
+assert.equal(shownProblems[0].path, "prompts/build.md");
+assert.equal(isPromptDirty(detail.path), true);
+
+mode = "conflict";
+staleWrite.value = "";
+const resStale = await savePromptOverride({ detail, title: "build.md", editorText: "Use $repo\\n", onProblems: () => {} });
+assert.equal(resStale.conflict, true);
+assert.match(staleWrite.value, /item changed/);
+assert.equal(isPromptDirty(detail.path), true);
+staleWrite.value = "";
+
+mode = "ok";
+revertPromptToDefault({ detail: { ...detail, version: 6 }, title: "build.md" });
+assert.ok(reasonBox.value);
+reasonBox.value = { ...reasonBox.value, text: "back to default" };
+await confirmReason();
+assert.equal(reasonBox.value, null);
+assert.equal(calls.at(-1).method, "DELETE");
+assert.equal(calls.at(-1).url, "/api/v1/config/prompt/build");
+assert.equal(calls.at(-1).body.why, "back to default");
+assert.match(notice.value, /Reverted build\\.md to default · u to undo/);
+await undo();
+assert.equal(calls.at(-1).method, "POST");
+assert.equal(calls.at(-1).url, "/api/v1/config/prompt/build/rollback");
+assert.equal(calls.at(-1).body.to, "prompt/build@deadbeef");
+assert.equal(calls.at(-1).body.base_version, 7);
+
+const parsed = parseCheckProblems(null, "prompts/build.md", { status: 422, code: "validation", message: "input_undeclared: prompts/build.md: undeclared input(s) foo" });
+assert.equal(parsed[0].code, "input_undeclared");
+clearAllUnsaved();
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            cwd=root,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class PromptHistoryChatUiTests(unittest.TestCase):
+    def test_prompt_history_and_chat_assets_served_and_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        history_path = root / "arete" / "web" / "ui-prompt-history.js"
+        chat_path = root / "arete" / "web" / "ui-prompt-chat.js"
+        history_text = history_path.read_text(encoding="utf-8")
+        chat_text = chat_path.read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        self.assertIn("/ui-prompt-history.js", served)
+        self.assertIn("/ui-prompt-chat.js", served)
+        self.assertEqual(served["/ui-prompt-history.js"][0], history_text.encode("utf-8"))
+        self.assertEqual(served["/ui-prompt-chat.js"][0], chat_text.encode("utf-8"))
+        for endpoint in ("/ask", "/try", "/promote", "/activate", "/discard"):
+            self.assertIn(endpoint, chat_text, f"ui-prompt-chat.js must reference {endpoint}")
+        for label, content in (("ui-prompt-history.js", history_text), ("ui-prompt-chat.js", chat_text)):
+            for forbidden in ("style=", "innerHTML", "insertAdjacentHTML"):
+                self.assertNotIn(forbidden, content, f"{label} must not contain {forbidden}")
+
+    def test_prompt_history_compare_ask_accept_try_discard_promote_offline(self):
+        root = Path(__file__).resolve().parents[1]
+        script = """
+import assert from "node:assert/strict";
+import { parse } from "./arete/web/ui-router.js";
+import { PromptHistory, compareHeading, normalizeVersionEntries } from "./arete/web/ui-prompt-history.js";
+import {
+  PromptChat,
+  acceptProposal,
+  askPromptChange,
+  discardProposal,
+  extractTrialRuns,
+  extractTrySteps,
+  isVersionConflictRun,
+  promotePromptToDefault,
+  tryProposal,
+} from "./arete/web/ui-prompt-chat.js";
+import {
+  PromptAuxiliary,
+  PromptFocus,
+  promptsView,
+  selectVersionCompare,
+  stopPrompts,
+  syncPrompts,
+} from "./arete/web/ui-prompts.js";
+import { cancelReason, confirmReason, reasonBox } from "./arete/web/ui-actions.js";
+import { notice } from "./arete/web/ui-notice.js";
+import { undo } from "./arete/web/ui-undo.js";
+
+const expand = (node) => {
+  if (node == null || typeof node === "boolean") return null;
+  if (Array.isArray(node)) return node.map(expand);
+  if (typeof node !== "object") return node;
+  if (typeof node.type === "function") {
+    return node.type.prototype?.render ? { component: node.type.name, props: node.props } : expand(node.type(node.props));
+  }
+  return { type: node.type, props: { ...node.props, children: expand(node.props?.children) } };
+};
+const textOf = (node) => {
+  if (node == null || typeof node === "boolean") return "";
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  if (typeof node !== "object") return String(node);
+  return textOf(node.props?.children);
+};
+
+const entriesPayload = {
+  versions: ["aaa", "bbb"],
+  entries: [
+    { version: 5, content_version: "prompt/build@555", commit_sha: "aaa", origin: "config", author: "u:owner", source: "draft", note: "tighten verify rule", at: "2026-11-11T17:42:00Z", live: true },
+    { version: 4, content_version: "prompt/build@444", commit_sha: "bbb", origin: "engine", author: "main", source: "engine", note: "default engine build", at: "2026-11-10T12:00:00Z", live: false },
+  ],
+};
+const rows = normalizeVersionEntries(entriesPayload);
+assert.equal(rows.length, 2);
+assert.equal(rows[0].id, "v5");
+assert.equal(rows[0].label, "override");
+assert.equal(rows[0].live, true);
+assert.equal(rows[1].id, "v4");
+assert.equal(rows[1].label, "default");
+assert.equal(compareHeading(rows[1], rows[0]), "v4 against live v5");
+
+const histTree = expand(PromptHistory({ entries: rows, compareSelector: "", loading: false, error: null }));
+const histJson = JSON.stringify(histTree);
+assert.match(histJson, /pr-ver-live/);
+assert.match(textOf(histTree), /v5.*override · live.*v4.*default/);
+
+assert.deepEqual(extractTrySteps(["feature · implement", "repair · implement", "revise · revise"], "build"), ["implement", "revise"]);
+assert.deepEqual(extractTrialRuns({ trial_runs: ["r-try-1", "r-try-2"] }), ["r-try-1", "r-try-2"]);
+assert.equal(isVersionConflictRun({ status: "failed", summary: "version_conflict: prompt/build is at version 6" }), true);
+assert.equal(isVersionConflictRun({ status: "done", summary: "ok" }), false);
+
+const calls = [];
+let promoteStatus = 501;
+const proposal = {
+  id: "CD-7",
+  kind: "prompt",
+  name: "build",
+  path: "prompts/build.md",
+  base_version: "5",
+  author: "run:r-ask-1/config_ask",
+  instruction: "stop implement after two failed check runs",
+  why: "Adds a two-failure stop rule.",
+  diff: "--- a/prompts/build.md\\n+++ b/prompts/build.md\\n@@ -1,2 +1,3 @@\\n Line 1\\n+Stop after two failed checks.\\n Line 2\\n",
+  state: "valid",
+  check_report: { ok: true, gate: "A", stages: [] },
+  evidence: ["r-trial-1"],
+};
+
+globalThis.location = { hash: "#prompts/arete/prompts/build.md", host: "localhost", protocol: "http:", replace() {} };
+globalThis.fetch = async (url, options = {}) => {
+  const target = String(url);
+  const method = options.method || "GET";
+  const body = options.body ? JSON.parse(options.body) : null;
+  calls.push({ url: target, method, body });
+  if (method === "GET" && target === "/api/v1/config/prompt") {
+    return Response.json({ items: [{ kind: "prompt", name: "build", path: "prompts/build.md", level: "config", version: 5, content_version: "prompt/build@555", overrides: "arete/prompts/build.md" }] });
+  }
+  if (method === "GET" && target === "/api/v1/drafts") return Response.json({ drafts: [proposal] });
+  if (method === "GET" && target === "/api/v1/drafts/CD-7") return Response.json({ draft: proposal });
+  if (method === "GET" && target === "/api/v1/config/loop") return Response.json({ items: [] });
+  if (method === "GET" && target === "/api/v1/config/adw") return Response.json({ items: [{ name: "feature", content: '[[steps]]\\ndo = "implement"\\n' }] });
+  if (method === "GET" && target === "/api/v1/config/library/adw") return Response.json({ item: { content: { step: [{ id: "implement", prompt: "build.md" }] } } });
+  if (method === "GET" && target === "/api/v1/config/prompt/build/versions") return Response.json(entriesPayload);
+  if (method === "GET" && target === "/api/v1/config/prompt/build/diff?from=4&to=5") return Response.json({ diff: "@@ -1,1 +1,2 @@\\n Line 1\\n+Line 2\\n" });
+  if (method === "GET" && target.startsWith("/api/v1/config/prompt/build")) {
+    return Response.json({ item: { kind: "prompt", name: "build", path: "prompts/build.md", level: "config", version: 5, content_version: "prompt/build@555", overrides: "arete/prompts/build.md", content: "Line 1\\nLine 2\\n" } });
+  }
+  if (method === "POST" && target === "/api/v1/config/prompt/build/ask") return Response.json({ run: { id: "r-ask-2", kind: "draft", status: "queued" } }, { status: 202 });
+  if (method === "POST" && target === "/api/v1/config/prompt/build/try") return Response.json({ draft: proposal, ref: "refs/arete/drafts/CD-7", commit: "123", runs: ["r-trial-2"] }, { status: 201 });
+  if (method === "POST" && target === "/api/v1/config/prompt/build/activate") return Response.json({ draft: { ...proposal, state: "active" }, commit: "999", version: 6 }, { status: 200 });
+  if (method === "POST" && target === "/api/v1/config/prompt/build/rollback") return Response.json({ draft: { id: "CD-99", state: "active" }, commit: "888", version: 7 }, { status: 200 });
+  if (method === "POST" && target === "/api/v1/drafts/CD-7/discard") return Response.json({ draft: { ...proposal, state: "discarded" } }, { status: 200 });
+  if (method === "POST" && target === "/api/v1/config/prompt/build/promote") {
+    if (promoteStatus === 501) return Response.json({ code: "outbox_missing", error: "This instance has no outbox configured." }, { status: 501 });
+    return Response.json({ item: { id: 12, kind: "pr", audience: "public", state: "draft" } }, { status: 201 });
+  }
+  return Response.json({ error: "not found" }, { status: 404 });
+};
+
+const route = parse("#prompts/arete/prompts/build.md");
+syncPrompts(route);
+await new Promise((resolve) => setTimeout(resolve, 80));
+
+await selectVersionCompare(rows[1], rows[0]);
+assert.equal(promptsView.value.compare.heading, "v4 against live v5");
+assert.ok(calls.some((c) => c.url === "/api/v1/config/prompt/build/diff?from=4&to=5"));
+const cmpFocusText = textOf(expand(PromptFocus({ route, view: promptsView.value })));
+assert.match(cmpFocusText, /v4 against live v5/);
+await selectVersionCompare(rows[0], rows[0]);
+assert.equal(promptsView.value.compare, null);
+
+const auxTree = expand(PromptAuxiliary({ route, view: promptsView.value }));
+const auxText = textOf(auxTree);
+const auxJson = JSON.stringify(auxTree);
+assert.match(auxText, /Version history/);
+assert.match(auxText, /Ask an agent to change this/);
+assert.match(auxText, /◆ PENDING/);
+assert.match(auxText, /CD-7/);
+assert.match(auxText, /on v5/);
+assert.match(auxText, /stop implement after two failed check runs/);
+assert.match(auxText, /Adds a two-failure stop rule/);
+assert.match(auxJson, /#run\\/r-trial-1/);
+assert.match(auxText, /drafts with config_ask/);
+
+const emptyChatText = textOf(expand(PromptChat({ detail: promptsView.value.detail, title: "build.md", proposal: null })));
+assert.match(emptyChatText, /No pending change for build\\.md\\./);
+
+const failedChatJson = JSON.stringify(expand(PromptChat({
+  detail: promptsView.value.detail,
+  title: "build.md",
+  proposal: { ...proposal, state: "invalid", check_report: { ok: false, gate: "A", stages: [{ name: "prompt", ok: false, problems: ["input_undeclared: prompts/build.md: bad"] }] } },
+})));
+assert.match(failedChatJson, /"data-act":"accept-proposal","disabled":true/);
+
+const askRes = await askPromptChange({ detail: promptsView.value.detail, title: "build.md", instruction: "stop implement after two failed check runs" });
+assert.equal(askRes.ok, true);
+assert.equal(askRes.run.id, "r-ask-2");
+assert.equal(notice.value, "Asked for a change to build.md; nothing saves until you accept");
+
+const tryRes = await tryProposal({ detail: promptsView.value.detail, proposal, usedBy: ["feature · implement"] });
+assert.equal(tryRes.ok, true);
+assert.deepEqual(calls.at(-1).body, { draft: "CD-7", steps: ["implement"] });
+
+const accRes = await acceptProposal({ detail: promptsView.value.detail, title: "build.md", proposal });
+assert.equal(accRes.ok, true);
+assert.equal(notice.value, "Accepted CD-7 into build.md · u to undo");
+await undo();
+assert.equal(calls.at(-1).url, "/api/v1/config/prompt/build/rollback");
+
+discardProposal({ proposal });
+const beforeEmptyDiscard = calls.length;
+await confirmReason();
+assert.equal(calls.length, beforeEmptyDiscard);
+assert.ok(reasonBox.value);
+assert.equal(reasonBox.value.error, "Reason is required");
+reasonBox.value = { ...reasonBox.value, text: "Not needed" };
+await confirmReason();
+assert.equal(reasonBox.value, null);
+assert.equal(calls.at(-1).url, "/api/v1/drafts/CD-7/discard");
+assert.deepEqual(calls.at(-1).body, { reason: "Not needed" });
+cancelReason();
+
+const promOff = await promotePromptToDefault({ detail: promptsView.value.detail, title: "build.md" });
+assert.equal(promOff.outboxMissing, true);
+assert.match(notice.value, /outbox is not on yet/i);
+
+promoteStatus = 201;
+const promOn = await promotePromptToDefault({ detail: promptsView.value.detail, title: "build.md" });
+assert.equal(promOn.ok, true);
+assert.equal(promOn.outboxId, "OB-12");
+const promNoticeJson = JSON.stringify(expand(notice.value));
+assert.match(promNoticeJson, /OB-12/);
+assert.match(promNoticeJson, /#outbox/);
 
 stopPrompts();
 """
@@ -27741,3 +28141,783 @@ class InsightsUiTests(unittest.TestCase):
             assert.equal(insights.insightsFootnote(state), "Month to date $917.35 of $2400.00 · 71% handled without you today");
         """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class FloorUiTests(unittest.TestCase):
+    def test_floor_assets_served_and_safe(self):
+        db.migrate()
+        principals.seed_owner("fixture@example.test")
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        assets = ("ui-floor.js", "ui-floor.css", "ui-ticks.js", "ui-floor-chart.js", "ui-floor-timeline.js")
+        _, served = dashboard.web_snapshot()
+        texts = {}
+        for name in assets:
+            path = web / name
+            raw = path.read_bytes()
+            texts[name] = path.read_text(encoding="utf-8")
+            route = f"/{name}"
+            self.assertIn(route, served)
+            self.assertEqual(served[route][0], raw)
+            status, _, body = VersionedApiTests.wire_exchange("GET", route, {}, b"")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, raw)
+
+        floor_js = texts["ui-floor.js"]
+        chart_js = texts["ui-floor-chart.js"]
+        timeline_js = texts["ui-floor-timeline.js"]
+        ticks_js = texts["ui-ticks.js"]
+        floor_css = texts["ui-floor.css"]
+
+        self.assertIn("/api/v1/screens/floor", floor_js)
+        self.assertIn("PATCH", floor_js)
+        for event_name in ("run.", "step.", "inbox.", "line.changed", "source.", "device.changed"):
+            self.assertIn(event_name, floor_js)
+        self.assertIn("/api/v1/runs", chart_js)
+        self.assertIn("/steps", chart_js)
+
+        for js_text in (floor_js, chart_js, timeline_js, ticks_js):
+            for forbidden in ("setInterval", "LIVE_MS", "style=", "innerHTML", "insertAdjacentHTML"):
+                self.assertNotIn(forbidden, js_text)
+        for forbidden in ("style=", "innerHTML"):
+            self.assertNotIn(forbidden, floor_css)
+
+    def test_floor_table_detail_hold_undo_health_and_live_timeline(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import { setTimeout as delay } from "node:timers/promises";
+
+            const streams = [];
+            class Source {
+              static CLOSED = 2;
+              constructor(url) {
+                this.url = new URL(url, "http://dashboard.test");
+                this.readyState = 0;
+                this.handlers = new Map();
+                streams.push(this);
+              }
+              addEventListener(kind, handler) { this.handlers.set(kind, handler); }
+              open() { this.readyState = 1; this.onopen(); }
+              close() { this.readyState = Source.CLOSED; }
+              send(event, frame = "message", id = event.id) {
+                const handle = frame === "message" ? this.onmessage : this.handlers.get(frame);
+                handle({ data: JSON.stringify(event), lastEventId: id });
+              }
+            }
+            const locks = {
+              request(_name, { signal }, use) {
+                return signal.aborted ? Promise.resolve() : use();
+              },
+            };
+            Object.defineProperty(globalThis, "navigator", { value: { locks } });
+            globalThis.EventSource = Source;
+            globalThis.document = new EventTarget();
+            globalThis.document.querySelector = () => null;
+            globalThis.document.querySelectorAll = () => [];
+            globalThis.window = { addEventListener() {}, removeEventListener() {} };
+            globalThis.location = { hash: "#floor", host: "localhost", protocol: "http:" };
+            globalThis.addEventListener = () => {};
+            globalThis.setInterval = () => 0;
+
+            const NOW = Date.parse("2026-11-28T14:00:00Z");
+            const days = Array.from({ length: 14 }, (_, i) => `2026-11-${String(i + 15).padStart(2, "0")}`);
+            const lines = [
+              { id: "workshop", name: "workshop", repo: "workshop", project: "main", kind: "pipeline", adw_route: "feature", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 0, tasks_in_progress: 0, stations: [{ name: "plan", state: "idle", wip: 0 }, { name: "implement", state: "idle", wip: 0 }] },
+              { id: "arete", name: "arete", repo: "arete", project: "main", kind: "pipeline", adw_route: "feature", wip_limit: 4, concurrency: 4, paused: false, paused_why: "", version: 2, runs_going: 2, tasks_in_progress: 3, stations: [{ name: "prepare", state: "done", wip: 0 }, { name: "plan", state: "done", wip: 0 }, { name: "implement", state: "running", wip: 2 }, { name: "checks", state: "waiting", wip: 1 }] },
+              { id: "repair", name: "repair", repo: "repair", project: "main", kind: "pipeline", adw_route: "repair", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 0, tasks_in_progress: 0, stations: [{ name: "diagnose", state: "fault", wip: 0 }, { name: "verify", state: "idle", wip: 0 }] },
+              { id: "trailhead", name: "trailhead", repo: "trailhead", project: "main", kind: "pipeline", adw_route: "feature", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 1, tasks_in_progress: 1, stations: [{ name: "plan", state: "running", wip: 1 }] },
+              { id: "protolearn", name: "protolearn", repo: "protolearn", project: "main", kind: "pipeline", adw_route: "feature", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 0, tasks_in_progress: 0, stations: [] },
+              { id: "upkeep", name: "upkeep", repo: "upkeep", project: "main", kind: "pipeline", adw_route: "upkeep", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 0, tasks_in_progress: 0, stations: [{ name: "check", state: "fault", wip: 0 }] },
+              { id: "bugbash", name: "bugbash", repo: "bugbash", project: "main", kind: "pipeline", adw_route: "bugfix", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 1, tasks_in_progress: 1, stations: [{ name: "fix", state: "running", wip: 1 }] },
+              { id: "research", name: "research", repo: "research", project: "main", kind: "pipeline", adw_route: "study", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 1, tasks_in_progress: 1, stations: [{ name: "read", state: "running", wip: 1 }] },
+            ];
+            const sources = [
+              { id: "github", kind: "github", line: "arete", error_streak: 0, last_ok: "2026-11-28T13:55:00Z", note: "ok" },
+              { id: "jira", kind: "jira", line: "trailhead", error_streak: 0, last_ok: "2026-11-28T13:50:00Z", note: "ok" },
+              { id: "asana", kind: "asana", line: "protolearn", error_streak: 3, why: "ASANA_TOKEN missing", note: "401 since 13:12", polled: "2026-11-28T13:59:00Z" },
+              { id: "slack", kind: "slack", line: "arete", error_streak: 0, last_ok: "2026-11-28T13:58:00Z", note: "ok" },
+              { id: "email", kind: "email", line: "research", error_streak: 0, last_ok: "2026-11-28T13:45:00Z", note: "ok" },
+              { id: "calendar", kind: "calendar", line: "workshop", error_streak: 0, last_ok: "2026-11-28T13:40:00Z", note: "ok" },
+              { id: "linear", kind: "linear", line: "bugbash", error_streak: 0, last_ok: "2026-11-28T13:52:00Z", note: "ok" },
+              { id: "sentry", kind: "sentry", line: "repair", error_streak: 0, last_ok: "2026-11-28T13:57:00Z", note: "ok" },
+            ];
+            const devices = [
+              { id: "mac-studio", kind: "local", status: "ok", spec: "M2 Ultra 128G", leases: ["L-1"] },
+              { id: "vm-a", kind: "proxmox", status: "ok", spec: "8c 32G", leases: [] },
+              { id: "vm-b", kind: "proxmox", status: "fault", spec: "8c 32G", note: "unreachable", leases: [] },
+              { id: "vm-c", kind: "proxmox", status: "ok", spec: "8c 32G", leases: ["L-2"] },
+              { id: "vm-d", kind: "ssh", status: "ok", spec: "4c 16G", leases: [] },
+              { id: "vm-e", kind: "exe", status: "ok", spec: "4c 16G", leases: [] },
+            ];
+            const inboxItems = [
+              { id: "TR-101", priority: 1, state: "open", line: "arete", run_id: "pip-20261128-130000-0001", title: "T-109 needs approval", raised: "2026-11-28T13:15:00Z" },
+              { id: "TR-102", priority: 1, state: "open", line: "protolearn", title: "ASANA_TOKEN missing", raised: "2026-11-28T13:12:00Z" },
+              { id: "TR-103", priority: 2, state: "open", line: "arete", title: "Confirm API naming", raised: "2026-11-28T13:25:00Z" },
+            ];
+            const runs = [
+              { id: "pip-20261128-090000-0000", line: "arete", repo: "arete", kind: "pipeline", adw: "feature", status: "done", started: "2026-11-28T09:00:00Z", finished: "2026-11-28T09:40:00Z", cost_usd: 12.0, task: "T-101" },
+              { id: "pip-20261128-130000-0001", line: "arete", repo: "arete", kind: "pipeline", adw: "feature", status: "running", started: "2026-11-28T13:00:00Z", finished: null, cost_usd: 18.0, task: "T-109", node: "implement" },
+              { id: "pip-20261128-131000-0002", line: "arete", repo: "arete", kind: "pipeline", adw: "feature", status: "running", started: "2026-11-28T13:10:00Z", finished: null, cost_usd: 12.0, task: "T-110", node: "plan" },
+              { id: "pip-20261128-120000-0003", line: "repair", repo: "repair", kind: "pipeline", adw: "repair", status: "failed", started: "2026-11-28T12:00:00Z", finished: "2026-11-28T12:12:00Z", cost_usd: 4.0, task: "T-202", summary: "verify failed" },
+            ];
+            const stepsByRun = {
+              "pip-20261128-130000-0001": [
+                { id: 1, node: "prepare", name: "prepare", try: 1, status: "done", seconds: 60, band: [30, 120] },
+                { id: 2, node: "plan", name: "plan", try: 1, status: "done", seconds: 180, band: [120, 300] },
+                { id: 3, node: "implement", name: "implement", try: 1, status: "running", seconds: 900, queued_at: "2026-11-28T13:45:00Z", band: [300, 1200] },
+              ],
+            };
+            const tasks = Array.from({ length: 16 }, (_, i) => ({
+              id: `T-${100 + i}`,
+              line: i < 4 ? "arete" : "trailhead",
+              repo: i < 4 ? "arete" : "trailhead",
+              title: `Task ${100 + i}`,
+              state: i === 0 ? "running" : "done",
+              owner: "agent",
+              updated: `2026-11-28T13:${String(10 + i).padStart(2, "0")}:00Z`,
+            }));
+            const series = {
+              days: 14,
+              dates: days,
+              lines: Object.fromEntries(lines.map((l, idx) => [l.id, {
+                counts: days.map((_, d) => (idx === 1 ? 3 : 1) + (d % 3)),
+                band: { p10: 1, median: 3, p90: 5 },
+              }])),
+            };
+
+            const fetches = [];
+            const patches = [];
+            globalThis.fetch = async (url, options = {}) => {
+              const u = new URL(url, "http://dashboard.test");
+              const path = u.pathname;
+              const method = options.method || "GET";
+              fetches.push({ method, path });
+              if (method === "PATCH" && path.startsWith("/api/v1/lines/")) {
+                const lid = decodeURIComponent(path.slice("/api/v1/lines/".length));
+                const body = JSON.parse(options.body);
+                patches.push({ lid, body });
+                const target = lines.find((l) => l.id === lid);
+                assert.equal(body.base_version, target.version);
+                target.paused = Boolean(body.paused);
+                target.paused_why = body.paused_why ?? "";
+                target.version += 1;
+                return Response.json({ seq: "1.50", data: { ...target }, ver: target.version, subject: `line:${lid}` });
+              }
+              if (path === "/api/v1/screens/floor") {
+                return Response.json({
+                  seq: "1.10",
+                  now: "2026-11-28T14:00:00Z",
+                  zone: "REACTIVE",
+                  handledWithoutYouPct: 74,
+                  andon: { count: 10, high: 3, med: 7, low: 3, standing: 13, limit: 10, aim: 5, zone: "REACTIVE", why: "13 standing, limit 10" },
+                  lines,
+                  live: runs.filter((r) => r.status === "running"),
+                  series,
+                });
+              }
+              if (path === "/api/v1/lines") return Response.json({ seq: "1.10", lines });
+              if (path === "/api/v1/sources") return Response.json({ seq: "1.10", sources });
+              if (path === "/api/v1/devices") return Response.json({ seq: "1.10", devices });
+              if (path === "/api/v1/inbox") return Response.json({ seq: "1.10", items: inboxItems });
+              if (path === "/api/v1/runs") return Response.json({ seq: "1.10", runs });
+              if (path.startsWith("/api/v1/runs/") && path.endsWith("/steps")) {
+                const rid = decodeURIComponent(path.slice("/api/v1/runs/".length, -"/steps".length));
+                return Response.json({ seq: "1.10", steps: stepsByRun[rid] ?? [] });
+              }
+              if (path === "/api/v1/insights/cost") return Response.json({ seq: "1.10", cost_usd: 42 });
+              if (path === "/api/v1/screens/insights") return Response.json({ seq: "1.10", budgetDailyUsd: 120, handledWithoutYouPct: 74 });
+              if (path === "/api/v1/tasks") return Response.json({ seq: "1.10", tasks });
+              if (path === "/api/v1/screen") {
+                return Response.json({
+                  seq: "1.10",
+                  sidebar: { running: 5, needs_you: 10, health: "ok", serve: { at: "2026-11-28T14:00:00Z", age_seconds: 2, alive: true } },
+                  asks: { asks: [] },
+                  view: { live: { rows: { slots: 5, max_parallel: 8, runs: [] } } },
+                }, { headers: { "Arete-Seq": "1.10" } });
+              }
+              return Response.json({ error: "not found" }, { status: 404 });
+            };
+
+            const uiLive = await import("./arete/web/ui-live.js");
+            const topbar = await import("./arete/web/ui-topbar.js");
+            const floor = await import("./arete/web/ui-floor.js");
+            const chartMod = await import("./arete/web/ui-floor-chart.js");
+            const timelineMod = await import("./arete/web/ui-floor-timeline.js");
+            const undoMod = await import("./arete/web/ui-undo.js");
+            const paletteMod = await import("./arete/web/ui-palette.js");
+
+            function textOf(node) {
+              if (node == null || typeof node === "boolean") return "";
+              if (typeof node === "string" || typeof node === "number") return String(node);
+              if (Array.isArray(node)) return node.map(textOf).join("");
+              if (typeof node.type === "function") {
+                if (node.type.prototype?.render) {
+                  const inst = new node.type(node.props);
+                  inst.props = node.props;
+                  return textOf(inst.render(node.props, inst.state || {}));
+                }
+                return textOf(node.type(node.props));
+              }
+              return textOf(node.props?.children);
+            }
+            function* walk(node) {
+              if (Array.isArray(node)) { for (const c of node) yield* walk(c); }
+              else if (node && typeof node === "object") {
+                if (typeof node.type === "function" && !node.type.prototype?.render) {
+                  yield* walk(node.type(node.props));
+                } else if (typeof node.type === "function" && node.type.prototype?.render) {
+                  const inst = new node.type(node.props);
+                  inst.props = node.props;
+                  yield* walk(inst.render(node.props, inst.state || {}));
+                } else {
+                  yield node;
+                  yield* walk(node.props?.children);
+                }
+              }
+            }
+
+            const feed = uiLive.live("floor");
+            const unsub = floor.connectFloor();
+            await floor.loadFloor();
+            await floor.loadLineSteps("arete");
+            for (let i = 0; i < 50 && !streams.length; i++) await delay(1);
+            assert.equal(streams.length, 1);
+            streams[0].open();
+
+            const snap = { slots: 5, capacity: 8 };
+            const renderQueue = (nowMs = NOW) => {
+              const q = new floor.FloorQueue();
+              q.props = { snapshot: snap, now: nowMs };
+              return q.render(q.props);
+            };
+            const renderFocus = (nowMs = NOW) => {
+              const f = new floor.FloorFocus();
+              f.props = { snapshot: snap, now: nowMs };
+              return f.render(f.props);
+            };
+
+            const qNodes = [...walk(renderQueue())];
+            const qText = textOf(renderQueue());
+            assert.ok(qText.includes("10"));
+            assert.ok(qText.includes("3 high · 7 med"));
+            assert.ok(qText.includes("3 low, apart"));
+            assert.ok(qText.includes("of 8 slots"));
+            assert.ok(qText.includes("REACTIVE"));
+            assert.ok(qText.includes("$42"));
+            assert.ok(qText.includes("of $120"));
+            assert.ok(qText.includes("74% without you"));
+            assert.ok(qText.includes("8 lines"));
+
+            const rowEls = qNodes.filter((n) => n.props?.["data-row"] === "");
+            assert.equal(rowEls.length, 8);
+            assert.equal(rowEls[0].props["data-item"], "arete");
+            assert.equal(rowEls[0].props["data-status"], "needs-you");
+            assert.equal(rowEls[1].props["data-item"], "protolearn");
+            assert.equal(rowEls[2].props["data-item"], "repair");
+            assert.equal(rowEls[2].props["data-status"], "fault");
+            assert.equal(rowEls.at(-1).props["data-item"], "workshop");
+            assert.equal(rowEls.at(-1).props["data-status"], "idle");
+
+            const sparkSvgs = qNodes.filter((n) => n.type === "svg" && String(n.props?.class || "").includes("floor-spark"));
+            assert.equal(sparkSvgs.length, 8);
+            assert.equal(sparkSvgs[0].props.width, 64);
+            assert.equal(sparkSvgs[0].props.height, 22);
+
+            const srcRows = qNodes.filter((n) => n.props?.["data-source"]);
+            assert.equal(srcRows.length, 8);
+            assert.equal(srcRows[0].props["data-source"], "asana");
+            assert.equal(srcRows[0].props["data-degraded"], "true");
+            assert.equal(srcRows[0].props.href, "#intake/asana");
+            assert.ok(qText.includes("1 degraded"));
+
+            const devRows = qNodes.filter((n) => n.props?.["data-device"]);
+            assert.equal(devRows.length, 6);
+            assert.equal(devRows[0].props["data-device"], "vm-b");
+            assert.equal(devRows[0].props["data-up"], "false");
+            assert.equal(devRows[0].props.href, "#settings/devices");
+            assert.ok(qText.includes("5 up · 1 stopped"));
+
+            const leftEvs = qNodes.filter((n) => n.props?.class === "floor-ev");
+            assert.equal(leftEvs.length, 14);
+
+            floor.toggleFloorFilter("fault");
+            assert.equal(floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows.length, 2);
+            floor.toggleFloorFilter("fault");
+
+            floor.setFloorSort("name");
+            assert.equal(floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows[0].id, "arete");
+            floor.setFloorSort("status");
+
+            topbar.selectLine("arete");
+            const fNodes = [...walk(renderFocus())];
+            const fText = textOf(renderFocus());
+            assert.ok(fText.includes("TR-101"));
+            assert.ok(fText.includes("T-109 needs approval"));
+            assert.ok(fText.includes("implement 3 of 4"));
+            assert.ok(fText.includes("✓ NORMAL"));
+            assert.ok(fText.includes("● 1 running"));
+            assert.ok(fText.includes("✓ 1 done"));
+            assert.ok(fText.includes("◆ 1 waited on you"));
+            topbar.selectLine("repair");
+            const repairText = textOf(renderFocus());
+            assert.ok(repairText.includes("▲ 1 fault"));
+            assert.ok(repairText.includes("▲ fault 12m"));
+            topbar.selectLine("arete");
+            const adwLink = fNodes.find((n) => n.type === "a" && n.props?.href === "#adws/feature");
+            assert.ok(adwLink);
+            const mcRow = fNodes.find((n) => n.props?.["data-run"] === "pip-20261128-130000-0001" && n.type === "a");
+            assert.equal(mcRow.props.href, "#run/pip-20261128-130000-0001");
+            const detailActs = fNodes.filter((n) => String(n.props?.class || "").includes("floor-act-item"));
+            assert.equal(detailActs.length, 3);
+
+            const barBefore = fNodes.find((n) => n.type === "rect" && n.props?.class === "m-run");
+            const fNodesLater = [...walk(renderFocus(NOW + 30 * 60000))];
+            const barAfter = fNodesLater.find((n) => n.type === "rect" && n.props?.class === "m-run");
+            assert.ok(Number(barAfter.props.width) > Number(barBefore.props.width));
+
+            const okHold = await floor.holdOrResumeLine(floor.floorState.value.lines.find((l) => l.id === "arete"));
+            assert.equal(okHold, true);
+            assert.equal(patches.at(-1).lid, "arete");
+            assert.equal(patches.at(-1).body.paused, 1);
+            assert.equal(patches.at(-1).body.paused_why, "held from the dashboard");
+            assert.ok(textOf(renderFocus()).includes("Resume line"));
+            assert.ok(textOf(renderQueue()).includes("HELD"));
+
+            await undoMod.undo();
+            assert.equal(patches.at(-1).lid, "arete");
+            assert.equal(patches.at(-1).body.paused, 0);
+            assert.ok(textOf(renderFocus()).includes("Hold line"));
+
+            const qInst = new floor.FloorQueue();
+            qInst.registerCommands();
+            paletteMod.openPalette();
+            paletteMod.queryPalette("Floor as timeline");
+            assert.equal(paletteMod.palette.value.matches[0].title, "Floor as timeline");
+            paletteMod.runPalette(0);
+            assert.equal(floor.floorLayout.value, "timeline");
+            const tlNodes = [...walk(renderQueue())];
+            assert.ok(tlNodes.some((n) => n.props?.["data-display"] === "timeline"));
+            assert.ok(timelineMod.laneHeight(2) === 30);
+            assert.ok(timelineMod.laneHeight(5) === 42);
+            const areteLaneSvg = tlNodes.find((n) => n.type === "svg" && String(n.props?.["aria-label"] || "").startsWith("arete 24 hour timeline"));
+            assert.ok(areteLaneSvg);
+            const areteBars = [...walk(areteLaneSvg)].filter((n) => n.type === "rect" && ["m-run", "m2", "mny", "mf"].includes(n.props?.class));
+            assert.equal(areteBars.length, 3);
+            qInst.unregisterPalette();
+
+            const fetchesBeforeEvents = fetches.length;
+            const workshopIdxBefore = floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows.findIndex((r) => r.id === "workshop");
+            assert.equal(workshopIdxBefore, 7);
+
+            streams[0].send({
+              id: "1.11",
+              kind: "run.started",
+              subject: "run:pip-20261128-140000-0099",
+              at: "2026-11-28T14:00:00Z",
+              data: { id: "pip-20261128-140000-0099", line: "workshop", repo: "workshop", status: "running", started: "2026-11-28T14:00:00Z", cost_usd: 8.0, node: "plan", task: "T-999" },
+            });
+            streams[0].send({
+              id: "1.12",
+              kind: "step.started",
+              subject: "step:pip-20261128-140000-0099/implement/1",
+              at: "2026-11-28T14:01:00Z",
+              data: { run: "pip-20261128-140000-0099", step: "implement", node: "implement", try: 1, status: "running" },
+            });
+            streams[0].send({
+              id: "1.13",
+              kind: "inbox.raised",
+              subject: "inbox:TR-200",
+              at: "2026-11-28T14:02:00Z",
+              data: { id: "TR-200", priority: 1, state: "open", line: "workshop", run_id: "pip-20261128-140000-0099", title: "Need owner input on workshop" },
+            });
+            streams[0].send({
+              id: "1.14",
+              kind: "source.failed",
+              subject: "source:github",
+              at: "2026-11-28T14:02:10Z",
+              data: { source: "github", error: "503 unavailable", error_streak: 2 },
+            });
+            streams[0].send({
+              id: "1.15",
+              kind: "device.changed",
+              subject: "device:mac-studio",
+              at: "2026-11-28T14:02:20Z",
+              data: { id: "mac-studio", status: "fault", note: "stopped by test" },
+            });
+
+            assert.equal(fetches.length, fetchesBeforeEvents, "no timer fetch during live SSE updates");
+            assert.equal(floor.floorState.value.andon.count, 11);
+            assert.equal(floor.floorState.value.andon.high, 4);
+            assert.equal(floor.floorState.value.spendToday, 50);
+
+            const rowsAfterEvent = floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows;
+            const workshopIdxAfter = rowsAfterEvent.findIndex((r) => r.id === "workshop");
+            assert.equal(workshopIdxAfter, workshopIdxBefore, "turning needs-you must not move row under cursor");
+            assert.equal(rowsAfterEvent[workshopIdxAfter].status, "needs-you");
+            assert.equal(rowsAfterEvent[workshopIdxAfter].running, 1);
+            assert.equal(rowsAfterEvent[workshopIdxAfter].waiting, 1);
+            assert.equal(rowsAfterEvent[workshopIdxAfter].question, "Need owner input on workshop");
+            assert.equal(rowsAfterEvent[workshopIdxAfter].stations.find((s) => s.name === "implement").state, "running");
+
+            const afterTimelineText = textOf(renderQueue(NOW + 120000));
+            assert.ok(afterTimelineText.includes("● 6 of 8 slots") || afterTimelineText.includes("6 of 8 slots"));
+            assert.ok(afterTimelineText.includes("$50"));
+            assert.ok(afterTimelineText.includes("2 degraded"));
+            assert.ok(afterTimelineText.includes("4 up · 2 stopped"));
+
+            floor.resortFloorLines();
+            const rowsResorted = floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows;
+            assert.ok(rowsResorted.findIndex((r) => r.id === "workshop") < 3, "explicit resort moves needs-you line to top group");
+
+            unsub();
+            uiLive.stop();
+        """], capture_output=True, text=True, timeout=12, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class TaskScreenAndActivityTests(unittest.TestCase):
+    def test_task_and_activity_assets_served_routes_and_csp_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        task_js = (web / "ui-task.js").read_text(encoding="utf-8")
+        task_css = (web / "ui-task.css").read_text(encoding="utf-8")
+        activity_js = (web / "ui-task-activity.js").read_text(encoding="utf-8")
+        ui_html = (web / "ui.html").read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        for name in ("ui-task.js", "ui-task.css", "ui-task-activity.js"):
+            self.assertIn(f"/{name}", served)
+            self.assertEqual(served[f"/{name}"][0], (web / name).read_bytes())
+        self.assertIn("/api/v1/screens/task", task_js)
+        self.assertIn("ui-run-waterfall.js", task_js)
+        self.assertIn("/api/v1/tasks", activity_js)
+        self.assertIn("comments", activity_js)
+        self.assertIn("@media (width < 1400px)", task_css)
+        self.assertIn("/ui-task.css", ui_html)
+        self.assertIn("/ui-task.js", ui_html)
+        self.assertIn("/ui-task-activity.js", ui_html)
+        for text in (task_js, task_css, activity_js):
+            for forbidden in ("style=", "innerHTML", "insertAdjacentHTML", "outerHTML", "dangerouslySetInnerHTML", "javascript:"):
+                self.assertNotIn(forbidden, text)
+
+    def test_task_screen_tabs_waitbox_properties_keys_and_slots(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import { task as taskRoutes, taskActivity } from "./arete/web/ui-data.js";
+            import {
+              TaskFocus,
+              buildTaskProperties,
+              copyTaskId,
+              cycleTaskTab,
+              externalShort,
+              filterAndSortSiblings,
+              getTaskTab,
+              navigateBackToBoard,
+              openTaskExternalLink,
+              registerTaskOutboxApprover,
+              registerTaskTab,
+              resolveDefaultTaskId,
+              setTaskTab,
+              syncWord,
+              taskScreenState,
+              taskUiState,
+            } from "./arete/web/ui-task.js";
+            import "./arete/web/ui-task-activity.js";
+            import { boardUiState } from "./arete/web/ui-board.js";
+            import { notice } from "./arete/web/ui-notice.js";
+
+            function textOf(node) {
+              if (node == null || typeof node === "boolean") return "";
+              if (typeof node === "string" || typeof node === "number") return String(node);
+              if (Array.isArray(node)) return node.map(textOf).join("");
+              return textOf(node.props?.children);
+            }
+            function* walk(node) {
+              if (Array.isArray(node)) { for (const c of node) yield* walk(c); }
+              else if (node && typeof node === "object") { yield node; yield* walk(node.props?.children); }
+            }
+
+            const tr = taskRoutes("T-142");
+            assert.equal(tr.screen, "/api/v1/screens/task?task=T-142");
+            assert.equal(tr.siblings("arete"), "/api/v1/tasks?project=arete");
+            assert.equal(tr.runs("T-142"), "/api/v1/runs?task=T-142");
+            assert.equal(tr.intake("IN-401"), "/api/v1/intake/IN-401");
+            assert.equal(tr.outbox("T-142"), "/api/v1/outbox?task=T-142");
+            const ar = taskActivity("T-142");
+            assert.equal(ar.history, "/api/v1/tasks/T-142/history");
+            assert.equal(ar.events, "/api/v1/events?task=T-142");
+            assert.equal(ar.comments, "/api/v1/tasks/T-142/comments");
+
+            const sibs = [
+              { id: "T-100", project: "arete", repo: "arete", title: "Ready task", state: "ready", priority: 2, owner: "agent build", updated: "2026-11-27T10:00:00Z", needs_you: 0 },
+              { id: "T-142", project: "arete", repo: "arete", title: "Live task", state: "running", priority: 1, owner: "u:justin", updated: "2026-11-27T12:00:00Z", needs_you: 1, needs_you_ids: ["TR-1"], primary_ref: { system: "jira", key: "CAMP-42", ext_state: "In Progress", sync: "ahead", fetched_at: "2026-11-27T15:38:00Z", url: "https://example.test/CAMP-42", facts: { labels: ["API", "UI"] } } },
+              { id: "T-200", project: "other", repo: "other", title: "Other project", state: "ready", priority: 1, owner: "u:justin", updated: "2026-11-27T11:00:00Z", needs_you: 0 },
+            ];
+            assert.equal(resolveDefaultTaskId(sibs), "T-142");
+            assert.equal(resolveDefaultTaskId([sibs[0], sibs[2]]), "T-100");
+            assert.deepEqual(filterAndSortSiblings(sibs, sibs[1], {}).scoped.map((t) => t.id), ["T-100", "T-142"]);
+            assert.deepEqual(filterAndSortSiblings(sibs, sibs[1], { filters: ["mine"] }).filtered.map((t) => t.id), ["T-142"]);
+            assert.deepEqual(filterAndSortSiblings(sibs, sibs[1], { filters: ["ny"] }).filtered.map((t) => t.id), ["T-142"]);
+            assert.deepEqual(filterAndSortSiblings(sibs, sibs[1], { query: "Ready" }).filtered.map((t) => t.id), ["T-100"]);
+            assert.equal(externalShort(sibs[1]), "Jira CAMP-42 In Progress");
+            assert.equal(syncWord(sibs[1], [{ id: "OB-301", state: "draft" }]), "↑1 local ahead");
+
+            const liveRun = { id: "pip-20261127-a3f1", status: "running", step: "implement", model: "claude-sonnet", cost_usd: 1.05, started: "2026-11-27T15:00:00Z" };
+            const draft = { id: "OB-301", state: "draft", kind: "reply", object: "#arete-dev", summary: "Draft reply" };
+            const props = buildTaskProperties(sibs[1], [liveRun], [draft], {
+              activeRunDetail: { run: liveRun, steps: [{ node: "implement", status: "running", model: "claude-sonnet-5-5" }] },
+              buildModel: "claude-opus",
+              daySpend: 41.8,
+              dayBudget: 120,
+            });
+            assert.equal(props.model, "claude-sonnet-5-5");
+            assert.equal(props.modelSub, "implement · run a3f1");
+            assert.equal(props.runCost, 1.05);
+            assert.equal(props.daySpend, 41.8);
+            assert.equal(props.dayBudget, 120);
+            assert.deepEqual(props.labels, ["API", "UI"]);
+            const fallbackProps = buildTaskProperties(sibs[0], [], [], { buildModel: "claude-opus" });
+            assert.equal(fallbackProps.model, "claude-opus");
+            assert.equal(fallbackProps.hasRun, false);
+
+            taskScreenState.value = {
+              id: "T-142",
+              task: { ...sibs[1], body: "Serve turns via `GET /api/v1/runs`\\n- stream live", estimate: "M · 420 lines", intake: ["IN-401"], created: "2026-11-26T10:00:00Z" },
+              sources: [],
+              runs: [liveRun],
+              children: [],
+              comments: [{ id: 1, author: "owner", body: "First note", ts: "2026-11-27T15:00:00Z", version: 1 }],
+              outbox: [draft],
+              intake: {
+                item: { id: "IN-401", author: "Owen Hale", source: "#arete-dev", received: "2026-11-26T14:03:00Z", raw: "watch what the agent is doing turn by turn" },
+                candidates: [{ n: 1, task_id: "T-142", title: "Turn stream", quote_start: 0, quote_end: 42, fields: { project: "arete", priority: "P2" } }],
+              },
+              activeRunDetail: { run: liveRun, steps: [{ node: "implement", status: "running", model: "claude-sonnet-5-5" }] },
+              loaded: true,
+              error: null,
+            };
+            taskUiState.value = { ...taskUiState.peek(), tab: "overview", buildModel: "claude-opus", daySpend: 41.8, dayBudget: 120 };
+
+            const focus = new TaskFocus();
+            const tree = focus.render({ route: { screen: "task", path: ["T-142"] }, now: Date.parse("2026-11-27T15:10:00Z") });
+            const rendered = textOf(tree);
+            assert.ok(rendered.includes("◆ 1 WAITS ON YOU"));
+            assert.ok(rendered.includes("OB-301 reply to #arete-dev"));
+            assert.ok(rendered.includes("Approve and send"));
+            assert.ok(rendered.includes("watch what the agent is doing turn by turn"));
+            assert.ok(rendered.includes("Extracted fields"));
+            assert.ok(rendered.includes("claude-sonnet-5-5"));
+            assert.ok(rendered.includes("$1.05 this run"));
+            assert.ok(rendered.includes("day $41.80 of $120.00"));
+            assert.ok(rendered.includes("M · 420 lines"));
+
+            const approveBtn = [...walk(tree)].find((n) => n.type === "button" && textOf(n).includes("Approve and send"));
+            assert.ok(approveBtn);
+            approveBtn.props.onClick();
+            assert.equal(taskUiState.value.tab, "outbox");
+            const outboxTree = focus.render({ route: { screen: "task", path: ["T-142"] }, now: Date.parse("2026-11-27T15:10:00Z") });
+            assert.ok(!textOf(outboxTree).includes("WAITS ON YOU"));
+
+            let approvedItem = null;
+            registerTaskOutboxApprover((item) => { approvedItem = item.id; });
+            setTaskTab("overview");
+            const tree2 = focus.render({ route: { screen: "task", path: ["T-142"] }, now: Date.parse("2026-11-27T15:10:00Z") });
+            const approveBtn2 = [...walk(tree2)].find((n) => n.type === "button" && textOf(n).includes("Approve and send"));
+            approveBtn2.props.onClick();
+            assert.equal(approvedItem, "OB-301");
+            registerTaskOutboxApprover(null);
+
+            setTaskTab("overview");
+            cycleTaskTab(1);
+            assert.equal(taskUiState.value.tab, "activity");
+            cycleTaskTab(1);
+            assert.equal(taskUiState.value.tab, "runs");
+            cycleTaskTab(-1);
+            assert.equal(taskUiState.value.tab, "activity");
+            assert.ok(getTaskTab("activity"));
+            registerTaskTab("runs", { render: () => "CUSTOM-RUNS-SLOT", count: () => 7 });
+            setTaskTab("runs");
+            assert.ok(textOf(focus.render({ route: { screen: "task", path: ["T-142"] }, now: 0 })).includes("CUSTOM-RUNS-SLOT"));
+
+            taskScreenState.value = { ...taskScreenState.peek(), task: { ...sibs[0], body: "" }, runs: [], outbox: [], intake: null };
+            setTaskTab("overview");
+            const emptyBodyText = textOf(focus.render({ route: { screen: "task", path: ["T-100"] }, now: 0 }));
+            assert.ok(emptyBodyText.includes("No description; the source below is the spec."));
+
+            let opened = null;
+            globalThis.open = (url, target, features) => { opened = { url, target, features }; };
+            assert.equal(openTaskExternalLink(sibs[1], [], null), true);
+            assert.deepEqual(opened, { url: "https://example.test/CAMP-42", target: "_blank", features: "noopener,noreferrer" });
+
+            globalThis.location = { origin: "http://dashboard.test", pathname: "/ui.html", hash: "#task/T-142" };
+            copyTaskId(sibs[1]);
+            assert.equal(notice.value, "Copied T-142");
+
+            const backHash = navigateBackToBoard(sibs[1]);
+            assert.equal(backHash, "#board/arete");
+            assert.equal(location.hash, "#board/arete");
+            assert.equal(boardUiState.value.selectedByBoard.arete, "T-142");
+        """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_task_activity_timeline_expand_drafts_and_note_post(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import {
+              SOURCE_REPLY_NOTICE,
+              TaskActivityTab,
+              activityState,
+              buildActivityRows,
+              postActivityNote,
+              setActivityDraft,
+              toggleActivityRow,
+            } from "./arete/web/ui-task-activity.js";
+            import { setTaskTab, taskUiState } from "./arete/web/ui-task.js";
+
+            function textOf(node) {
+              if (node == null || typeof node === "boolean") return "";
+              if (typeof node === "string" || typeof node === "number") return String(node);
+              if (Array.isArray(node)) return node.map(textOf).join("");
+              return textOf(node.props?.children);
+            }
+            function* walk(node) {
+              if (Array.isArray(node)) { for (const c of node) yield* walk(c); }
+              else if (node && typeof node === "object") { yield node; yield* walk(node.props?.children); }
+            }
+
+            const rows = buildActivityRows({
+              comments: [
+                { id: 1, author: "owner", body: "Human note", ts: "2026-11-27T15:35:00Z" },
+                { id: 2, author: "agent:plan", body: "Plan summary\\nLine 2 detail", ts: "2026-11-27T13:20:00Z" },
+              ],
+              runs: [
+                { id: "pip-1", status: "running", started: "2026-11-27T14:00:00Z", device: "macbook" },
+              ],
+              events: [
+                { id: "1.1", seq: 1, kind: "task.created", actor: "u:justin", at: "2026-11-27T12:00:00Z", data: { title: "Demo" } },
+                { id: "1.2", seq: 2, kind: "comment.changed", actor: "owner", at: "2026-11-27T15:35:00Z", data: { body: "Human note" } },
+              ],
+              outbox: [
+                { id: "OB-301", state: "draft", kind: "reply", object: "#arete-dev", drafted_by: "agent:triage", plain_summary: "Reply preview", created: "2026-11-27T15:01:00Z" },
+              ],
+              optimistic: [
+                { id: "opt:1", author: "owner", body: "Human note", at: "2026-11-27T15:35:01Z" },
+              ],
+            });
+            assert.equal(rows.length, 5);
+            assert.equal(rows[0].text, "Human note");
+            assert.equal(rows[0].glyph, "●");
+            assert.equal(rows[1].kind, "drafted");
+            assert.equal(rows[1].outboxId, "OB-301");
+            assert.equal(rows[2].kind, "run-started");
+            assert.equal(rows[2].expandable, true);
+            assert.equal(rows[3].isAgent, true);
+            assert.equal(rows[3].expandable, true);
+            assert.equal(rows[3].glyph, "◇");
+
+            assert.equal(toggleActivityRow(rows[3]), true);
+            assert.equal(activityState.value.expanded[rows[3].id], true);
+            assert.equal(toggleActivityRow(rows[3]), false);
+            assert.equal(activityState.value.expanded[rows[3].id], false);
+
+            setTaskTab("activity");
+            toggleActivityRow(rows[1]);
+            assert.equal(taskUiState.value.tab, "outbox");
+
+            setActivityDraft("T-142", "draft one");
+            setActivityDraft("T-143", "draft two");
+            assert.equal(activityState.value.drafts["T-142"], "draft one");
+            assert.equal(activityState.value.drafts["T-143"], "draft two");
+
+            const fetched = [];
+            globalThis.fetch = async (url, opts = {}) => {
+              fetched.push({ url, method: opts.method || "GET", headers: opts.headers, body: opts.body });
+              if (url === "/api/v1/runs/pip-1") {
+                return Response.json({ run: { id: "pip-1", status: "running", cost_usd: 0.43 }, steps: [{ node: "implement", try: 1, status: "running" }] });
+              }
+              if (url === "/api/v1/runs/pip-1/steps/implement/1/turns") {
+                return Response.json({ turns: [{ n: 1, tool: "read_file", summary: "Read file" }] });
+              }
+              if (url === "/api/v1/tasks/T-142/comments" && opts.method === "POST") {
+                return Response.json({ seq: "1.9", task: { id: "T-142" } });
+              }
+              if (url === "/api/v1/tasks/T-142/history") {
+                return Response.json({
+                  seq: "1.9",
+                  comments: [{ id: 10, author: "owner", body: "Posted note", ts: "2026-11-27T16:00:00Z" }],
+                  runs: [],
+                  events: [],
+                });
+              }
+              return Response.json({}, { status: 404 });
+            };
+
+            activityState.value = { ...activityState.peek(), id: "T-142", comments: [], runs: [], events: [], optimistic: [], loaded: true };
+            toggleActivityRow(rows[2]);
+            await new Promise((r) => setTimeout(r, 20));
+            assert.equal(activityState.value.runTurns["pip-1"].turns.length, 1);
+
+            const res = await postActivityNote("T-142", "Posted note");
+            assert.ok(res);
+            const postCall = fetched.find((f) => f.url === "/api/v1/tasks/T-142/comments");
+            assert.equal(postCall.method, "POST");
+            const postHeaders = new Headers(postCall.headers);
+            assert.equal(postHeaders.get("X-Arete"), "1");
+            assert.match(postHeaders.get("Idempotency-Key"), /^[0-9a-f]{32}$/);
+            assert.deepEqual(JSON.parse(postCall.body), { body: "Posted note" });
+            assert.equal(activityState.value.drafts["T-142"], "");
+            assert.equal(activityState.value.optimistic.length, 0);
+            assert.equal(activityState.value.comments.length, 1);
+
+            const tab = new TaskActivityTab();
+            const vnode = tab.render({ ctx: { id: "T-142", outbox: [], comments: activityState.value.comments, runs: [] } });
+            const txt = textOf(vnode);
+            assert.ok(txt.includes("Posted note"));
+            assert.ok(txt.includes(SOURCE_REPLY_NOTICE));
+            const replyBtn = [...walk(vnode)].find((n) => n.type === "button" && textOf(n).includes("Reply to source"));
+            assert.equal(replyBtn.props.disabled, true);
+        """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_task_screen_and_comment_idempotency_live_api(self):
+        cfg_file = paths.CONFIG_FILE
+        prev_cfg = cfg_file.read_text(encoding="utf-8") if cfg_file.exists() else None
+        repo_dir = Path(tempfile.mkdtemp(dir=paths.STATE_DIR))
+        self.addCleanup(lambda: cfg_file.write_text(prev_cfg, encoding="utf-8") if prev_cfg is not None else cfg_file.unlink(missing_ok=True))
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(
+            f'[[repo]]\nname = "demo"\npath = {json.dumps(str(repo_dir))}\ntracker = "local"\ngithub = "org/demo"\n',
+            encoding="utf-8",
+        )
+
+        db.migrate()
+        actor = principals.seed_owner("fixture@example.test")
+        auth = {"Authorization": fixture_bearer(actor), "Content-Type": "application/json"}
+        create_body = json.dumps({"repo": "demo", "title": "Task detail check", "body": "Body text"}).encode()
+        st, _, raw = VersionedApiTests.wire_exchange(
+            "POST", "/api/v1/tasks", {**auth, "Idempotency-Key": "a" * 32, "Content-Length": str(len(create_body))},
+            create_body,
+        )
+        self.assertEqual(st, 200, raw.decode())
+        tid = json.loads(raw)["task"]["id"]
+
+        note_key = "b" * 32
+        note_body = json.dumps({"body": "Keep this note once"}).encode()
+        note_headers = {**auth, "Idempotency-Key": note_key, "Content-Length": str(len(note_body))}
+        st1, _, raw1 = VersionedApiTests.wire_exchange("POST", f"/api/v1/tasks/{tid}/comments", note_headers, note_body)
+        st2, _, raw2 = VersionedApiTests.wire_exchange("POST", f"/api/v1/tasks/{tid}/comments", note_headers, note_body)
+        self.assertEqual(st1, 200, raw1.decode())
+        self.assertEqual(st2, 200, raw2.decode())
+
+        st_h, _, raw_h = VersionedApiTests.wire_exchange("GET", f"/api/v1/tasks/{tid}/history", auth, b"")
+        self.assertEqual(st_h, 200, raw_h.decode())
+        history = json.loads(raw_h)
+        matching = [c for c in history["comments"] if c["body"] == "Keep this note once"]
+        self.assertEqual(len(matching), 1)
+        self.assertTrue(matching[0]["author"] in ("owner", "u:owner") or matching[0]["author"].startswith("u:"))
+
+        st_s, _, raw_s = VersionedApiTests.wire_exchange("GET", f"/api/v1/screens/task?task={tid}", auth, b"")
+        self.assertEqual(st_s, 200, raw_s.decode())
+        screen = json.loads(raw_s)
+        self.assertEqual(screen["task"]["id"], tid)
+        self.assertEqual(len(screen["comments"]), 1)
+        self.assertEqual(screen["comments"][0]["body"], "Keep this note once")
