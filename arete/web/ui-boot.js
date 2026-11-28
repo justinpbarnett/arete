@@ -5,16 +5,24 @@ import { current, listen } from "./ui-router.js";
 import { visit } from "./ui-data.js";
 import { live, connectivity, readFault, runView, screenReads } from "./ui-live.js";
 import { applyQueue } from "./ui-run.js";
+import { promptsView, retryPrompts, syncPrompts } from "./ui-prompts.js";
 import { startKeys, marks, screenKeys, pending, sheet, mode, connection, readRetry, activatePane } from "./ui-keys.js";
 import { configurePalette, globalCommands } from "./ui-palette.js";
 import { actions, dispatch } from "./ui-actions.js";
 import { dismissMenu } from "./ui-menu.js";
 import { startHooks } from "./ui-hooks.js";
 import { feedbackCommand, startFeedback } from "./ui-feedback.js";
+import { sessionCommand } from "./ui-sessions.js";
+import { consoleCommand, consoleOpen, startConsole } from "./ui-console.js";
 import { normalizePrimary } from "./ui-list.js";
 import { pairedBrowser } from "./browser-auth.js";
 import { browserPaired } from "./ui-notice.js";
 import { initSettingsPrefs } from "./ui-settings.js";
+import { triageAndonCount } from "./ui-triage.js";
+import "./ui-triage-kinds.js";
+import "./ui-incidents.js";
+import { observeBoardSignals } from "./ui-board.js";
+import "./ui-settings-credentials.js";
 
 initSettingsPrefs();
 
@@ -40,21 +48,30 @@ function finish() {
     ms: Math.max(0, Math.min(86400000, Math.round(performance.now() - outgoing.at))) });
 }
 
-const retry = () => feed.retry();
+const retry = () => {
+  feed.retry();
+  if (route.value.screen === "prompts") retryPrompts();
+};
 
 effect(() => applyQueue(runView.value));
+effect(() => syncPrompts(route.value));
 
 effect(() => {
   const selected = route.value;
   const latest = snapshot.value;
   const runs = runView.value;
+  triageAndonCount.value;
+  observeBoardSignals();
+  const prompts = promptsView.value;
+  consoleOpen.value;
   const runFault = selected.screen === "run" && (runs.queueError || runs.detailError);
+  const promptFault = selected.screen === "prompts" && Boolean(prompts.listError || prompts.detailError);
   connection.value = connectivity(latest, now.value);
-  readRetry.value = readFault(selected.screen, latest) || runFault ? retry : null;
-  render(h(Shell, { route: selected, snapshot: latest, resources: screenReads.value, now: now.value, retry, runs }), document.getElementById("app"));
+  readRetry.value = readFault(selected.screen, latest) || runFault || promptFault ? retry : null;
+  render(h(Shell, { route: selected, snapshot: latest, resources: screenReads.value, now: now.value, retry, runs, prompts }), document.getElementById("app"));
   marks();
   normalizePrimary();
-  document.title = `arete · ${selected.screen === "board" && selected.active === "my-work" ? "Open work" : selected.screen}`;
+  document.title = `arete · ${selected.screen === "board" && selected.active === "my-work" ? "My work" : selected.screen}`;
 });
 
 listen((selected) => {
@@ -70,6 +87,8 @@ listen((selected) => {
   if (opensItem) {
     const focus = document.getElementById("pane-focus");
     if (focus) { focus.scrollTop = 0; focus.focus({ preventScroll: true }); }
+  } else if (selected.screen === "settings" && document.querySelector("#pane-focus [data-list]")) {
+    activatePane("focus");
   } else if (selected.screen !== "run") activatePane("queue");
   start(via);
   via = "hash";
@@ -101,8 +120,9 @@ configurePalette(screenKeys.map(([key, id, title, href], index) => ({ key, id, t
   pending.value = "";
   sheet.value = false;
   dismissMenu();
-}, () => { mode.value = "NORMAL"; }, [feedbackCommand]);
+}, () => { mode.value = "NORMAL"; }, [feedbackCommand, consoleCommand]);
 startFeedback();
+startConsole();
 startKeys();
-globalCommands([{ id: "run-checks", title: "Run checks now", run: () => dispatch(actions.checks) }]);
+globalCommands([{ id: "run-checks", title: "Run checks now", run: () => dispatch(actions.checks) }, sessionCommand]);
 startHooks();
