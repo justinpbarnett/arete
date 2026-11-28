@@ -9,6 +9,7 @@ export const pickerModes = {
   drop: ["Add a compatible step…", "add + wire"], wires: ["Wire to…", "wire"], create: ["Create…", "create"],
   device: ["Choose a device…", "choose"], model: ["Choose a model…", "choose"],
   runner: ["Choose a runner…", "choose"], repo: ["Choose a repository…", "choose"],
+  task: ["Choose a task…", "link"],
 };
 export const palette = signal(null);
 const snapshots = new Map();
