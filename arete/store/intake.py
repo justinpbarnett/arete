@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
+from datetime import timedelta
 
 from .. import util
 from ._rows import json_dict
@@ -13,7 +14,11 @@ from .db import INTAKE_EXPAND_SCHEMA, migration_applied, reader
 TABLES = {
     "intake_items": "kept",
     "intake_candidates": "kept",
+    "consumer_offsets": "kept",
 }
+
+MINER_CUTOVER_META_KEY = "miner_cutover"
+MINER_CONSUMER = "miner"
 
 INLINE_RAW_LIMIT = 256 * 1024
 ID_RE = re.compile(r"^IN-(\d+)$", re.IGNORECASE)
@@ -129,6 +134,70 @@ def apply_expand(conn) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS task_refs_intake ON task_refs (intake_item, intake_n)")
 
 
+def has_occurred(c) -> bool:
+    return available(c) and any(r["name"] == "occurred" for r in c.execute("PRAGMA table_info(intake_items)"))
+
+
+def has_consumer_offsets(c) -> bool:
+    return c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'consumer_offsets'"
+    ).fetchone() is not None
+
+
+def apply_files_miner_expand(conn) -> None:
+    if available(conn) and not has_occurred(conn):
+        conn.execute("ALTER TABLE intake_items ADD COLUMN occurred TEXT")
+    if available(conn):
+        conn.execute("CREATE INDEX IF NOT EXISTS intake_items_occurred ON intake_items (source, occurred)")
+        conn.execute(
+            "UPDATE intake_items SET occurred = json_extract(raw, '$.created') "
+            "WHERE kind = 'pr_comment' AND occurred IS NULL AND raw IS NOT NULL "
+            "AND json_valid(raw) AND json_extract(raw, '$.created') IS NOT NULL"
+        )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consumer_offsets (
+            consumer TEXT PRIMARY KEY,
+            through_item INTEGER NOT NULL DEFAULT 0,
+            through_event INTEGER NOT NULL DEFAULT 0,
+            version INTEGER NOT NULL DEFAULT 1,
+            updated TEXT
+        ) STRICT
+        """
+    )
+    existing_cutover = conn.execute(
+        "SELECT value FROM schema_meta WHERE key = ?", (MINER_CUTOVER_META_KEY,)
+    ).fetchone()
+    if existing_cutover is None or not existing_cutover["value"]:
+        cutover = _compute_initial_miner_cutover(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+            (MINER_CUTOVER_META_KEY, cutover),
+        )
+
+
+def _compute_initial_miner_cutover(conn) -> str:
+    row = conn.execute(
+        "SELECT MAX(mined_until) AS m FROM runs WHERE kind = 'miner' AND mined_until IS NOT NULL AND mined_until != ''"
+    ).fetchone()
+    if row is not None and row["m"]:
+        return str(row["m"])
+    row = conn.execute(
+        "SELECT started FROM runs WHERE kind = 'miner' AND status IN ('pr', 'noop') "
+        "ORDER BY started DESC LIMIT 1"
+    ).fetchone()
+    if row is not None and row["started"]:
+        return str(row["started"])
+    lookback_hours = 24.0
+    with suppress(Exception):
+        from .. import config
+
+        cfg, problem = config.load_or_problem()
+        if not problem:
+            lookback_hours = float(cfg.miner_lookback_hours)
+    return util.iso(util.now().replace(microsecond=0) - timedelta(hours=lookback_hours))
+
+
 def prepare_raw(raw_bytes: bytes) -> tuple[str | None, str | None, str]:
     """Return (raw_text, raw_blob_sha, raw_sha256). Writes blob file before SQLite tx when > 256 KB."""
     sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -181,6 +250,7 @@ def decode_item(row) -> dict:
         "refuse_reason": d.get("refuse_reason"),
         "shape": str(d.get("shape") or ""),
         "received": str(d["received"]),
+        "occurred": d.get("occurred"),
         "version": int(d.get("version") or 1),
         "candidate_count": int(d.get("candidate_count") or 0),
     }
@@ -253,6 +323,7 @@ def insert_item(
     refuse_reason: str | None = None,
     shape: str = "",
     received: str | None = None,
+    occurred: str | None = None,
 ) -> tuple[int | None, bool]:
     trust_val = trust if trust in TRUST_LEVELS else "untrusted"
     if quarantined is None:
@@ -260,35 +331,67 @@ def insert_item(
     else:
         quar_val = 1 if (trust_val == "untrusted" or bool(quarantined)) else 0
     ts = received or util.iso()
-    cur = conn.execute(
-        "INSERT OR IGNORE INTO intake_items ("
-        "source, source_version, poll_id, external_key, external_rev, kind, title, author, origin_url, "
-        "trust, quarantined, raw, raw_blob, raw_sha256, rule, rule_version, status, refuse_reason, "
-        "shape, received, version"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
-        (
-            source,
-            source_version,
-            poll_id,
-            external_key,
-            external_rev,
-            kind,
-            title,
-            author,
-            origin_url,
-            trust_val,
-            quar_val,
-            raw,
-            raw_blob,
-            raw_sha256,
-            rule,
-            rule_version,
-            status,
-            refuse_reason,
-            shape,
-            ts,
-        ),
-    )
+    if has_occurred(conn):
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO intake_items ("
+            "source, source_version, poll_id, external_key, external_rev, kind, title, author, origin_url, "
+            "trust, quarantined, raw, raw_blob, raw_sha256, rule, rule_version, status, refuse_reason, "
+            "shape, received, occurred, version"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            (
+                source,
+                source_version,
+                poll_id,
+                external_key,
+                external_rev,
+                kind,
+                title,
+                author,
+                origin_url,
+                trust_val,
+                quar_val,
+                raw,
+                raw_blob,
+                raw_sha256,
+                rule,
+                rule_version,
+                status,
+                refuse_reason,
+                shape,
+                ts,
+                occurred,
+            ),
+        )
+    else:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO intake_items ("
+            "source, source_version, poll_id, external_key, external_rev, kind, title, author, origin_url, "
+            "trust, quarantined, raw, raw_blob, raw_sha256, rule, rule_version, status, refuse_reason, "
+            "shape, received, version"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            (
+                source,
+                source_version,
+                poll_id,
+                external_key,
+                external_rev,
+                kind,
+                title,
+                author,
+                origin_url,
+                trust_val,
+                quar_val,
+                raw,
+                raw_blob,
+                raw_sha256,
+                rule,
+                rule_version,
+                status,
+                refuse_reason,
+                shape,
+                ts,
+            ),
+        )
     if cur.rowcount == 1:
         return int(cur.lastrowid), True
     existing = conn.execute(
@@ -464,3 +567,151 @@ def prune_unused_source(c, sid: str) -> int:
         "AND NOT EXISTS (SELECT 1 FROM refs r WHERE r.intake_item = 'IN-' || intake_items.id)",
         (sid,),
     ).rowcount
+
+
+def miner_cutover(connect=reader) -> str:
+    with connect() as c:
+        row = c.execute("SELECT value FROM schema_meta WHERE key = ?", (MINER_CUTOVER_META_KEY,)).fetchone()
+        return str(row["value"]) if row is not None and row["value"] else ""
+
+
+def consumer_offset(consumer: str = MINER_CONSUMER, *, connect=reader) -> dict | None:
+    with connect() as c:
+        if not has_consumer_offsets(c):
+            return None
+        row = c.execute("SELECT * FROM consumer_offsets WHERE consumer = ?", (consumer,)).fetchone()
+        if row is None:
+            return None
+        return {
+            "consumer": str(row["consumer"]),
+            "through_item": int(row["through_item"]),
+            "through_event": int(row["through_event"]),
+            "version": int(row["version"]),
+            "updated": row["updated"],
+        }
+
+
+def advance_consumer_offset(
+    c,
+    consumer: str = MINER_CONSUMER,
+    *,
+    through_item: int,
+    through_event: int,
+    expected_version: int | None,
+) -> bool:
+    if not has_consumer_offsets(c):
+        return True
+    now = util.iso()
+    if expected_version is None:
+        cur = c.execute(
+            "INSERT OR IGNORE INTO consumer_offsets (consumer, through_item, through_event, version, updated) "
+            "VALUES (?, ?, ?, 1, ?)",
+            (consumer, int(through_item), int(through_event), now),
+        )
+        return cur.rowcount == 1
+    cur = c.execute(
+        "UPDATE consumer_offsets SET through_item = ?, through_event = ?, version = version + 1, updated = ? "
+        "WHERE consumer = ? AND version = ?",
+        (int(through_item), int(through_event), now, consumer, int(expected_version)),
+    )
+    return cur.rowcount == 1
+
+
+def miner_items_range(c, *, lo_item: int, hi_item: int) -> list[dict]:
+    if not available(c) or hi_item <= lo_item:
+        return []
+    rows = c.execute(
+        "SELECT * FROM intake_items "
+        "WHERE id > ? AND id <= ? "
+        "  AND (source IN ('claude_transcripts', 'hook_events') OR kind = 'pr_comment') "
+        "ORDER BY id ASC",
+        (int(lo_item), int(hi_item)),
+    ).fetchall()
+    return [decode_item(r) for r in rows]
+
+
+def miner_items_since(c, *, since: str, hi_item: int | None = None) -> list[dict]:
+    if not available(c):
+        return []
+    col = "COALESCE(occurred, received)" if has_occurred(c) else "received"
+    if hi_item is not None:
+        rows = c.execute(
+            f"SELECT * FROM intake_items "  # noqa: S608
+            f"WHERE id <= ? AND {col} >= ? "
+            "  AND (source IN ('claude_transcripts', 'hook_events') OR kind = 'pr_comment') "
+            "ORDER BY id ASC",
+            (int(hi_item), since),
+        ).fetchall()
+    else:
+        rows = c.execute(
+            f"SELECT * FROM intake_items "  # noqa: S608
+            f"WHERE {col} >= ? "
+            "  AND (source IN ('claude_transcripts', 'hook_events') OR kind = 'pr_comment') "
+            "ORDER BY id ASC",
+            (since,),
+        ).fetchall()
+    return [decode_item(r) for r in rows]
+
+
+def _hydrate_pr_comment_row(c, item: dict) -> dict | None:
+    text = raw_text(item)
+    try:
+        parsed = json.loads(text) if text else {}
+    except ValueError:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        return None
+    pr_url = str(parsed.get("pr_url") or item.get("origin_url") or "")
+    fb_kind = str(parsed.get("kind") or "")
+    gh_id = parsed.get("gh_id")
+    row = {**parsed, "pr_url": pr_url}
+    if pr_url and fb_kind and gh_id is not None:
+        fb = c.execute(
+            "SELECT * FROM feedback WHERE pr_url = ? AND kind = ? AND gh_id = ?",
+            (pr_url, fb_kind, gh_id),
+        ).fetchone()
+        if fb is not None:
+            fb_dict = dict(fb)
+            row["status"] = fb_dict.get("status") or row.get("status")
+            row["pr_state"] = fb_dict.get("pr_state") or row.get("pr_state")
+            row["repo"] = fb_dict.get("repo") or row.get("repo")
+            row["issue"] = fb_dict.get("issue") or row.get("issue")
+            row["body"] = fb_dict.get("body") if fb_dict.get("body") is not None else row.get("body")
+            row["path"] = fb_dict.get("path") if fb_dict.get("path") is not None else row.get("path")
+            row["created"] = fb_dict.get("created") or row.get("created")
+    return row
+
+
+def pr_comment_feedback_rows(c, items: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    seen: set[tuple[str, str, object]] = set()
+    for item in items:
+        if item.get("kind") != "pr_comment":
+            continue
+        row = _hydrate_pr_comment_row(c, item)
+        if row is None:
+            continue
+        key = (str(row.get("pr_url") or ""), str(row.get("kind") or ""), row.get("gh_id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    out.sort(key=lambda r: (str(r.get("pr_url") or ""), str(r.get("created") or "")))
+    return out
+
+
+def earlier_pr_comment_rows(c, *, since: str, before: str, exclude_ids: set[int] | None = None) -> list[dict]:
+    if not available(c):
+        return []
+    col = "COALESCE(occurred, received)" if has_occurred(c) else "received"
+    rows = c.execute(
+        f"SELECT * FROM intake_items "  # noqa: S608
+        f"WHERE kind = 'pr_comment' AND {col} >= ? AND {col} < ? "
+        f"ORDER BY {col} DESC, id DESC",
+        (since, before),
+    ).fetchall()
+    excluded = exclude_ids or set()
+    items = [decode_item(r) for r in rows if int(r["id"]) not in excluded]
+    hydrated = pr_comment_feedback_rows(c, items)
+    hydrated.sort(key=lambda r: str(r.get("created") or ""), reverse=True)
+    return hydrated

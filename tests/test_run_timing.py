@@ -3,7 +3,7 @@ from datetime import timedelta
 from functools import partial
 from unittest.mock import patch
 
-from arete import pipeline, record, run_lines, run_timing, util
+from arete import record, run_lines, run_timing, util
 from arete.store import asks, orchestration, runs
 from tests.test_ticket_progress import GITHUB, REPO, ProgressFixture, admit
 
@@ -22,7 +22,6 @@ def stamp(seconds):
 class TimingFixture(ProgressFixture):
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.object(pipeline, "SKIPPED_FILE", self.root / "skipped.json"))
         self.enterContext(patch.object(record.scrub, "secrets", return_value=()))
         self.now = self.enterContext(patch.object(util, "now", return_value=ORIGIN))
 

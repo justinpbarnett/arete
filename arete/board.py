@@ -525,9 +525,11 @@ def alerts() -> dict:
 
 
 def triage_board() -> dict:
+    from .store import triage as triage_store
+
     v = triage.view(connect=foundation.reader)
-    srcs = {s.name: s for s in triage.sources(config.load_or_problem()[0])}
-    meta = util.read_json(triage.META_FILE, {})
+    srcs = triage._sources_by_key(triage.sources(config.load_or_problem()[0]))
+    meta = triage_store.board_meta(connect=foundation.reader)
     holds = meta.get("label_holds", {})
     running = loops_running()
     return {
@@ -670,7 +672,9 @@ def inbox_needs_you(running: list[dict]) -> dict:
 
 def ready_in_one_click(v: dict) -> list[dict]:
     srcs = {s.name: s for s in triage.sources(config.load_or_problem()[0])}
-    holds = util.read_json(triage.META_FILE, {}).get("label_holds", {})
+    from .store import triage as triage_store
+
+    holds = triage_store.board_meta(connect=foundation.reader).get("label_holds", {})
     ready = [triage_entry(r, v, triage.READY, srcs, holds) for r in triage.groups(v)[triage.READY] if not r.get("closed")]
     return [r for r in ready if r["send"] and not r["send"]["pick"]]
 

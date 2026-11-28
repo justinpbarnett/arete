@@ -13,7 +13,7 @@ from . import config, paths, secretstore, util
 from .refusals import Refusal
 
 LOCK = "secret-move"
-STATE = paths.STATE_DIR / "secret-move.json"
+STATE = paths.SECRET_MOVE_FILE
 REPOS = paths.CONFIG_DIR / "secrets"
 CONFIG_KEYS = {"jira": "env_file", "github_app": "private_key"}
 JIRA_FIELDS = {"JIRA_BASE_URL": "base_url", "JIRA_EMAIL": "email"}

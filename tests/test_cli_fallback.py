@@ -754,7 +754,7 @@ class ClaudeOpenRouterTests(unittest.TestCase):
         self.listing()
 
     def listing(self, cache_write=None):
-        util.write_json(self.state / routing.PRICE_FILE, {
+        util.write_json(self.state / paths.OPENROUTER_PRICES_FILE.name, {
             "fetched": util.iso(),
             "models": {self.model: {"input": 0.15, "output": 0.6, "cache_read": 0.003, "cache_write": cache_write}},
         })

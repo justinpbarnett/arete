@@ -451,8 +451,42 @@ def check_loops(cfg: config.Config) -> list[Check]:
     return out
 
 
+def check_sources(cfg: config.Config) -> list[Check]:
+    from . import sources as sources_mod
+
+    by_id = {s.id: s for s in sources_mod.load_all(cfg)}
+    out: list[Check] = []
+    for r in cfg.repos:
+        if not r.pipeline or r.tracker not in ("github", "jira"):
+            continue
+        sid = sources_mod.pipeline_source_id(r.name)
+        src = by_id.get(sid)
+        if src is not None and not src.enabled:
+            out.append(Check(f"source:{sid}", False, f"pipeline source {sid} for {r.name} is disabled", "warn"))
+    return out
+
+
 def mark_loop(name: str, ok: bool, detail: str = "") -> None:
-    loop_store.set_loop_state(name, mark_ok=int(ok), mark_detail=detail[:200], mark_at=util.iso())
+    loop_store.mark_loop(name, ok, detail)
+
+
+def _retire_legacy_json_files() -> None:
+    from .store import sources as source_store
+
+    if not paths.DB_FILE.exists():
+        return
+    try:
+        with foundation.reader() as c:
+            if not foundation.migration_applied(foundation.SOURCES_CUTOVER_SCHEMA, c):
+                return
+            if foundation.contract_blockers(c, foundation.SOURCES_CUTOVER_SCHEMA):
+                return
+        with foundation.tx() as c:
+            source_store.import_legacy_side_files(c)
+        for name in paths.LEGACY_STATE_JSON_FILES:
+            paths.legacy_state_file(name).unlink(missing_ok=True)
+    except (OSError, foundation.NoDatabase, foundation.IncompatibleSchema):
+        return
 
 
 def network_up_or_skip(loop: str, dry_run: bool) -> bool:
@@ -469,7 +503,8 @@ def network_up_or_skip(loop: str, dry_run: bool) -> bool:
 
 def run(dry_run: bool = False, force_probes: bool = False, quiet: bool = False) -> int:
     paths.ensure_dirs()
-    (paths.STATE_DIR / "loops.json").unlink(missing_ok=True)
+    if not dry_run:
+        _retire_legacy_json_files()
     if not network_up_or_skip("heartbeat", dry_run):
         return 0
     cfg = config.load()
@@ -491,6 +526,7 @@ def run(dry_run: bool = False, force_probes: bool = False, quiet: bool = False) 
         (check_backups, cfg),
         (check_legacy_accounts,),
         (check_loops, cfg),
+        (check_sources, cfg),
         (check_oncall, cfg),
         (check_workspaces,),
         (check_scratch,),

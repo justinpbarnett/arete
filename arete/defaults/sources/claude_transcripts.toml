@@ -1,0 +1,4 @@
+type = "transcript"
+connector = "file"
+trust = "untrusted"
+feeds = "miner"

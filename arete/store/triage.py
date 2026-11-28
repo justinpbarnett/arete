@@ -1,17 +1,225 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import nullcontext
 from datetime import UTC, datetime
 
 from .. import jira, util
 from ._rows import insert_sql, lists_read, lists_written
-from .db import MONEY_CONTRACT_SCHEMA, MONEY_EXPAND_SCHEMA, db, migration_applied, reader
+from .db import MONEY_CONTRACT_SCHEMA, MONEY_EXPAND_SCHEMA, db, migration_applied, reader, tx
 
 TABLES = {
     "triage_verdicts": "kept",
     "triage_approvals": "kept",
 }
+
+TRIAGE_BOARD_META_KEY = "triage.board"
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+TRIAGE_VIEW_SQL = """
+CREATE VIEW triage AS
+SELECT
+    COALESCE(NULLIF(json_extract(r.facts, '$.triage_ref'), ''), v.ref, r.key) AS ref,
+    COALESCE(NULLIF(json_extract(r.facts, '$.source_name'), ''), NULLIF(v.source, ''), r.connector) AS source,
+    r.system AS tracker,
+    COALESCE(v.repo, '') AS repo,
+    COALESCE(v.route, '') AS route,
+    r.title AS title,
+    r.url AS url,
+    COALESCE(r.remote_updated, '') AS updated,
+    v.ready AS ready,
+    v.code AS code,
+    COALESCE(v.size, '') AS size,
+    COALESCE(v.questions, '[]') AS questions,
+    COALESCE(v.plan, '[]') AS plan,
+    CASE
+        WHEN v.id IS NULL THEN 'waiting: more than 20 tickets were due in one refresh'
+        WHEN v.ready IS NULL AND COALESCE(v.reason, '') != '' THEN 'triage failed: ' || v.reason
+        ELSE COALESCE(v.why, '')
+    END AS why,
+    COALESCE(v.cost_nusd, 0) / 1000000000.0 AS cost,
+    COALESCE(v.at, r.updated, '') AS ts,
+    COALESCE(v.kind, '') AS kind,
+    COALESCE(v.repos, '[]') AS repos,
+    COALESCE(v.assumptions, '[]') AS assumptions,
+    json_extract(r.facts, '$.sprint') AS in_sprint,
+    COALESCE(json_extract(r.facts, '$.parent'), '') AS parent,
+    '' AS closed,
+    COALESCE(v.checks, '[]') AS checks,
+    COALESCE(v.id, r.version, 1) AS version,
+    r.id AS ref_id,
+    v.cost_nusd AS cost_nusd
+FROM refs r
+JOIN cursors cur ON (cur.source = r.connector OR cur.source = 'triage:' || r.connector)
+                AND cur.value IS NOT NULL
+                AND r.listed_at = cur.value
+LEFT JOIN triage_verdicts v ON v.id = (
+    SELECT MAX(tv.id) FROM triage_verdicts tv WHERE tv.ref_id = r.id
+)
+WHERE NOT EXISTS (
+    SELECT 1 FROM triage_approvals a
+    WHERE a.ref_id = r.id
+      AND a.ts >= COALESCE(r.remote_updated, '')
+)
+UNION ALL
+SELECT
+    COALESCE(NULLIF(json_extract(r.facts, '$.triage_ref'), ''), v.ref, rs.ref, r.key) AS ref,
+    COALESCE(NULLIF(json_extract(r.facts, '$.source_name'), ''), NULLIF(rs.source, ''), NULLIF(r.connector, ''), '') AS source,
+    r.system AS tracker,
+    COALESCE(v.repo, '') AS repo,
+    COALESCE(v.route, '') AS route,
+    COALESCE(NULLIF(r.title, ''), rs.title, '') AS title,
+    COALESCE(NULLIF(r.url, ''), rs.url, '') AS url,
+    COALESCE(NULLIF(rs.updated, ''), r.remote_updated, '') AS updated,
+    v.ready AS ready,
+    v.code AS code,
+    COALESCE(v.size, '') AS size,
+    COALESCE(v.questions, '[]') AS questions,
+    COALESCE(v.plan, '[]') AS plan,
+    CASE
+        WHEN v.id IS NULL THEN ''
+        WHEN v.ready IS NULL AND COALESCE(v.reason, '') != '' THEN 'triage failed: ' || v.reason
+        ELSE COALESCE(v.why, '')
+    END AS why,
+    COALESCE(v.cost_nusd, 0) / 1000000000.0 AS cost,
+    COALESCE(v.at, rs.ts, r.updated, '') AS ts,
+    COALESCE(v.kind, '') AS kind,
+    COALESCE(v.repos, '[]') AS repos,
+    COALESCE(v.assumptions, '[]') AS assumptions,
+    json_extract(r.facts, '$.sprint') AS in_sprint,
+    COALESCE(json_extract(r.facts, '$.parent'), '') AS parent,
+    rs.delivered AS closed,
+    COALESCE(v.checks, '[]') AS checks,
+    COALESCE(v.id, r.version, 1) AS version,
+    r.id AS ref_id,
+    v.cost_nusd AS cost_nusd
+FROM research rs
+JOIN refs r ON r.id = rs.ref_id
+JOIN cursors cur ON (
+    cur.source = COALESCE(NULLIF(r.connector, ''), rs.source, '')
+    OR cur.source = 'triage:' || COALESCE(NULLIF(r.connector, ''), rs.source, '')
+)
+                AND cur.value IS NOT NULL
+LEFT JOIN triage_verdicts v ON v.id = (
+    SELECT MAX(tv.id) FROM triage_verdicts tv WHERE tv.ref_id = r.id
+)
+WHERE COALESCE(rs.delivered, '') != ''
+  AND rs.delivered >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days')
+  AND COALESCE(r.listed_at, '') != cur.value
+  AND NOT EXISTS (
+      SELECT 1 FROM triage_approvals a
+      WHERE a.ref_id = r.id
+        AND a.ts >= COALESCE(r.remote_updated, '')
+  )
+"""
+
+
+def _slug(text: str) -> str:
+    return _SLUG_RE.sub("-", text.lower()).strip("-")
+
+
+def triage_source_id(source: str, *, tracker: str = "") -> str:
+    raw = str(source or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("triage:") :
+        raw = raw[len("triage:"):].strip()
+    elif raw.startswith("triage-") and re.fullmatch(r"triage-[a-z0-9][a-z0-9-]*", raw):
+        return raw[:64]
+    low = raw.lower()
+    if low.startswith("jira "):
+        slug = _slug(raw[5:])
+        return f"triage-jira-{slug}"[:64] if slug else "triage-jira"
+    if low.startswith("github "):
+        slug = _slug(raw[7:])
+        return f"triage-{slug}"[:64] if slug else "triage-github"
+    slug = _slug(raw)
+    if tracker == "jira":
+        return f"triage-jira-{slug}"[:64] if slug else "triage-jira"
+    return f"triage-{slug}"[:64] if slug else "triage"
+
+
+def board_meta(connect=reader) -> dict:
+    with connect() as c:
+        row = c.execute("SELECT value FROM schema_meta WHERE key = ?", (TRIAGE_BOARD_META_KEY,)).fetchone()
+        if row is None or not row["value"]:
+            return {}
+        try:
+            parsed = json.loads(row["value"])
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+
+
+def set_board_meta(meta: dict, *, c=None) -> None:
+    encoded = json.dumps(meta, sort_keys=True, default=str)
+    if c is not None:
+        c.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+            (TRIAGE_BOARD_META_KEY, encoded),
+        )
+        return
+    with tx() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+            (TRIAGE_BOARD_META_KEY, encoded),
+        )
+
+
+def rename_legacy_triage_cursors(conn) -> None:
+    cursor_rows = conn.execute("SELECT * FROM cursors WHERE source LIKE 'triage:%'").fetchall()
+    renamed_names: dict[str, str] = {}
+    for row in cursor_rows:
+        old_key = str(row["source"])
+        old_name = old_key[len("triage:"):]
+        new_id = triage_source_id(old_key)
+        if not new_id or new_id == old_key:
+            continue
+        renamed_names[old_name] = new_id
+        existing = conn.execute("SELECT 1 FROM cursors WHERE source = ?", (new_id,)).fetchone()
+        if existing is None:
+            conn.execute("UPDATE cursors SET source = ? WHERE source = ?", (new_id, old_key))
+        else:
+            conn.execute("DELETE FROM cursors WHERE source = ?", (old_key,))
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_polls'").fetchone():
+            conn.execute("UPDATE source_polls SET source = ? WHERE source = ?", (new_id, old_key))
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_owners'").fetchone():
+            if conn.execute("SELECT 1 FROM source_owners WHERE source = ?", (new_id,)).fetchone() is None:
+                conn.execute("UPDATE source_owners SET source = ? WHERE source = ?", (new_id, old_key))
+            else:
+                conn.execute("DELETE FROM source_owners WHERE source = ?", (old_key,))
+
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'refs'").fetchone():
+        ref_rows = conn.execute(
+            "SELECT id, connector, system, facts FROM refs WHERE COALESCE(connector, '') != ''"
+        ).fetchall()
+        for r in ref_rows:
+            conn_val = str(r["connector"] or "")
+            new_id = renamed_names.get(conn_val)
+            if new_id is None and (conn_val.startswith(("GitHub ", "Jira ", "triage:"))):
+                new_id = triage_source_id(conn_val, tracker=str(r["system"] or ""))
+            if not new_id or new_id == conn_val:
+                continue
+            facts: dict[str, object] = {}
+            if r["facts"]:
+                try:
+                    parsed = json.loads(r["facts"])
+                    if isinstance(parsed, dict):
+                        facts = parsed
+                except ValueError:
+                    facts = {}
+            if not facts.get("source_name"):
+                facts["source_name"] = conn_val.removeprefix("triage:")
+            conn.execute(
+                "UPDATE refs SET connector = ?, facts = ? WHERE id = ?",
+                (new_id, json.dumps(facts), int(r["id"])),
+            )
+
+    tbl = conn.execute("SELECT type FROM sqlite_master WHERE name = 'triage'").fetchone()
+    if tbl is not None and tbl[0] == "view":
+        conn.execute("DROP VIEW triage")
+        conn.execute(TRIAGE_VIEW_SQL)
 
 
 TRIAGE_COLUMNS = ("ref", "source", "tracker", "repo", "route", "title", "url", "updated", "ready", "code", "size",
@@ -130,6 +338,7 @@ def upsert_listed_ref(
     repo: str = "",
     key_override: str = "",
     actor: str = "hand",
+    source_id: str = "",
 ) -> int:
     ref_id = _resolve_ref_id(
         c, ref, tracker=tracker, repo=repo, url=url, title=title,
@@ -147,6 +356,9 @@ def upsert_listed_ref(
         except ValueError:
             facts = {}
     facts["triage_ref"] = ref
+    if source:
+        facts["source_name"] = source
+    connector_val = source_id or triage_source_id(source, tracker=tracker) or source
     if in_sprint is not None:
         facts["sprint"] = int(in_sprint) if isinstance(in_sprint, bool) else in_sprint
     elif "sprint" not in facts:
@@ -160,7 +372,7 @@ def upsert_listed_ref(
             "UPDATE refs SET connector = ?, title = ?, url = ?, "
             "ext_state = CASE WHEN ? != '' THEN ? ELSE ext_state END, "
             "remote_updated = ?, facts = ?, listed_at = ?, updated = ? WHERE id = ?",
-            (source, title or "", url or "", ext_state or "", ext_state or "",
+            (connector_val, title or "", url or "", ext_state or "", ext_state or "",
              updated_iso, json.dumps(facts), listed_at, now, ref_id),
         )
     else:
@@ -168,10 +380,24 @@ def upsert_listed_ref(
             "UPDATE refs SET connector = ?, title = ?, url = ?, "
             "ext_state = CASE WHEN ? != '' THEN ? ELSE ext_state END, "
             "remote_updated = ?, facts = ?, updated = ? WHERE id = ?",
-            (source, title or "", url or "", ext_state or "", ext_state or "",
+            (connector_val, title or "", url or "", ext_state or "", ext_state or "",
              updated_iso, json.dumps(facts), now, ref_id),
         )
     return ref_id
+
+
+def next_read_stamp(c, cur_name: str, stamp: str) -> str:
+    prev_row = c.execute("SELECT value FROM cursors WHERE source = ?", (cur_name,)).fetchone()
+    prev_val = str(prev_row["value"]) if prev_row and prev_row["value"] else ""
+    read_stamp = stamp
+    if prev_val and read_stamp <= prev_val:
+        if "#" in prev_val:
+            base, seq_s = prev_val.rsplit("#", 1)
+            next_seq = int(seq_s) + 1 if seq_s.isdigit() else 1
+            read_stamp = f"{base}#{next_seq}"
+        else:
+            read_stamp = f"{prev_val}#1"
+    return read_stamp
 
 
 def record_source_read(
@@ -184,25 +410,23 @@ def record_source_read(
     detail: str = "",
     key_for=None,
     repo_for=None,
+    source_id: str = "",
+    conn=None,
+    write_cursor: bool = True,
+    stamp_out: list[str] | None = None,
 ) -> dict[str, int]:
     from .. import principals
     from . import sources as source_store
 
     actor = principals.current() or "hand"
+    cur_name = source_id or triage_source_id(source, tracker=tracker)
     ref_ids: dict[str, int] = {}
-    with db() as c:
-        cur_name = f"triage:{source}"
+
+    def _run(c) -> dict[str, int]:
         if ok:
-            prev_row = c.execute("SELECT value FROM cursors WHERE source = ?", (cur_name,)).fetchone()
-            prev_val = str(prev_row["value"]) if prev_row and prev_row["value"] else ""
-            read_stamp = stamp
-            if prev_val and read_stamp <= prev_val:
-                if "#" in prev_val:
-                    base, seq_s = prev_val.rsplit("#", 1)
-                    next_seq = int(seq_s) + 1 if seq_s.isdigit() else 1
-                    read_stamp = f"{base}#{next_seq}"
-                else:
-                    read_stamp = f"{prev_val}#1"
+            read_stamp = next_read_stamp(c, cur_name, stamp)
+            if stamp_out is not None:
+                stamp_out.append(read_stamp)
             for cand in candidates:
                 key_override = key_for(cand) if key_for else ""
                 repo_name = repo_for(cand) if repo_for else ""
@@ -221,25 +445,43 @@ def record_source_read(
                     repo=repo_name,
                     key_override=key_override,
                     actor=actor,
+                    source_id=cur_name,
                 )
                 ref_ids[cand.ref] = rid
-            source_store.set_cursor(cur_name, read_stamp, True, detail, connect=lambda: nullcontext(c))
-        else:
+            if write_cursor:
+                source_store.set_cursor(cur_name, read_stamp, True, detail, connect=lambda: nullcontext(c))
+        elif write_cursor:
             source_store.set_cursor(cur_name, None, False, detail, connect=lambda: nullcontext(c))
-    return ref_ids
+        return ref_ids
+
+    if conn is not None:
+        return _run(conn)
+    with db() as c:
+        return _run(c)
 
 
 def drop_unconfigured_cursors(active_sources: list[str]) -> None:
-    keep = [f"triage:{name}" for name in active_sources]
+    keep = list(dict.fromkeys([triage_source_id(name) for name in active_sources] + [f"triage:{name}" for name in active_sources]))
     with db() as c:
+        has_intake = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'intake_items'"
+        ).fetchone() is not None
+        intake_guard = (
+            "AND NOT EXISTS (SELECT 1 FROM intake_items WHERE intake_items.source = cursors.source)"
+            if has_intake
+            else ""
+        )
         if keep:
             placeholders = ",".join("?" * len(keep))
             c.execute(
-                f"DELETE FROM cursors WHERE source LIKE 'triage:%' AND source NOT IN ({placeholders})",  # noqa: S608
+                f"DELETE FROM cursors WHERE (source LIKE 'triage:%' OR source LIKE 'triage-%') "  # noqa: S608
+                f"AND source NOT IN ({placeholders}) {intake_guard}",
                 keep,
             )
         else:
-            c.execute("DELETE FROM cursors WHERE source LIKE 'triage:%'")
+            c.execute(
+                f"DELETE FROM cursors WHERE (source LIKE 'triage:%' OR source LIKE 'triage-%') {intake_guard}"  # noqa: S608
+            )
 
 
 def record_verdict(
@@ -265,7 +507,7 @@ def record_verdict(
         ref_id = row.get("ref_id")
         raw_updated = row.get("updated") or ""
         if ensure_listed:
-            cur_name = f"triage:{source}"
+            cur_name = triage_source_id(source, tracker=tracker_name)
             existing_cur = c.execute("SELECT value FROM cursors WHERE source = ?", (cur_name,)).fetchone()
             stamp = str(existing_cur["value"]) if existing_cur and existing_cur["value"] else util.iso()
             if existing_cur is None or not existing_cur["value"]:
@@ -284,6 +526,7 @@ def record_verdict(
                 repo=str(row.get("repo") or ""),
                 key_override=key_override,
                 actor=actor,
+                source_id=cur_name,
             )
         elif ref_id is None:
             ref_id = _resolve_ref_id(

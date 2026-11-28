@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 
@@ -11,6 +12,7 @@ from . import (
     cohorts,
     config,
     environment_gaps,
+    events,
     flows,
     gh,
     intake,
@@ -33,6 +35,7 @@ from . import (
     run_lines,
     run_timing,
     runlimits,
+    sources,
     spec_delivery,
     spec_graph,
     steps,
@@ -59,6 +62,7 @@ from .store import db
 from .store import evidence as evidence_store
 from .store import feedback as feedback_store
 from .store import insights as insights_store
+from .store import intake as intake_store
 from .store import orchestration as orchestration_store
 from .store import runs as run_store
 from .store import sources as source_store
@@ -108,7 +112,8 @@ def _conflicts_other_routes(repo: config.Repo, source: tracker.Tracker,
 
 def fresh_candidates(repo: config.Repo, tk: tracker.Tracker, skips: pipeline.SkipLog,
                      other_routes: set[str], excluded: set[str],
-                     recovered: tuple[tracker.Ticket, ...], observe) -> Iterator[tracker.Ticket]:
+                     recovered: tuple[tracker.Ticket, ...], observe,
+                     *, reading: source_store.SourceReading | None = None) -> Iterator[tracker.Ticket]:
     for source in ticket_queues(repo, tk):
         def retry_failed(tid: str, *, source: tracker.Tracker = source) -> bool:
             if runlimits.latest_park(repo.name, tid)[1]:
@@ -126,6 +131,8 @@ def fresh_candidates(repo: config.Repo, tk: tracker.Tracker, skips: pipeline.Ski
             return False
 
         listed = source.todo(parked=retry_failed)
+        if reading is not None and not isinstance(source, tracker.LocalTracker):
+            reading.note_read(len(listed))
         known = {str(t.id) for t in listed}
         extra = [t for t in recovered if str(t.id) not in known] if source is tk else []
         open_tickets = source.open_agent_tickets if isinstance(source, tracker.GitHubTracker) else ()
@@ -174,7 +181,8 @@ def jira_routes_by_project(cfg: config.Config) -> dict[str, set[str]]:
 
 
 def priority_pick(repo: config.Repo, tk: tracker.Tracker, skips: pipeline.SkipLog,
-                  other_routes: set[str], excluded: set[str]) -> Pick | None:
+                  other_routes: set[str], excluded: set[str],
+                  *, reading: source_store.SourceReading | None = None) -> Pick | None:
     def eligible_again(tid):
         return (str(tid) not in excluded and not pilot.is_pilot_task(str(tid)) and not zte.reserved(str(tid))
                 and not run_store.issue_running(repo.name, tid) and not spec_graph.queue_blocker(tk, tid))
@@ -218,7 +226,10 @@ def priority_pick(repo: config.Repo, tk: tracker.Tracker, skips: pipeline.SkipLo
         if eligible_again(tid):
             return Pick(tid, PRIVATE_EVIDENCE_PICK, from_private_evidence=True)
     for source in ticket_queues(repo, tk):
-        for t in source.replied():
+        replied_list = source.replied()
+        if reading is not None and not isinstance(source, tracker.LocalTracker):
+            reading.note_read(len(replied_list))
+        for t in replied_list:
             if not eligible_again(t.id):
                 continue
             if _conflicts_other_routes(repo, source, t, other_routes):
@@ -234,13 +245,14 @@ def priority_pick(repo: config.Repo, tk: tracker.Tracker, skips: pipeline.SkipLo
 
 def pick_candidates(repo: config.Repo, tk: tracker.Tracker, skips: pipeline.SkipLog,
                     other_routes: set[str], excluded: set[str],
-                    recovered: tuple[tracker.Ticket, ...], observe) -> Iterator[Pick]:
+                    recovered: tuple[tracker.Ticket, ...], observe,
+                    *, reading: source_store.SourceReading | None = None) -> Iterator[Pick]:
     from .store import factory
 
     excluded = set(excluded).union(oncall.parked(repo.name), factory.held_tickets(repo.name))
-    if pick := priority_pick(repo, tk, skips, other_routes, excluded):
+    if pick := priority_pick(repo, tk, skips, other_routes, excluded, reading=reading):
         yield pick
-    for ticket in fresh_candidates(repo, tk, skips, other_routes, excluded, recovered, observe):
+    for ticket in fresh_candidates(repo, tk, skips, other_routes, excluded, recovered, observe, reading=reading):
         yield Pick(ticket.id, ticket.title, from_queue=True)
 
 
@@ -335,11 +347,21 @@ def tracker_reply(repo: config.Repo, tk: tracker.Tracker, tid: str, dry_run: boo
         return ""
     if not waiting and pipeline.answer_text(run_id):
         return ""
-    text = (tk.reply_since(tid, since, strict=True) if spec and isinstance(tk, tracker.JiraTracker)
-            else tk.reply_since(tid, since)) if since else ""
+    raw_replies = (tk.reply_since(tid, since, strict=True) if spec and isinstance(tk, tracker.JiraTracker)
+                   else tk.reply_since(tid, since)) if since else []
+    reply_items = raw_replies if isinstance(raw_replies, list) else []
+    text = tracker.reply_text(reply_items) if isinstance(raw_replies, list) else str(raw_replies or "")
     if not waiting and not text:
         return ""
-    with util.lock(owner_asks.STEER_LOCK, wait=True), db.tx():
+    prepared_replies: list[tuple[dict, str, str | None, str | None, str, int]] = []
+    if reply_items and not isinstance(tk, tracker.LocalTracker):
+        ticket_name = tracker.ticket_name(repo.name, tk.ref(tid))
+        for rc in reply_items:
+            raw_bytes = json.dumps(rc, sort_keys=True, default=str).encode("utf-8")
+            raw_text, raw_blob, raw_sha = intake_store.prepare_raw(raw_bytes)
+            ext_key = f"reply:{ticket_name}:{rc['id']}"
+            prepared_replies.append((rc, ext_key, raw_text, raw_blob, raw_sha, len(raw_bytes)))
+    with util.lock(owner_asks.STEER_LOCK, wait=True), db.tx() as c:
         current = run_store.newest_live_whole_run(repo.name, tid)
         if not current or current["id"] != run_id or current["status"] != "needs-info":
             return "its waiting run changed during tracker reply lookup"
@@ -368,6 +390,55 @@ def tracker_reply(repo: config.Repo, tk: tracker.Tracker, tid: str, dry_run: boo
             return "its asks changed during tracker reply lookup"
         elif not pipeline.answer_text(run_id):
             util.write_bytes_atomic(paths.RUNS_DIR / run_id / pipeline.ANSWER_FILE, text.encode())
+        if prepared_replies and intake_store.available(c):
+            jira_proj = getattr(tk, "project", "") or repo.jira_project
+            sid = (
+                sources.jira_project_source_id(jira_proj)
+                if repo.tracker == "jira" and jira_proj
+                else sources.pipeline_source_id(repo.name)
+            )
+            now_iso = util.iso()
+            for rc, ext_key, raw_text, raw_blob, raw_sha, raw_len in prepared_replies:
+                intake_store.record_raw_blob(c, raw_blob, raw_len)
+                body_str = str(rc.get("body") or "")
+                ext_rev = hashlib.sha256(body_str.encode("utf-8")).hexdigest()
+                item_num, created = intake_store.insert_item(
+                    c,
+                    source=sid,
+                    external_key=ext_key,
+                    external_rev=ext_rev,
+                    kind="message",
+                    title=util.first_line(body_str, 300),
+                    author=str(rc.get("author") or ""),
+                    origin_url=str(rc.get("url") or ""),
+                    trust="owner",
+                    quarantined=0,
+                    raw=raw_text,
+                    raw_blob=raw_blob,
+                    raw_sha256=raw_sha,
+                    status="new",
+                    shape="reply",
+                    received=now_iso,
+                    occurred=str(rc.get("time") or "") or None,
+                )
+                if created and item_num is not None:
+                    item_row = intake_store.get_item_conn(c, item_num)
+                    if item_row is not None:
+                        events.emit(
+                            "intake.created",
+                            f"intake:{item_row['id']}",
+                            cls="durable",
+                            ver=item_row["version"],
+                            data={
+                                "item": item_row["id"],
+                                "source": sid,
+                                "external_key": ext_key,
+                                "external_rev": ext_rev,
+                                "kind": "message",
+                                "status": item_row["status"],
+                            },
+                            connection=c,
+                        )
     return ""
 
 
@@ -466,6 +537,7 @@ class RepoQueue:
     discovery: routing.Discovery
     selected: set[str] = field(default_factory=set)
     recovered: tuple[tracker.Ticket, ...] = ()
+    reading: source_store.SourceReading | None = None
 
 
 def requeue_failures(cfg: config.Config, queue: RepoQueue, dry_run: bool, errors: list[str]) -> None:
@@ -484,6 +556,10 @@ def requeue_failures(cfg: config.Config, queue: RepoQueue, dry_run: bool, errors
                     recovered.append(ticket)
             except Exception as e:
                 failed(errors, tracker.issue_name(queue.repo.name, issue), e)
+    except Exception as e:
+        if queue.reading is not None:
+            queue.reading.note_error(e)
+        raise
     finally:
         if not dry_run:
             queue.selected.update(entry["issue"] for entry in run_store.unfinished_environment_requeues(queue.repo.name)
@@ -491,12 +567,38 @@ def requeue_failures(cfg: config.Config, queue: RepoQueue, dry_run: bool, errors
     queue.recovered = tuple(recovered)
 
 
-def repo_queues(cfg: config.Config, pipeline_repos: list[config.Repo], routes: dict[str, set[str]],
-                skips: pipeline.SkipLog, errors: list[str]) -> tuple[list[RepoQueue], dict[str, jira.Client]]:
+def repo_queues(
+    cfg: config.Config,
+    pipeline_repos: list[config.Repo],
+    routes: dict[str, set[str]],
+    skips: pipeline.SkipLog,
+    errors: list[str],
+    *,
+    sources_by_id: dict[str, sources.Src] | None = None,
+    stack: ExitStack | None = None,
+    dry_run: bool = False,
+) -> tuple[list[RepoQueue], dict[str, jira.Client]]:
     starts = run_store.last_pipeline_starts()
     restarting = {r.name for r in pipeline_repos if run_store.interrupted_tickets(r.name)}
+    src_map = sources_by_id if sources_by_id is not None else {s.id: s for s in sources.load_all(cfg)}
     queues, reached_clients = [], {}
+    entered_readings: dict[str, source_store.SourceReading] = {}
     for repo in sorted(pipeline_repos, key=lambda r: (r.name not in restarting, starts.get(r.name, ""))):
+        reading: source_store.SourceReading | None = None
+        if repo.tracker in ("github", "jira"):
+            sid = (
+                sources.jira_project_source_id(repo.jira_project or cfg.jira.project)
+                if repo.tracker == "jira" and (repo.jira_project or cfg.jira.project)
+                else sources.pipeline_source_id(repo.name)
+            )
+            src = src_map.get(sid)
+            if src is not None and not src.enabled:
+                continue
+            if src is not None and stack is not None:
+                reading = entered_readings.get(sid)
+                if reading is None:
+                    reading = stack.enter_context(source_store.reading(src, dry_run=dry_run))
+                    entered_readings[sid] = reading
         try:
             tk = tracker.for_repo(cfg, repo)
             other_routes: set[str] = set()
@@ -505,8 +607,11 @@ def repo_queues(cfg: config.Config, pipeline_repos: list[config.Repo], routes: d
                 reached_clients.setdefault(tk.project, tk.client)
             layer = config.load_layer(repo.layer_dir)
             queues.append(RepoQueue(repo, tk, other_routes, layer,
-                                    routing.Discovery(cfg, repo, priced=False, layer=layer)))
+                                    routing.Discovery(cfg, repo, priced=False, layer=layer),
+                                    reading=reading))
         except Exception as e:
+            if reading is not None:
+                reading.note_error(e)
             failed(errors, repo.name, e)
             skips.keep_repo(repo.name)
     return queues, reached_clients
@@ -699,7 +804,7 @@ def fill_slots(cfg: config.Config, queues: list[RepoQueue], skips: pipeline.Skip
                                   lambda source=source: environment_gaps.observe_dependencies(cfg, source))
 
                 candidates = pick_candidates(repo, queue.tracker, skips, queue.other_routes, queue.selected,
-                                             queue.recovered, observe)
+                                             queue.recovered, observe, reading=queue.reading)
                 pick = next(candidates, None)
                 if not pick:
                     exhausted.add(repo.name)
@@ -726,6 +831,8 @@ def fill_slots(cfg: config.Config, queues: list[RepoQueue], skips: pipeline.Skip
                     if wip is not None:
                         wip[lid] += 1
             except Exception as e:
+                if queue.reading is not None:
+                    queue.reading.note_error(e)
                 failed(errors, repo.name, e)
                 skips.keep_repo(repo.name)
                 exhausted.add(repo.name)
@@ -763,15 +870,34 @@ def resume_environment_holds(cfg: config.Config, queues: list[RepoQueue], dry_ru
     return started
 
 
-def report_unrouted(routes: dict[str, set[str]], reached_clients: dict[str, jira.Client],
-                    skips: pipeline.SkipLog, errors: list[str]) -> None:
+def report_unrouted(
+    routes: dict[str, set[str]],
+    reached_clients: dict[str, jira.Client],
+    skips: pipeline.SkipLog,
+    errors: list[str],
+    *,
+    sources_by_id: dict[str, sources.Src] | None = None,
+    dry_run: bool = False,
+) -> None:
+    src_map = sources_by_id or {}
     for project, client in reached_clients.items():
-        try:
-            for t in tracker.jira_unrouted(project, routes.get(project, set()), client):
-                skips.note(t.ref, t, t.blocker)
-        except Exception as e:
-            failed(errors, f"jira {project}", e)
-            skips.keep_project(project)
+        sid = sources.jira_project_source_id(project)
+        src = src_map.get(sid)
+        if src is not None and not src.enabled:
+            continue
+        ctx = source_store.reading(src, dry_run=dry_run) if src is not None else nullcontext(None)
+        with ctx as reading:
+            try:
+                found = tracker.jira_unrouted(project, routes.get(project, set()), client)
+                if reading is not None:
+                    reading.note_read(len(found))
+                for t in found:
+                    skips.note(t.ref, t, t.blocker)
+            except Exception as e:
+                if reading is not None:
+                    reading.note_error(e)
+                failed(errors, f"jira {project}", e)
+                skips.keep_project(project)
     for project in routes.keys() - reached_clients.keys():
         skips.keep_project(project)
 
@@ -806,10 +932,11 @@ def save_skips(skips: pipeline.SkipLog) -> None:
         if ((rid := old.get("answer_run")) and isinstance(since := old.get("since"), str) and since < now
                 and (rid, since) != (current.get("answer_run"), current.get("since"))):
             run_lines.write(rid, "wait", event_id=f"provider-wait:{since}", cause="provider", phase="end", since=since, at=now)
-    util.write_json(pipeline.SKIPPED_FILE, skips.current)
     from . import inbox
 
-    inbox.sync_source("skipped")
+    with db.tx() as c:
+        source_store.replace_blocked_tickets(skips.current, c=c)
+        inbox.sync(c, "skipped")
 
 
 def poll(dry_run: bool = False) -> int:
@@ -853,19 +980,24 @@ def poll_admitted(dry_run: bool) -> int:
         wip = lines_mod.wip_counts_by_line()
         slots = slots_free_to_start(cfg.max_parallel)
         pipeline_repos = [r for r in cfg.repos if r.pipeline and runnable(r)]
-        skips = pipeline.SkipLog({} if dry_run else util.read_json(pipeline.SKIPPED_FILE, {}))
+        skips = pipeline.SkipLog({} if dry_run else source_store.blocked_tickets())
         routes = jira_routes_by_project(cfg)
-        queues, reached_clients = repo_queues(cfg, pipeline_repos, routes, skips, errors)
-        for queue in queues:
-            guard(errors, f"{queue.repo.name} environment requeues",
-                  lambda queue=queue: requeue_failures(cfg, queue, dry_run, errors))
-        resumed = 0
-        try:
-            resumed = resume_environment_holds(cfg, queues, dry_run, errors, going, slots, wip)
-        except Exception as error:
-            failed(errors, "environment holds", error)
-        selected_work = fill_slots(cfg, queues, skips, dry_run, errors, going, slots - resumed, wip) or resumed > 0
-        report_unrouted(routes, reached_clients, skips, errors)
+        sources_by_id = {s.id: s for s in sources.load_all(cfg)}
+        with ExitStack() as reading_stack:
+            queues, reached_clients = repo_queues(
+                cfg, pipeline_repos, routes, skips, errors,
+                sources_by_id=sources_by_id, stack=reading_stack, dry_run=dry_run,
+            )
+            for queue in queues:
+                guard(errors, f"{queue.repo.name} environment requeues",
+                      lambda queue=queue: requeue_failures(cfg, queue, dry_run, errors))
+            resumed = 0
+            try:
+                resumed = resume_environment_holds(cfg, queues, dry_run, errors, going, slots, wip)
+            except Exception as error:
+                failed(errors, "environment holds", error)
+            selected_work = fill_slots(cfg, queues, skips, dry_run, errors, going, slots - resumed, wip) or resumed > 0
+            report_unrouted(routes, reached_clients, skips, errors, sources_by_id=sources_by_id, dry_run=dry_run)
         if not dry_run:
             def finish_poll():
                 save_skips(skips)

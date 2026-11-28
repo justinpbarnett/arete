@@ -35,7 +35,7 @@ WORKER_ONLY_OPERATIONS = {
 }
 PRESENCE = {"token.issue", "token.rotate", "secret.set", "secret.remove", "webhook.rotate", "push.subscribe"}
 WRITES = ("POST", "PATCH", "PUT", "DELETE")
-SCOPE = re.compile(r"read|[a-z_]+:(?:read|write)|inbox:(?:raise|resolve)|config:(?:draft|activate)|run:start")
+SCOPE = re.compile(r"read|[a-z_]+:(?:read|write)|inbox:(?:raise|resolve)|config:(?:draft|activate)|run:start|hooks:ingest")
 AUTH_MESSAGES = {error["code"]: error["description"] for error in contract.ERRORS}
 LEGACY_SCOPES = {"skipped": "task", "checks": "check", "sessions": "session", "stage": "capture"}
 
@@ -355,6 +355,8 @@ def authorize(handler, op, name, write, secure, peer, *, requires_credential):
         provider = (handler.alias or {}).get("provider", "")
         resource = provider.removeprefix("post_").split("_", 1)[0]
         scope = f"{LEGACY_SCOPES.get(resource, resource)}:write" if resource else "*"
+    if name == "hook.ingest" and credential is not None and credential.allows("hooks:ingest"):
+        return
     require_scope(credential, scope)
 
 

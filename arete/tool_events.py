@@ -372,7 +372,7 @@ def local_instance():
 def source_instance():
     if instance := local_instance():
         return instance
-    path = paths.STATE_DIR / "hook-source.json"
+    path = paths.state_path(paths.HOOK_SOURCE_FILE)
     with event_lock("hook-source"):
         if source := checkpoint(path, None):
             return source

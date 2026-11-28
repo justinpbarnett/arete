@@ -1,3 +1,4 @@
+import json
 import shlex
 import subprocess
 import sys
@@ -8,8 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from arete import board, check_proposals, config, dashboard, drafts, miner, util
+from arete import board, check_proposals, config, dashboard, drafts, miner, sources, util
+from arete.store import db as foundation
 from arete.store import insights
+from arete.store import intake as intake_store
 from tests import support
 
 
@@ -43,23 +46,47 @@ class EnforcementProposalTests(unittest.TestCase):
     def feedback(self, nid, when, body, *, github=None, url=None):
         url = url or f"https://github.com/{github or self.repo.github}/pull/{nid}"
         stamp = util.iso(when)
+        row = {
+            "pr_url": url, "kind": "line", "gh_id": nid, "repo": self.repo.name,
+            "issue": str(nid), "body": body, "created": stamp, "pr_state": "MERGED", "status": "done",
+        }
         with mock.patch.object(insights.util, "iso", return_value=stamp):
-            insights.add_feedback([{
-                "pr_url": url, "kind": "line", "gh_id": nid, "repo": self.repo.name,
-                "issue": str(nid), "body": body, "created": stamp, "pr_state": "MERGED", "status": "done",
-            }])
+            insights.add_feedback([row])
+        raw_bytes = json.dumps(row, sort_keys=True).encode("utf-8")
+        raw_text, raw_blob, raw_sha = intake_store.prepare_raw(raw_bytes)
+        with foundation.tx() as c:
+            intake_store.insert_item(
+                c,
+                source=sources.pr_comments_source_id(self.repo.name),
+                external_key=f"pr_comment:{url}:line:{nid}",
+                external_rev=raw_sha,
+                kind="pr_comment",
+                title=util.first_line(body, 300),
+                author="owner",
+                origin_url=url,
+                trust="owner",
+                quarantined=0,
+                raw=raw_text,
+                raw_blob=raw_blob,
+                raw_sha256=raw_sha,
+                status="new",
+                shape="pr_comment",
+                received=stamp,
+                occurred=stamp,
+            )
         return f"feedback {url} line {nid}"
 
     def mine(self, proposals, *, dry_run=False):
         result = SimpleNamespace(ok=True, structured={"proposals": proposals}, cost_usd=0, paid_usd=0, error="")
         with mock.patch.multiple(miner, collect=mock.Mock(return_value=[]), collect_runs=mock.Mock(return_value=([], 0)),
                                  sync_feedback=mock.Mock(), render_events=mock.Mock(return_value=""),
-                                 apply_repo=mock.DEFAULT), \
+                                 prepare_repo_change=mock.DEFAULT), \
+                mock.patch.object(miner.util, "now", return_value=self.until), \
                 mock.patch.object(miner.auditor, "latest_findings", return_value="(none)"), \
                 mock.patch.object(miner.record, "settle"), mock.patch.object(miner.runner, "run", return_value=result) as call:
-            miner.apply_repo.return_value = "", [], ""
-            self.assertEqual(miner._run(self.cfg, self.id(), self.since, self.until, True, "", dry_run, True), 0)
-            return call.call_args.args[0], miner.apply_repo.call_args_list
+            miner.prepare_repo_change.return_value = None
+            self.assertEqual(miner._run(self.cfg, self.id(), hours=1, dry_run=dry_run, apply=True), 0)
+            return call.call_args.args[0], miner.prepare_repo_change.call_args_list
 
     def test_check_proposal_is_reviewable_and_never_enters_apply(self):
         rule = self.proposal["enforcement"]

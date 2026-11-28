@@ -3310,8 +3310,7 @@ class PollFixture(Isolated):
                 patch.object(poll, "settle_abandoned_runs"), patch.object(outcomes, "sync_outcomes"), \
                 patch.object(outcomes, "sync_moves"), patch.object(outcomes, "sync_landings"), \
                 patch.object(poll, "retry_scratch"), \
-                patch.object(poll, "mark_loop"), \
-                patch.object(pipeline, "SKIPPED_FILE", self.root / "skipped.json"):
+                patch.object(poll, "mark_loop"):
             return poll.poll(dry_run=dry_run)
 
 
@@ -3547,8 +3546,9 @@ class FeedbackRevisionBudgetTests(FeedbackRevisionBudgetFixture):
             noop = run_store.newest_whole_run(self.repo.name, self.ticket)
             self.assertEqual(noop["status"], "noop")
             self.assertIn(url, noop["summary"])
-            feedback = {row["pr_url"]: (row["status"], row["run_id"])
-                        for row in insights_store.feedback_between("2025-01-01", "9999-01-01")}
+            with foundation.reader() as c:
+                feedback = {row["pr_url"]: (row["status"], row["run_id"])
+                            for row in c.execute("SELECT pr_url, status, run_id FROM feedback").fetchall()}
             self.assertEqual(feedback, {url: ("recorded", noop["id"]), sibling: ("new", None)})
             self.assertEqual(tasks_store.open_pr_runs(self.repo.name, self.ticket)[0]["id"], parent.id)
             self.assertEqual(insights_store.feedback_due(self.repo.name, "2026-01-01T00:10:00Z"), [self.ticket])
@@ -3836,8 +3836,9 @@ class FeedbackRevisionRegressionTests(FeedbackRevisionBudgetFixture):
 
         revision = run_store.newest_whole_run(self.repo.name, self.ticket)
         self.assertEqual(revision["status"], "noop")
-        feedback = {row["pr_url"]: (row["status"], row["run_id"])
-                    for row in insights_store.feedback_between("2025-01-01", "9999-01-01")}
+        with foundation.reader() as c:
+            feedback = {row["pr_url"]: (row["status"], row["run_id"])
+                        for row in c.execute("SELECT pr_url, status, run_id FROM feedback").fetchall()}
         self.assertEqual(feedback, {closed: ("recorded", revision["id"]), opened: ("new", None)})
         self.assertEqual(insights_store.feedback_due(self.repo.name, "2026-01-01T00:10:00Z"), [self.ticket])
         model.assert_not_called()
@@ -4270,7 +4271,8 @@ class PrAnswerFixture(PollFixture):
         return revision
 
     def assert_feedback_done(self, pr, comments):
-        rows = insights_store.feedback_between("", "9999")
+        with foundation.reader() as c:
+            rows = [dict(r) for r in c.execute("SELECT pr_url, body, status FROM feedback").fetchall()]
         self.assertCountEqual([(row["body"], row["status"]) for row in rows if row["pr_url"] == pr],
                               [(body, "done") for body in comments])
 
@@ -4384,7 +4386,7 @@ class OrchestratedFeedbackAnswerTests(PrAnswerFixture):
         pending = pipeline.pending_feedback(self.repo.name, self.ticket)
         self.assertEqual([(row["body"], row["status"]) for row in pending], [(earlier, "new"), (equal, "new")])
         name = tracker.ticket_name(self.repo.name, self.local.ref(self.ticket))
-        self.assertEqual(util.read_json(self.root / "skipped.json", {})[name]["why"],
+        self.assertEqual(pipeline.skipped_tickets()[name]["why"],
                          "its asks are still waiting for an owner answer")
 
     def test_poll_keeps_earlier_and_equal_second_comments_as_revision_feedback(self):
@@ -4405,7 +4407,7 @@ class OrchestratedFeedbackAnswerTests(PrAnswerFixture):
         self.assertEqual(self.poll_with(self.cfg, lambda *_: self.fail("launched with an open secret ask")), 0)
         self.assertEqual(ask_store.asks_of(asked.id)[0]["status"], "open")
         name = tracker.ticket_name(self.repo.name, self.local.ref(self.ticket))
-        self.assertEqual(util.read_json(self.root / "skipped.json", {})[name]["why"], poll.SECRET_ASK_REPLY)
+        self.assertEqual(pipeline.skipped_tickets()[name]["why"], poll.SECRET_ASK_REPLY)
 
 
 class AdwPrFixture(PrAnswerFixture):
@@ -6313,7 +6315,6 @@ class EnvironmentRequeueTests(Isolated):
             (scratch, "process_ids", dict),
             (scratch, "service_labels", dict),
             (sandbox, "AUTHORITY", self.authority),
-            (pipeline, "SKIPPED_FILE", self.root / "skipped.json"),
             (pipeline, "wanted", lambda repo: "classic"),
             (tasks, "spawn_pending", lambda repo, tid, launch: self.started.append(tid)),
             (tasks, "spawn_queued", record_queued_start),

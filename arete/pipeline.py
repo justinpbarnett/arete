@@ -110,7 +110,6 @@ MAX_FIX_REPLY_IN_PROMPT = 4000
 NO_FIX_DIFF = "Arete could not read what changed; judge the diff above."
 REFUSAL_WORDS = re.compile(r"guard|jev|credential|secret|confine|authority", re.IGNORECASE)
 SIBLINGS = re.compile(r"\n*## Other PRs for [^\n]*\n(?:\n- \[[^\n]*)+")
-SKIPPED_FILE = paths.STATE_DIR / "skipped.json"
 CONTINUE_AFTER_DROP = "The connection dropped mid step. Carry on from where you stopped and finish the step."
 CONTINUE_AFTER_BUSY = "The provider was busy mid step. Carry on from where you stopped and finish the step."
 BUSY_WAITS = (30, 90, 270)
@@ -7508,5 +7507,7 @@ def answered_run(repo_name: str, tid: str) -> dict | None:
     return None
 
 
-def skipped_tickets() -> dict:
-    return util.read_json(SKIPPED_FILE, {})
+def skipped_tickets(connect=None) -> dict:
+    if connect is None:
+        return source_store.blocked_tickets()
+    return source_store.blocked_tickets(connect=connect)

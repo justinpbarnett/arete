@@ -906,7 +906,7 @@ class Check:
         require(sidebar["seq"] == live["seq"] and sidebar["running"] == len(live["live"]["rows"]["runs"]),
                 "GET /api/sidebar and GET /api/live disagree without a write")
         self.read("/api/chats")
-        days = json.loads((paths.STATE_DIR / "api-aliases.json").read_bytes())
+        days = json.loads(paths.state_path(paths.API_ALIASES_FILE).read_bytes())
         require(all(key in days for key in ("GET /api/meta", "GET /api/sidebar", "POST /api/tasks", "GET /api/events")),
                 "legacy alias requests were not recorded under their frozen routes")
 

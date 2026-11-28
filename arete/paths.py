@@ -62,6 +62,18 @@ HEARTBEAT_FILE = STATE_DIR / "heartbeat.json"
 SERVE_BEAT_FILE = STATE_DIR / local_paths.SERVE_BEAT_NAME
 SERVER_FILE = STATE_DIR / "server.json"
 WORKER_SERVER_FILE = STATE_DIR / "worker-server.json"
+DASHBOARD_CONTEXT_FILE = STATE_DIR / "dashboard.json"
+OLD_CHAT_FILE = STATE_DIR / "chat.json"
+OPENROUTER_PRICES_FILE = STATE_DIR / "openrouter-prices.json"
+DEVICES_FILE = STATE_DIR / "devices.json"
+CODEX_CLEANUP_FILE = STATE_DIR / "codex-cleanup.json"
+PRICE_SNAPSHOT_FILE = STATE_DIR / "price-snapshot.json"
+API_ALIASES_FILE = STATE_DIR / "api-aliases.json"
+SECRET_MOVE_FILE = STATE_DIR / "secret-move.json"
+HOOK_SOURCE_FILE = STATE_DIR / "hook-source.json"
+HOOK_INGEST_FILE = STATE_DIR / "hook-ingest.json"
+HOOK_STREAMS_FILE = STATE_DIR / "hook-streams.json"
+HOST_ID_FILE = STATE_DIR / "host-id"
 DASHBOARD_PORT = 8796
 WORKER_PORT = 8797
 TLS_CERT_FILE = STATE_DIR / "dashboard.crt"
@@ -74,6 +86,43 @@ ZTE_AUTHORITY = CONFIG_DIR / "zte-authority"
 ZTE_STOP = STATE_DIR / "zte-paused.json"
 ZTE_REHEARSAL_INSTALL = STATE_DIR / "zte-managed"
 ZTE_LIVE_INSTALL = HOME / "Library/Developer/arete/zte-managed"
+
+STATE_JSON_FILES: tuple[str, ...] = (
+    HEARTBEAT_FILE.name,
+    SERVE_BEAT_FILE.name,
+    SERVER_FILE.name,
+    WORKER_SERVER_FILE.name,
+    DASHBOARD_CONTEXT_FILE.name,
+    OLD_CHAT_FILE.name,
+    OPENROUTER_PRICES_FILE.name,
+    DEVICES_FILE.name,
+    CODEX_CLEANUP_FILE.name,
+    PRICE_SNAPSHOT_FILE.name,
+    API_ALIASES_FILE.name,
+    SECRET_MOVE_FILE.name,
+    HOOK_SOURCE_FILE.name,
+    HOOK_INGEST_FILE.name,
+    HOOK_STREAMS_FILE.name,
+    ZTE_STOP.name,
+)
+LEGACY_STATE_JSON_FILES: tuple[str, ...] = (
+    "loops.json",
+    "skipped.json",
+    "pr_seen.json",
+    "triage.json",
+)
+
+
+def state_path(default: Path) -> Path:
+    return STATE_DIR / default.name
+
+
+def proxy_file(port: int) -> Path:
+    return STATE_DIR / f"dashboard-proxy-{port}.json"
+
+
+def legacy_state_file(name: str) -> Path:
+    return STATE_DIR / name
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROMPTS_DIR = PACKAGE_DIR / "prompts"

@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 41
+MINOR = 42
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -1841,6 +1841,7 @@ INTAKE_ITEM = obj({
     "refuse_reason": NULL_TEXT,
     "shape": STRING,
     "received": STRING,
+    "occurred": NULL_TEXT,
     "version": INTEGER,
     "candidate_count": {**INTEGER, "minimum": 0},
 }, _INTAKE_ITEM_REQUIRED)
@@ -1945,7 +1946,44 @@ INTAKE_EXTRACT_ACCEPTED = envelope({
 }, ["seq", "accepted", "watch", "item"])
 INTAKE_EXTRACT_RESULT = {"anyOf": [INTAKE_EXTRACT_DONE, INTAKE_EXTRACT_ACCEPTED]}
 
+TRANSCRIPT_CURSOR = obj({
+    "inode": {**INTEGER, "minimum": 0},
+    "size": {**INTEGER, "minimum": 0},
+    "offset": {**INTEGER, "minimum": 0},
+})
+TRANSCRIPT_ITEM = obj({
+    "line": {"type": ["integer", "string"]},
+    "occurred": STRING,
+    "rev": STRING,
+    "raw": JSON,
+}, ["line", "occurred", "rev", "raw"])
+TRANSCRIPT_INGEST_INPUT = obj({
+    "host": {**STRING, "pattern": "^[0-9a-f]{8}$"},
+    "file": STRING,
+    "cursor": TRANSCRIPT_CURSOR,
+    "base_version": {**INTEGER, "minimum": 0},
+    "items": array(TRANSCRIPT_ITEM),
+}, ["host"])
+TRANSCRIPT_CURSOR_ENTRY = obj({
+    "value": TRANSCRIPT_CURSOR,
+    "version": INTEGER,
+})
+TRANSCRIPT_INGEST_RESULT = envelope({
+    "data": obj({
+        "host": STRING,
+        "miner_cutover": STRING,
+        "cursors": mapping(TRANSCRIPT_CURSOR_ENTRY),
+    }),
+    "received": INTEGER,
+    "inserted": INTEGER,
+    "cursor": TRANSCRIPT_CURSOR,
+    "version": INTEGER,
+}, ["seq"])
+
 OPERATIONS += [
+    {**operation("transcript.ingest", "transcript-events", TRANSCRIPT_INGEST_RESULT,
+                 TRANSCRIPT_INGEST_INPUT, {"host": "01234567"}, "POST"),
+     "scope": "hooks:ingest"},
     operation("source.list", "sources", envelope({"sources": array(SOURCE)})),
     operation("source.get", "sources/{source}", envelope({"source": SOURCE}),
               obj({"source": STRING}), {"source": "pipeline"}),
