@@ -289,57 +289,69 @@ def _default_provider(which: str, name: str, auth_mode: str, explicit: str = "")
     )
 
 
-def _ask_server_env(run_id: str, step_name: str, try_no: int) -> dict[str, str]:
+def _ask_server_env(
+    run_id: str,
+    step_name: str,
+    try_no: int,
+    *,
+    target: devices.Device | None = None,
+) -> dict[str, str]:
     if not run_id:
         return {}
-    from . import worker_lease, worker_listener
+    from . import remote_worker, worker_lease, worker_listener
 
     attempt_no = max(1, int(try_no or 1))
+    is_remote = bool(target is not None and target.remote)
+    tok = ""
+    base_url = ""
     adopted = worker_lease.current()
     if adopted is not None and adopted.run_id == run_id:
         try:
             tok, base_url = adopted.issue_ask_token(step_name or "ask", attempt_no)
-            return {
-                owner_asks.ASK_TOKEN_ENV: tok,
-                owner_asks.ASK_URL_ENV: base_url,
-                owner_asks.ASK_RUN_ENV: run_id,
-                owner_asks.ASK_STEP_ENV: step_name or "ask",
-                owner_asks.ASK_TRY_ENV: str(attempt_no),
-            }
         except (OSError, worker_lease.WorkerError):
             return {}
-    base_url = worker_listener.current_url()
-    if base_url and paths.DB_FILE.exists():
-        from . import principals
-        from .store import db as db_store
-        from .store import tokens as token_store
+    else:
+        base_url = worker_listener.current_url()
+        if base_url and paths.DB_FILE.exists():
+            from . import principals
+            from .store import db as db_store
+            from .store import tokens as token_store
 
-        if db_store.is_writer():
-            try:
-                with db_store.tx(fenced=False) as c:
-                    row = c.execute("SELECT lease_id FROM runs WHERE id = ?", (run_id,)).fetchone()
-                    lid = int(row["lease_id"]) if row and row["lease_id"] is not None else None
-                    token_store.ensure_key(c)
-                    _, tok = token_store.insert(
-                        c,
-                        principals.owner(),
-                        f"ask:{run_id}:{step_name or 'ask'}:{attempt_no}",
-                        ["inbox:raise", "read"],
-                        kind="ask",
-                        expires=util.iso(util.now() + timedelta(minutes=60)),
-                        lease_id=lid,
-                        run_id=run_id,
-                    )
-                return {
-                    owner_asks.ASK_TOKEN_ENV: tok,
-                    owner_asks.ASK_URL_ENV: base_url,
-                    owner_asks.ASK_RUN_ENV: run_id,
-                    owner_asks.ASK_STEP_ENV: step_name or "ask",
-                    owner_asks.ASK_TRY_ENV: str(attempt_no),
-                }
-            except Exception:
-                return {}
-    return {}
+            if db_store.is_writer():
+                try:
+                    with db_store.tx(fenced=False) as c:
+                        row = c.execute("SELECT lease_id FROM runs WHERE id = ?", (run_id,)).fetchone()
+                        lid = int(row["lease_id"]) if row and row["lease_id"] is not None else None
+                        token_store.ensure_key(c)
+                        _, tok = token_store.insert(
+                            c,
+                            principals.owner(),
+                            f"ask:{run_id}:{step_name or 'ask'}:{attempt_no}",
+                            ["inbox:raise", "read"],
+                            kind="ask",
+                            expires=util.iso(util.now() + timedelta(minutes=60)),
+                            lease_id=lid,
+                            run_id=run_id,
+                        )
+                except Exception:
+                    return {}
+    if not tok:
+        return {}
+    if is_remote and target is not None:
+        return {
+            owner_asks.ASK_TOKEN_ENV: tok,
+            "ARETE_WORKER_URL": remote_worker.worker_url_for_device(target, run_id),
+            owner_asks.ASK_RUN_ENV: run_id,
+            owner_asks.ASK_STEP_ENV: step_name or "ask",
+            owner_asks.ASK_TRY_ENV: str(attempt_no),
+        }
+    return {
+        owner_asks.ASK_TOKEN_ENV: tok,
+        owner_asks.ASK_URL_ENV: base_url,
+        owner_asks.ASK_RUN_ENV: run_id,
+        owner_asks.ASK_STEP_ENV: step_name or "ask",
+        owner_asks.ASK_TRY_ENV: str(attempt_no),
+    }
 
 
 def _settings_ab(settings) -> tuple[str, str, dict | None]:
@@ -1037,7 +1049,7 @@ def launch_kwargs(base: dict, picked: Picked, trip: Trip, trace: tuple[str, str]
         if target.remote or not traits_of(which).delegation_only:
             raise ValueError("controller route lacks local tool-free execution")
         kw.update(tools=[], allowed_tools=[], instructions=[], mcp_config="", add_dirs=[], ask_owner=False)
-    asking = bool(kw.pop("ask_owner", False)) and not target.remote
+    asking = bool(kw.pop("ask_owner", False))
     if target.remote:
         kw["remote"] = target
     else:
@@ -1065,10 +1077,16 @@ def launch_kwargs(base: dict, picked: Picked, trip: Trip, trace: tuple[str, str]
         browser.with_note(kw, owner_asks.WITHHELD)
     elif asking:
         browser.with_note(kw, owner_asks.NOTE)
-        ask_env = _ask_server_env(trace[0], trace[1], try_no)
+        ask_env = _ask_server_env(trace[0], trace[1], try_no, target=target)
         if which in ("claude", "codex"):
-            kw["mcp_config"] = owner_asks.with_server(kw.get("mcp_config") or "", env=ask_env or None)
+            kw["mcp_config"] = owner_asks.with_server(
+                kw.get("mcp_config") or "",
+                env=ask_env or None,
+                remote=target.remote,
+            )
             kw["allowed_tools"] = [*(kw.get("allowed_tools") or []), owner_asks.RULE]
+            if target.remote and which == "claude":
+                kw["ask_owner_remote"] = True
         elif which == "pi":
             kw["ask_owner"] = True
             if ask_env:
@@ -1286,6 +1304,10 @@ def attempt(which: str, name: str, prompt: str, cwd: Path | str, resume: Session
     auth = auth or (authentication(name, which, cfg=cfg, device=target) if which != REPLAY else accounts.Auth())
     if target.remote and which == "claude":
         kw["leaf"] = f"{record.slug(trace[1])}-{try_no}"
+        kw["run_id"] = trace[0]
+        kw["node"] = trace[1]
+        kw["try_no"] = max(1, int(try_no or 1))
+        kw["step_id"] = step_id
     route = route or {}
     rver = runner_version or record.runner_version_of(which)
     on_local = route.get("credential") == "local"

@@ -880,7 +880,11 @@ class Recorder:
                     continue
                 self.path = candidate
                 break
-            stream_tag = str(step_id) if step_id is not None else (self.path.name.removesuffix(RECORD_SUFFIX) if self.path else base_slug)
+            is_remote = str(header.get("device") or "") not in ("", "local")
+            if is_remote:
+                stream_tag = f"rec-{self.path.name.removesuffix(RECORD_SUFFIX) if self.path else base_slug}"
+            else:
+                stream_tag = str(step_id) if step_id is not None else (self.path.name.removesuffix(RECORD_SUFFIX) if self.path else base_slug)
             self._stream_name = f"record:{stream_tag}"
         else:
             try:

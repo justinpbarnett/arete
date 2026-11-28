@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from . import paths, refusals, util
 
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=30", "-o", "ForwardAgent=no"]
+REACHES = ("socket", "tcp", "tailnet")
 SSH_FAILED = 255
 SSH_FAILED_BEFORE_SENDING = re.compile(r"Could not resolve hostname|ssh: connect to host|kex_exchange_identification|"
                                        r"banner exchange|Host key verification failed|Permission denied \(")
@@ -34,10 +36,21 @@ class Device:
     via: Device | None = None
     known_hosts: str = ""
     turns: str = ""
+    reach: str = ""
 
     @property
     def remote(self) -> bool:
         return self.kind != "local"
+
+    @property
+    def effective_reach(self) -> str:
+        if self.reach:
+            return self.reach
+        if self.kind in ("proxmox", "exe") or self.exe_sandbox:
+            return "socket"
+        if self.kind == "ssh":
+            return "tailnet"
+        return ""
 
     def view(self) -> dict:
         return {"name": self.name, "kind": self.kind, "host": self.host, "dir": self.dir if self.remote else "",
@@ -63,8 +76,8 @@ def is_exe_vm(host: str) -> bool:
     return host.rpartition("@")[2].endswith(EXE_VM_DOMAIN)
 
 
-def ssh_argv(d: Device) -> list[str]:
-    argv = ["ssh", *SSH_OPTIONS]
+def ssh_argv(d: Device, *, before_options: Sequence[str] = ()) -> list[str]:
+    argv = ["ssh", *before_options, *SSH_OPTIONS]
     if d.known_hosts:
         argv += ["-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "KnownHostsCommand=none",
                  "-o", f"UserKnownHostsFile=\"{d.known_hosts.replace('%', '%%')}\""]

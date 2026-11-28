@@ -27,6 +27,7 @@ WORKER_ONLY_OPERATIONS = {
     "lease.release",
     "run.append",
     "step.report",
+    "step.place",
     "run.note",
     "run.settle",
     "run.ask_token",

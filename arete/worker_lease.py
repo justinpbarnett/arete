@@ -206,6 +206,24 @@ class WorkerClient:
             lease_header=lease_header,
         )
 
+    def place_step(
+        self,
+        run_id: str,
+        node: str,
+        try_no: int,
+        body: dict,
+        token: str,
+        lease_header: str,
+    ) -> tuple[int, dict]:
+        return self.request(
+            "POST",
+            f"/api/v1/runs/{quote(run_id, safe='')}/steps/{quote(node, safe='')}/{int(try_no)}/place",
+            body,
+            bearer=token,
+            lease_header=lease_header,
+            timeout=90.0,
+        )
+
     def note_run(self, run_id: str, body: dict, token: str, lease_header: str) -> tuple[int, dict]:
         return self.request(
             "POST",
@@ -347,6 +365,14 @@ class AdoptedLease:
             lambda: self.client.report_step(self.run_id, node, try_no, body, self.token, self.header)
         )
         if status != 200:
+            raise WorkerError(status, str(data.get("code") or "invalid_input"), str(data.get("detail") or data.get("error") or data))
+        return data
+
+    def place_step(self, node: str, try_no: int, body: dict) -> dict:
+        status, data = self._retry_http(
+            lambda: self.client.place_step(self.run_id, node, try_no, body, self.token, self.header)
+        )
+        if status not in (200, 201):
             raise WorkerError(status, str(data.get("code") or "invalid_input"), str(data.get("detail") or data.get("error") or data))
         return data
 

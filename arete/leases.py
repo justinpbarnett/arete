@@ -409,20 +409,24 @@ def http_claim(
         if device_version:
             update_fields["device_version"] = device_version
         updated = device_store.update_lease_fields(c, lease_id, update_fields)
-        run_updates: dict[str, object] = {"lease_id": lease_id}
-        if pid is not None and pid > 0:
-            run_updates["pid"] = int(pid)
-        if engine_sha and not run_row["engine_sha"]:
-            run_updates["engine_sha"] = engine_sha
-        if schema_version is not None and run_row["schema_version"] is None:
-            run_updates["schema_version"] = int(schema_version)
-        from .store import writes
+        from . import remote_worker
 
-        writes.update("runs", run_id, run_updates)
+        claim_spec = remote_worker.claim_spec_for_lease(lease_id, run_id)
+        if claim_spec is None:
+            run_updates: dict[str, object] = {"lease_id": lease_id}
+            if pid is not None and pid > 0:
+                run_updates["pid"] = int(pid)
+            if engine_sha and not run_row["engine_sha"]:
+                run_updates["engine_sha"] = engine_sha
+            if schema_version is not None and run_row["schema_version"] is None:
+                run_updates["schema_version"] = int(schema_version)
+            from .store import writes
+
+            writes.update("runs", run_id, run_updates)
         with event_store.request_scope(f"lease:{lease_id}"):
             emit_changed(c, updated)
         seq = event_store.metadata(c)["head"]
-    return {
+    result: dict[str, object] = {
         "seq": seq,
         "lease": view(updated),
         "token": token_text,
@@ -430,6 +434,9 @@ def http_claim(
         "ttl_seconds": TTL_SECONDS,
         "heartbeat_seconds": int(RENEW_SECONDS),
     }
+    if claim_spec is not None:
+        result["spec"] = claim_spec
+    return result
 
 
 def http_heartbeat(
@@ -496,7 +503,7 @@ def http_release(
     node: str = "worker",
     streams: dict[str, int] | None = None,
 ) -> dict:
-    from . import run_streams
+    from . import remote_worker, run_streams
 
     actor = f"run:{run_id}/{node or 'worker'}" if run_id else f"lease:{lease_id}"
     final_outcome = outcome if outcome in ("released", "deleted", "kept", "") else "released"
@@ -504,8 +511,16 @@ def http_release(
     with principals.acting(actor), event_store.request_scope(f"lease:{lease_id}"), foundation.tx(fenced=False) as c:
         lease_row = _check_lease_fence_in_tx(c, lease_id, epoch, run_id)
         effective_run_id = lease_row.get("run_id") or run_id
+        is_attempt = remote_worker.placement_for_lease(lease_id, str(effective_run_id or "")) is not None
         if effective_run_id:
-            missing = run_streams.check_streams_complete_in_tx(c, str(effective_run_id), streams, now_iso=now_iso)
+            missing = run_streams.check_streams_complete_in_tx(
+                c,
+                str(effective_run_id),
+                streams,
+                now_iso=now_iso,
+                lease_id=lease_id,
+                is_attempt_lease=is_attempt,
+            )
             if missing:
                 raise contract.Problem(
                     "streams_incomplete",
@@ -522,11 +537,14 @@ def http_release(
         emit_changed(c, updated)
         seq = event_store.metadata(c)["head"]
     wake(lease_id)
+    remote_worker.wake_supervisor()
     engine_copy.prune_unused()
     return {"seq": seq, "lease": view(updated)}
 
 
 def http_revoke(lease_id: int, *, reason: str = "") -> dict:
+    from . import remote_worker
+
     now_iso = util.iso()
     with foundation.tx(fenced=False) as c:
         row = c.execute("SELECT * FROM leases WHERE id = ?", (lease_id,)).fetchone()
@@ -546,6 +564,7 @@ def http_revoke(lease_id: int, *, reason: str = "") -> dict:
             updated = dict(row)
         seq = event_store.metadata(c)["head"]
     wake(lease_id)
+    remote_worker.wake_supervisor()
     engine_copy.prune_unused()
     return {"seq": seq, "lease": view(updated)}
 
@@ -804,30 +823,41 @@ def lapse(
                 from .store import runs as run_store
 
                 rid = str(updated["run_id"])
-                outbox_store.hold_for_lapsed_lease(c, rid, recheck_now, reason="lease lapsed")
                 run_row = c.execute("SELECT * FROM runs WHERE id = ?", (rid,)).fetchone()
-                if run_row is not None and run_row["status"] == "running":
-                    rdict = run_store.run_row(run_row)
-                    status = record.dead_status_in_tx(c, rdict)
-                    summary = record.STOPPED if status == "stopped" else record.INTERRUPTED
-                    settled = run_store.settle(
-                        rid,
-                        {"status": status, "finished": recheck_now, "summary": summary},
-                        end_line=f"{status}: {summary}",
-                        release_lease=False,
-                    )
-                    if settled is not None:
-                        if rdict["kind"] in record.TICKET_KINDS and (rdict["kind"] != "pipeline" or status == "failed"):
-                            insights_store.release_interrupted_feedback(rid)
-                        foundation.after_commit(
-                            lambda r=rid, st=status, fin=recheck_now, sm=summary: record.mark(
-                                r, "result", at=fin, status=st, summary=sm,
-                            )
+                is_attempt_lease = (
+                    run_row is not None
+                    and run_row["lease_id"] is not None
+                    and int(run_row["lease_id"]) != int(updated["id"])
+                )
+                if is_attempt_lease:
+                    foundation.after_commit(lambda r=rid: run_streams.notify(r))
+                else:
+                    outbox_store.hold_for_lapsed_lease(c, rid, recheck_now, reason="lease lapsed")
+                    if run_row is not None and run_row["status"] == "running":
+                        rdict = run_store.run_row(run_row)
+                        status = record.dead_status_in_tx(c, rdict)
+                        summary = record.STOPPED if status == "stopped" else record.INTERRUPTED
+                        settled = run_store.settle(
+                            rid,
+                            {"status": status, "finished": recheck_now, "summary": summary},
+                            end_line=f"{status}: {summary}",
+                            release_lease=False,
                         )
-                        foundation.after_commit(lambda r=rid: run_streams.notify(r))
+                        if settled is not None:
+                            if rdict["kind"] in record.TICKET_KINDS and (rdict["kind"] != "pipeline" or status == "failed"):
+                                insights_store.release_interrupted_feedback(rid)
+                            foundation.after_commit(
+                                lambda r=rid, st=status, fin=recheck_now, sm=summary: record.mark(
+                                    r, "result", at=fin, status=st, summary=sm,
+                                )
+                            )
+                            foundation.after_commit(lambda r=rid: run_streams.notify(r))
             lapsed.append(int(updated["id"]))
     for lid in lapsed:
         wake(lid)
     if lapsed:
+        from . import remote_worker
+
+        remote_worker.wake_supervisor()
         engine_copy.prune_unused()
     return lapsed

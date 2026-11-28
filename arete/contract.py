@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 43
+MINOR = 44
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -1277,7 +1277,8 @@ LEASE_CLAIM_RESULT = envelope({
     "header": STRING,
     "ttl_seconds": INTEGER,
     "heartbeat_seconds": INTEGER,
-})
+    "spec": mapping(JSON),
+}, required=["seq", "lease", "token", "header", "ttl_seconds", "heartbeat_seconds"])
 LEASE_HEARTBEAT_RESULT = envelope({
     "lease": LEASE,
     "controls": array(LEASE_CONTROL),
@@ -1339,9 +1340,53 @@ OPERATIONS += [
                    "cost_usd": NUMBER, "cost_nusd": NULL_INT, "paid_nusd": NULL_INT, "price_version": STRING,
                    "tokens_in": INTEGER, "tokens_out": INTEGER, "cache_read": INTEGER, "cache_write": INTEGER,
                    "turns": INTEGER, "seconds": NUMBER, "api_seconds": NUMBER, "first_context_tokens": INTEGER,
-                   "error": STRING, "text": STRING, "write_mark": BOOLEAN}, ["run", "node", "try"]),
+                   "error": STRING, "text": STRING, "write_mark": BOOLEAN,
+                   "returncode": INTEGER, "timed_out": BOOLEAN, "stderr": STRING,
+                   "last_seq": INTEGER, "worker_report": BOOLEAN}, ["run", "node", "try"]),
               {"run": "pip-demo-1", "node": "plan", "try": "1", "ok": True, "runner": "replay"},
               "PUT", errors=("stale_report", "invalid_state", "lease_fenced", "lease_expired")),
+    operation("step.place", "runs/{run}/steps/{node}/{try}/place",
+              envelope({
+                  "run": STRING,
+                  "node": STRING,
+                  "try": INTEGER,
+                  "lease": LEASE,
+                  "stream": STRING,
+                  "worker_url": STRING,
+                  "worker_path": STRING,
+                  "stdin_sha256": STRING,
+              }),
+              obj({
+                  "run": STRING,
+                  "node": STRING,
+                  "try": STRING,
+                  "argv": array(STRING),
+                  "cwd": STRING,
+                  "env": mapping(STRING),
+                  "stdin_b64": STRING,
+                  "stdin_sha256": STRING,
+                  "device": STRING,
+                  "device_spec": mapping(JSON),
+                  "timeout": NUMBER,
+                  "merge_stderr": BOOLEAN,
+                  "settle_answer": BOOLEAN,
+                  "stream": STRING,
+                  "filename": STRING,
+                  "leaf": STRING,
+                  "step_id": NULL_INT,
+                  "runner": STRING,
+                  "model": STRING,
+                  "ask_owner": BOOLEAN,
+              }, ["run", "node", "try", "argv", "cwd", "device"]),
+              {
+                  "run": "pip-demo-1",
+                  "node": "agent",
+                  "try": "1",
+                  "argv": ["claude", "-p"],
+                  "cwd": "~",
+                  "device": "box",
+              },
+              "POST", errors=("invalid_state", "lease_fenced", "lease_expired", "validation"), success_status=201),
     operation("run.note", "runs/{run}/note", envelope({"run": RUN, "draft": JSON}, ["seq", "run"]),
               obj({"run": STRING, "fields": mapping(JSON), "status": STRING, "expect": array(STRING),
                    "base_version": INTEGER, "node": STRING, "pin": mapping(JSON), "task_state": mapping(JSON),
