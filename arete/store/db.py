@@ -224,6 +224,9 @@ MONEY_BACKFILL_SCHEMA = 73
 RUNS_FOREIGN_KEYS_SCHEMA = 74
 RUN_LEASES_SCHEMA = 75
 RUNS_ONE_LIVE_SCHEMA = 76
+INTAKE_EXPAND_SCHEMA = 77
+INTAKE_BACKFILL_SCHEMA = 78
+INTAKE_SEEN_CONTRACT_SCHEMA = 79
 TASK_ADMISSION_CAPABILITY = "task_admission_v1"
 ACTIVE_LINE_VALIDATOR_CAPABILITY = "active_line_validator_v1"
 MONEY_INTEGER_READERS_CAPABILITY = "money_integer_readers_v1"
@@ -255,7 +258,8 @@ NEEDED = max(m.n for m in _CHAIN if m.phase != "contract"
                              REF_FIELDS_EXPAND_SCHEMA, RESEARCH_BLOB_EXPAND_SCHEMA, TRIAGE_VERDICTS_EXPAND_SCHEMA,
                              SOURCES_EXPAND_SCHEMA, SOURCES_BACKFILL_SCHEMA,
                              MONEY_EXPAND_SCHEMA, MONEY_BACKFILL_SCHEMA,
-                             RUNS_FOREIGN_KEYS_SCHEMA, RUN_LEASES_SCHEMA))
+                             RUNS_FOREIGN_KEYS_SCHEMA, RUN_LEASES_SCHEMA,
+                             INTAKE_EXPAND_SCHEMA, INTAKE_BACKFILL_SCHEMA))
 MIGRATE_WAIT_SECONDS = 60
 _CHECKED = set()
 _OWNER = threading.local()
@@ -485,7 +489,7 @@ def contract_blockers(conn, n):
             blockers.append(problem)
     elif n in (DEVICES_CONTRACT_SCHEMA, OUTBOX_CONTRACT_SCHEMA, PR_REFS_RECONCILE_SCHEMA,
                RUNS_ISSUE_CONTRACT_SCHEMA, RESEARCH_BLOB_CONTRACT_SCHEMA, TRIAGE_VERDICTS_CONTRACT_SCHEMA,
-               RUNS_ONE_LIVE_SCHEMA):
+               RUNS_ONE_LIVE_SCHEMA, INTAKE_SEEN_CONTRACT_SCHEMA):
         beat = control.database_beat()
         if problem := workspace_serve_blocker(beat, n):
             blockers.append(problem)
