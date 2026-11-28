@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 43
+MINOR = 44
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -819,18 +819,29 @@ ACCOUNT_STATUS = obj({
     "usable": BOOLEAN,
     "problems": array(STRING),
 })
-CONNECTOR_VIEW = obj({
-    **dict.fromkeys(("id", "name", "service", "driver", "level", "path", "content_version", "status"), STRING),
-    **dict.fromkeys(("account", "endpoint"), NULL_TEXT),
-    "enabled": BOOLEAN,
-    "protected": BOOLEAN,
-    "usable": BOOLEAN,
-    "version": INTEGER,
-    "options": mapping(STRING),
-    "secrets": mapping(STRING),
-    "problems": array(STRING),
-    "account_status": {"anyOf": [ACCOUNT_STATUS, {"type": "null"}]},
-})
+CONNECTOR_VIEW = obj(
+    {
+        **dict.fromkeys(("id", "name", "service", "driver", "level", "path", "content_version", "status"), STRING),
+        **dict.fromkeys(("account", "endpoint"), NULL_TEXT),
+        "enabled": BOOLEAN,
+        "protected": BOOLEAN,
+        "usable": BOOLEAN,
+        "version": INTEGER,
+        "options": mapping(STRING),
+        "secrets": mapping(STRING),
+        "problems": array(STRING),
+        "account_status": {"anyOf": [ACCOUNT_STATUS, {"type": "null"}]},
+        "references_ok": BOOLEAN,
+        "source_count": NULL_INT,
+        "sources": {"anyOf": [array(STRING), {"type": "null"}]},
+        "targets": {"anyOf": [array(STRING), {"type": "null"}]},
+    },
+    required=[
+        "id", "name", "service", "driver", "level", "path", "content_version", "status",
+        "account", "endpoint", "enabled", "protected", "usable", "version",
+        "options", "secrets", "problems", "account_status",
+    ],
+)
 
 
 def secret_operation(action, suffix, result, method="GET", internal=False):

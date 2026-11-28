@@ -172,9 +172,27 @@ def parse_status_payload(body: str) -> str:
     return state
 
 
+def _connector_client(item: dict) -> gh.Client | None:
+    from . import connectors, outbox_config
+
+    target_name = str(item.get("target") or "").strip()
+    if not target_name or target_name == "github":
+        return None
+    try:
+        connector_id = outbox_config.target_for(target_name).connector
+    except ValueError as error:
+        raise connectors.ConnectorError(str(error)) from error
+    if not connector_id or connector_id == "github":
+        return None
+    return gh.Client.from_connector(connector_id)
+
+
 def _comment_send(item: dict, body: str) -> senders.SendResult:
     repo, number = _parse_issue(item["object"])
     full_body = senders.rendered_github_body(body, item["marker"])
+    if (client := _connector_client(item)) is not None:
+        comment_id, url = client.create_comment(repo, number, full_body)
+        return senders.SendResult(external_id=comment_id, external_url=url)
     comment_id, url = gh.api_create_comment(repo, number, full_body)
     return senders.SendResult(external_id=comment_id, external_url=url)
 
@@ -183,7 +201,8 @@ def _comment_look(item: dict, since_iso: str) -> senders.LookResult:
     repo, number = _parse_issue(item["object"])
     params = {"since": since_iso, "per_page": 100}
     path = f"repos/{repo}/issues/{number}/comments"
-    rows = gh.api_list(path, params, strict=True)
+    client = _connector_client(item)
+    rows = client.list_comments(repo, number, since=since_iso, per_page=100) if client is not None else gh.api_list(path, params, strict=True)
     needle = f"<!-- {item['marker']} -->"
     query_str = urlencode(params)
     for row in rows:
@@ -208,6 +227,9 @@ def _comment_look(item: dict, since_iso: str) -> senders.LookResult:
 def _reply_send(item: dict, body: str) -> senders.SendResult:
     repo, number, comment_id = _parse_reply(item["object"])
     full_body = senders.rendered_github_body(body, item["marker"])
+    if (client := _connector_client(item)) is not None:
+        reply_id, url = client.create_reply(repo, number, comment_id, full_body)
+        return senders.SendResult(external_id=reply_id, external_url=url)
     reply_id, url = gh.api_create_reply(repo, number, comment_id, full_body)
     return senders.SendResult(external_id=reply_id, external_url=url)
 
@@ -216,7 +238,8 @@ def _reply_look(item: dict, since_iso: str) -> senders.LookResult:
     repo, number, _ = _parse_reply(item["object"])
     params = {"since": since_iso, "per_page": 100}
     path = f"repos/{repo}/pulls/{number}/comments"
-    rows = gh.api_list(path, params, strict=True)
+    client = _connector_client(item)
+    rows = client.list_pull_comments(repo, number, since=since_iso, per_page=100) if client is not None else gh.api_list(path, params, strict=True)
     needle = f"<!-- {item['marker']} -->"
     query_str = urlencode(params)
     for row in rows:
@@ -240,35 +263,52 @@ def _reply_look(item: dict, since_iso: str) -> senders.LookResult:
 
 def _issue_send(item: dict, body: str) -> senders.SendResult:
     obj = item["object"]
+    client = _connector_client(item)
     if "#" in obj:
         repo, number = _parse_issue(obj)
         payload = parse_issue_payload(body, is_edit=True)
         full_body = senders.rendered_github_body(str(payload["body"]), item["marker"])
+        if client is not None:
+            res = client.edit_issue(repo, number, body=full_body)
+            return senders.SendResult(
+                external_id=str(number),
+                external_url=str(res.get("html_url") or gh.issue_url(repo, number)),
+            )
         gh.issue_edit_body(repo, number, full_body)
         return senders.SendResult(external_id=str(number), external_url=gh.issue_url(repo, number))
     repo = _parse_repo(obj)
     payload = parse_issue_payload(body, is_edit=False)
     labels = list(payload["labels"])
+    full_body = senders.rendered_github_body(str(payload["body"]), item["marker"])
+    if client is not None:
+        number, url = client.create_issue(repo, str(payload["title"]), full_body, labels=labels)
+        return senders.SendResult(external_id=str(number), external_url=url)
     if labels:
         _ensure_labels(repo, labels)
-    full_body = senders.rendered_github_body(str(payload["body"]), item["marker"])
     number, url = gh.api_create_issue(repo, str(payload["title"]), full_body, labels=labels)
     return senders.SendResult(external_id=str(number), external_url=url)
 
 
 def _issue_look(item: dict, since_iso: str) -> senders.LookResult:
     obj = item["object"]
+    client = _connector_client(item)
     if "#" in obj:
         repo, number = _parse_issue(obj)
         payload = parse_issue_payload(str(item.get("body") or ""), is_edit=True)
         expected = senders.rendered_github_body(str(payload["body"]), item["marker"]).replace("\r\n", "\n").rstrip()
-        current = gh.issue_body(repo, number).replace("\r\n", "\n").rstrip()
+        if client is not None:
+            issue_data = client.get_issue(repo, number)
+            current = str(issue_data.get("body") or "").replace("\r\n", "\n").rstrip()
+            issue_url = str(issue_data.get("html_url") or gh.issue_url(repo, number))
+        else:
+            current = gh.issue_body(repo, number).replace("\r\n", "\n").rstrip()
+            issue_url = gh.issue_url(repo, number)
         needle = f"<!-- {item['marker']} -->"
         if current == expected or needle in current:
             return senders.LookResult(
                 found=True,
                 external_id=str(number),
-                external_url=gh.issue_url(repo, number),
+                external_url=issue_url,
                 summary=f"issue view {repo}#{number}: body matched",
             )
         return senders.LookResult(
@@ -286,7 +326,7 @@ def _issue_look(item: dict, since_iso: str) -> senders.LookResult:
         "per_page": 100,
     }
     path = f"repos/{repo}/issues"
-    rows = gh.api_list(path, params, strict=True)
+    rows = client.issues(repo, **params) if client is not None else gh.api_list(path, params, strict=True)
     needle = f"<!-- {item['marker']} -->"
     query_str = urlencode(params)
     issues_seen = 0
@@ -317,6 +357,12 @@ def _label_send(item: dict, body: str) -> senders.SendResult:
     payload = parse_label_payload(body)
     add = list(payload["add"])
     remove = list(payload["remove"])
+    if (client := _connector_client(item)) is not None:
+        if add:
+            client.add_labels(repo, number, add)
+        for lb in remove:
+            client.remove_label(repo, number, lb)
+        return senders.SendResult(external_id=str(number), external_url=gh.issue_url(repo, number))
     if add:
         _ensure_labels(repo, add)
     if add or remove:
@@ -330,7 +376,8 @@ def _label_look(item: dict, since_iso: str) -> senders.LookResult:
     add = set(payload["add"])
     remove = set(payload["remove"])
     path = f"repos/{repo}/issues/{number}/labels"
-    rows = gh.api_list(path, strict=True)
+    client = _connector_client(item)
+    rows = client.list_labels(repo, number) if client is not None else gh.api_list(path, strict=True)
     current = {str(row.get("name") or "") for row in rows if row.get("name")}
     if add <= current and remove.isdisjoint(current):
         return senders.LookResult(
@@ -350,6 +397,12 @@ def _label_look(item: dict, since_iso: str) -> senders.LookResult:
 def _status_send(item: dict, body: str) -> senders.SendResult:
     repo, number = _parse_issue(item["object"])
     state = parse_status_payload(body)
+    if (client := _connector_client(item)) is not None:
+        res = client.edit_issue(repo, number, state=state)
+        return senders.SendResult(
+            external_id=str(number),
+            external_url=str(res.get("html_url") or gh.issue_url(repo, number)),
+        )
     if state == "closed":
         gh.issue_close(repo, number)
     else:
@@ -361,12 +414,18 @@ def _status_look(item: dict, since_iso: str) -> senders.LookResult:
     repo, number = _parse_issue(item["object"])
     wanted = parse_status_payload(str(item.get("body") or "{}"))
     expected = "CLOSED" if wanted == "closed" else "OPEN"
-    current = gh.issue_state(repo, number)
+    if (client := _connector_client(item)) is not None:
+        issue_data = client.get_issue(repo, number)
+        current = str(issue_data.get("state") or "").upper()
+        issue_url = str(issue_data.get("html_url") or gh.issue_url(repo, number))
+    else:
+        current = gh.issue_state(repo, number)
+        issue_url = gh.issue_url(repo, number)
     if current == expected:
         return senders.LookResult(
             found=True,
             external_id=str(number),
-            external_url=gh.issue_url(repo, number),
+            external_url=issue_url,
             summary=f"issue_state {repo}#{number}: {current}",
         )
     return senders.LookResult(
