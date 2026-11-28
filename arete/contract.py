@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 36
+MINOR = 38
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -254,7 +254,8 @@ RESOURCE = {
     "line": LINE,
     "view": VIEW,
     "step": obj({"id": INTEGER, "run_id": STRING, "name": STRING, "model": STRING, "runner": STRING,
-                 "cost_usd": NUMBER, "seconds": NUMBER,
+                 "cost_usd": NUMBER, "paid_usd": NULL_NUM, "price_version": NULL_TEXT, "auth_mode": NULL_TEXT,
+                 "seconds": NUMBER,
                  "settings_sha": NULL_TEXT,
                  "settings": {"type": ["object", "null"], "additionalProperties": JSON},
                  "inputs": {"type": ["array", "null"], "items": mapping(JSON)},
@@ -687,6 +688,13 @@ NODE_STATS = obj({
     "passRate": NULL_INT,
     "medianSeconds": NULL_NUM,
 })
+INSIGHT_CHART = {**STRING, "enum": ["shipped", "flow", "needs-you", "cost", "grid", "burnup", "evals", "jev"]}
+INSIGHT_FIELDS = {
+    "chart": INSIGHT_CHART,
+    "series": JSON,
+    "derived_seq": INTEGER,
+    "stale": BOOLEAN,
+}
 ADW_STATS_FIELDS = {
     "runs": INTEGER,
     "passRate": NULL_INT,
@@ -787,6 +795,24 @@ OPERATIONS += [
     operation("adw.stats", "config/adw/{name}/stats",
               envelope(ADW_STATS_FIELDS),
               obj({"name": CONFIG_NAME}), {"name": "feature"}),
+    {**operation(
+        "insight.get",
+        "insights/{chart}",
+        envelope(INSIGHT_FIELDS),
+        obj(
+            {
+                "chart": INSIGHT_CHART,
+                "days": STRING,
+                "by": STRING,
+                "min_seq": STRING,
+                "price_version": STRING,
+                "run_id": STRING,
+                "step": STRING,
+            },
+            ["chart"],
+        ),
+        {"chart": "cost"},
+    ), "scope": "read"},
     operation("config.versions", "config/{kind}/{name}/versions",
               envelope({"versions": array(STRING), "entries": array(CONFIG_VERSION)}, required=["seq", "versions"]),
               obj(CONFIG_ID), CONFIG_EXAMPLE),
@@ -1157,6 +1183,31 @@ LEASE = obj({
     "last_sweep_error": STRING,
     "version": INTEGER,
     "streams": array(mapping(JSON)),
+    "engine_sha": STRING,
+    "schema_version": NULL_INT,
+    "line_shape": STRING,
+}, [
+    "id", "subject", "run_id", "device", "device_version", "epoch", "created", "renewed", "expires",
+    "released", "outcome", "kept_reason", "vm_name", "vmid", "ready", "address", "host_key_fingerprint",
+    "sweep_attempts", "last_sweep", "last_sweep_error", "version", "streams",
+])
+LEASE_CONTROL = obj({
+    "id": INTEGER,
+    "kind": STRING,
+    "payload": mapping(JSON),
+    "created": STRING,
+})
+LEASE_CLAIM_RESULT = envelope({
+    "lease": LEASE,
+    "token": STRING,
+    "header": STRING,
+    "ttl_seconds": INTEGER,
+    "heartbeat_seconds": INTEGER,
+})
+LEASE_HEARTBEAT_RESULT = envelope({
+    "lease": LEASE,
+    "controls": array(LEASE_CONTROL),
+    "stop_asked": BOOLEAN,
 })
 RUN_SANDBOX = envelope({
     "device": STRING,
@@ -1176,6 +1227,21 @@ OPERATIONS += [
               obj({"run": STRING, "device": STRING, "open": STRING}, [])),
     operation("lease.get", "leases/{lease}", envelope({"lease": LEASE}),
               obj({"lease": STRING}), {"lease": "L-1"}, errors=("lease_fenced", "lease_expired")),
+    operation("lease.claim", "leases", LEASE_CLAIM_RESULT,
+              obj({"engine_sha": STRING, "line_shape": STRING, "schema_version": INTEGER,
+                   "pid": INTEGER, "device": STRING, "device_version": STRING, "node": STRING},
+                  ["engine_sha", "line_shape"]),
+              {"engine_sha": "abc123def456", "line_shape": "v1"}, "POST",
+              errors=("lease_fenced", "lease_expired"), success_status=201),
+    operation("lease.heartbeat", "leases/{lease}/heartbeat", LEASE_HEARTBEAT_RESULT,
+              obj({"lease": STRING, "hold_seconds": NUMBER, "node": STRING}, ["lease"]),
+              {"lease": "L-1"}, "POST", errors=("lease_fenced", "lease_expired")),
+    operation("lease.release", "leases/{lease}/release", envelope({"lease": LEASE}),
+              obj({"lease": STRING, "outcome": STRING, "node": STRING}, ["lease"]),
+              {"lease": "L-1"}, "POST", errors=("lease_fenced", "lease_expired")),
+    operation("lease.revoke", "leases/{lease}/revoke", envelope({"lease": LEASE}),
+              obj({"lease": STRING, "reason": STRING}, ["lease"]),
+              {"lease": "L-1"}, "POST"),
     operation("run.sandbox", "runs/{run}/sandbox", RUN_SANDBOX,
               obj({"run": STRING}), {"run": "pip-demo-1"}),
     operation("push.list", "push/subscriptions", envelope({"subscriptions": array(PUSH_SUBSCRIPTION)})),
@@ -1917,6 +1983,7 @@ ALIAS_ROUTES = (
     ("GET", "/api/health", "get_health"),
     ("GET", "/api/triage", "get_triage"),
     ("GET", "/api/outcomes", "get_outcomes"),
+    ("GET", "/api/insights/*", "get_insight"),
     ("GET", "/api/find", "get_find"),
     ("GET", "/api/usage", "get_usage"),
     ("GET", "/api/settings", "get_settings"),

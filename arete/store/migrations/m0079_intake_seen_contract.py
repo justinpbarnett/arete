@@ -5,7 +5,7 @@ PHASE = "contract"
 
 def apply(conn) -> None:
     from arete.store import db
-    from arete.store.migrations.m0073_intake_seen_backfill import backfill_seen_rows
+    from arete.store.migrations.m0078_intake_seen_backfill import backfill_seen_rows
 
     backfill_seen_rows(conn)
     conn.execute("DROP TABLE IF EXISTS seen")
