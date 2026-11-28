@@ -17,7 +17,7 @@ import { ReasonBox, fixture, fixtureRevision, replayLast } from "./ui-actions.js
 import { SessionBox } from "./ui-sessions.js";
 import { RunFocus, RunQueue, RunSubtitle } from "./ui-run.js";
 import { TopBar } from "./ui-topbar.js";
-import { PromptCrumbs, PromptFocus, PromptQueue, PromptSubtitle } from "./ui-prompts.js";
+import { PromptAuxiliary, PromptCrumbs, PromptFocus, PromptQueue, PromptSubtitle } from "./ui-prompts.js";
 import { browserPaired, clientNotice, staleWrite } from "./ui-notice.js";
 import { ConsoleDock, consoleOpen } from "./ui-console.js";
 
@@ -118,8 +118,14 @@ function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
     case "run": return [runQueueBody({ view: runs, route, retry }), html`
       ${runs.detail?.run?.status === "needs-info" ? html`<${RunQuestions} resource=${snapshot.questions} run=${runs.id} retry=${retry} />` : null}
       <${RunFocus} key=${runs.id} view=${runs} now=${now} retry=${retry} />`];
-    case "prompts": return [html`<${PromptQueue} route=${route} view=${prompts} retry=${retry} />`,
-      html`<${PromptFocus} route=${route} view=${prompts} retry=${retry} />`];
+    case "prompts": {
+      const hasAux = Boolean(prompts?.detail && prompts.selectedKind === "prompt" && (!prompts.detail.kind || prompts.detail.kind === "prompt"));
+      return [
+        html`<${PromptQueue} route=${route} view=${prompts} retry=${retry} />`,
+        html`<${PromptFocus} route=${route} view=${prompts} retry=${retry} />`,
+        hasAux ? html`<${PromptAuxiliary} route=${route} view=${prompts} />` : null,
+      ];
+    }
     case "insights": return [html`<${InsightsQueue} route=${route} />`, html`<${InsightsFocus} route=${route} />`];
     case "settings": return [html`<${SettingsQueue} route=${route} />`, html`<${SettingsFocus} route=${route} resources=${resources} now=${now} retry=${retry} />`];
     default: return [html`<${NotPorted} screen=${route.screen} />`, null];
@@ -135,7 +141,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
       : route.screen === "prompts" ? promptsPage(prompts)
         : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
           : data[route.screen](route);
-  const [queue, focus] = panels({ route, snapshot, resources, now, retry, runs, prompts });
+  const [queue, focus, auxiliary] = panels({ route, snapshot, resources, now, retry, runs, prompts });
   const parent = route.screen === "triage" && route.path[0]
     ? ["#triage", "Back to triage"]
     : selectedInbox(route) && route.screen === "outbox"
@@ -167,6 +173,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
       <div class=${`pane-grid${focus ? "" : " single"}`}>
         <${Pane} name="queue" label=${page.queue}>${actionList ? html`<${List} id="action-fixture" controller=${actionList} queue=${true} />` : queue}<//>
         ${focus ? html`<${Pane} name="focus" label=${page.focus}>${focus}<//>` : null}
+        ${auxiliary ? html`<${Pane} name="auxiliary" label=${page.extra || "Details"}>${auxiliary}<//>` : null}
       </div>
       <${KeyBar} />
       ${actionList ? html`<button class="fixture-replay" type="button" onClick=${replayLast}>Replay last request</button>` : null}

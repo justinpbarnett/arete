@@ -276,8 +276,8 @@ function insert() {
   const list = focusedList();
   const scope = list && cursorRow(list);
   const fields = [...(scope?.querySelectorAll("textarea, input, [contenteditable]") ?? []),
-    ...paneElements(pane.value).flatMap((el) => [...el.querySelectorAll(".ops-form textarea, .ops-form input, .tr-detail textarea, .tr-detail input")]),
-    ...paneElements("focus").flatMap((el) => [...el.querySelectorAll(".tr-detail textarea, .tr-detail input, .ops-form textarea, .ops-form input")])];
+    ...paneElements(pane.value).flatMap((el) => [...el.querySelectorAll(".pr-editor [contenteditable], .ops-form textarea, .ops-form input, .tr-detail textarea, .tr-detail input")]),
+    ...paneElements("focus").flatMap((el) => [...el.querySelectorAll(".pr-editor [contenteditable], .tr-detail textarea, .tr-detail input, .ops-form textarea, .ops-form input")])];
   const box = fields.find((el) => writable(el) && usable(el));
   box?.focus();
 }
@@ -450,6 +450,7 @@ function onKey(event) {
     return;
   }
   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+    if (event.defaultPrevented) return;
     const form = event.target.closest?.(".ops-form");
     const submit = form?.querySelector('button[type="submit"]');
     if (submit && !submit.disabled) form.requestSubmit(submit);
@@ -515,7 +516,7 @@ export function hints() {
   const found = [[["j", "k"], "move"], [["gg", "G"], "first, last"], [["h", "l"], "pane"], [["Enter"], "open"]];
   const hasBox = (row && [...row.querySelectorAll("textarea, input, [contenteditable]")].some(writable))
     || [...paneElements(pane.value), ...paneElements("focus")]
-      .some((el) => [...el.querySelectorAll(".ops-form textarea, .ops-form input")].some((field) => writable(field) && usable(field)));
+      .some((el) => [...el.querySelectorAll(".pr-editor [contenteditable], .ops-form textarea, .ops-form input")].some((field) => writable(field) && usable(field)));
   if (hasBox) found.push([["i"], "type"]);
   if (document.querySelector("[data-search]")) found.push([["/"], "search"]);
   if (document.querySelector(tabSelector)) found.push([["gt", "gT"], "tab"]);

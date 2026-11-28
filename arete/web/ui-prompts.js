@@ -1,12 +1,36 @@
 import { Component, h } from "./vendor-preact.js";
 import htm from "./vendor-htm.js";
 import { signal } from "./vendor-signals.js";
-import { prompts as promptsMeta } from "./ui-data.js";
+import { prompts as promptsMeta, run as runMeta } from "./ui-data.js";
 import { createList, ListHeader } from "./ui-list.js";
-import { pane, selectItem, syncList } from "./ui-keys.js";
-import { notice } from "./ui-notice.js";
+import { pane, refreshKeybar, selectItem, syncList } from "./ui-keys.js";
+import { register as registerPalette } from "./ui-palette.js";
+import { onLiveEvent } from "./ui-live.js";
+import { notice, staleWrite } from "./ui-notice.js";
 import { webFetch } from "./ui-request.js";
 import { Empty, Fault, Gate, Loading } from "./ui-states.js";
+import {
+  PromptEditorPanel,
+  dirtyRevision,
+  isPromptDirty,
+  revertPromptToDefault,
+  savePromptOverride,
+  setUnsavedText,
+  splitFrontMatter,
+  unsavedText,
+} from "./ui-prompt-editor.js";
+import { PromptHistory, compareHeading, normalizeVersionEntries } from "./ui-prompt-history.js";
+import {
+  PromptChat,
+  acceptProposal,
+  askPromptChange,
+  askRevision,
+  discardProposal,
+  findPendingProposals,
+  isVersionConflictRun,
+  promotePromptToDefault,
+  tryProposal,
+} from "./ui-prompt-chat.js";
 
 const html = htm.bind(h);
 const TIMEOUT_MS = 3000;
@@ -267,6 +291,16 @@ const blankState = () => ({
   selectedKind: "prompt",
   target: null,
   detail: null,
+  engineContent: null,
+  versions: [],
+  versionsLoading: false,
+  versionsError: null,
+  compare: null,
+  proposal: null,
+  problems: [],
+  saving: false,
+  busyAction: "",
+  askRun: null,
   listError: null,
   detailError: null,
   settled: false,
@@ -275,13 +309,23 @@ const blankState = () => ({
 
 export const promptsView = signal(blankState());
 
+export function observePromptSignals() {
+  dirtyRevision.value;
+  askRevision.value;
+  return promptsView.value;
+}
+
 const etagCache = new Map();
+const engineCache = new Map();
 const adwCache = new Map();
 let libraryStepsCache = null;
 let activeController = null;
+let compareController = null;
 let refreshTimer = null;
 let currentRoute = null;
 let readGeneration = 0;
+let unsubscribeLive = null;
+let unregisterPalette = null;
 
 function routes() {
   return {
@@ -289,6 +333,17 @@ function routes() {
     drafts: DRAFTS_URL,
     ...promptsMeta(),
   };
+}
+
+function invalidatePromptCache(name = "") {
+  if (!name) {
+    etagCache.clear();
+    return;
+  }
+  const needle = `/api/v1/config/prompt/${encodeURIComponent(name)}`;
+  for (const key of [...etagCache.keys()]) {
+    if (key.startsWith(needle)) etagCache.delete(key);
+  }
 }
 
 async function fetchJson(url, signal, conditional = false) {
@@ -353,6 +408,39 @@ function applyRows(items, drafts, activeId) {
   if (openChanged || JSON.stringify(rows) !== JSON.stringify(promptList.state.rows)) promptList.setRows(rows);
 }
 
+function updatePaletteRegistration(state) {
+  const api = routes();
+  const detail = state.selectedKind === "prompt" ? state.detail : null;
+  const title = detail ? promptFileName(detail.path, detail.name) : "";
+  const override = detail ? isLocalOverride(detail) : false;
+  const items = (state.items ?? []).map((item) => ({
+    id: `prompt:${item.path}`,
+    title: promptFileName(item.path, item.name),
+    description: `${item.path}${versionLabel(item) ? ` · ${versionLabel(item)}` : ""}${isLocalOverride(item) ? " · local override" : ""}`,
+    glyph: "≡",
+    href: api.hash(item.path),
+  }));
+  const commands = [];
+  if (detail && override) {
+    commands.push({
+      id: "prompt-revert-default",
+      title: "Revert to default",
+      description: `Drop the local override on ${title}`,
+      glyph: "≡",
+      run: () => handleRevertPrompt(detail),
+    });
+    commands.push({
+      id: "prompt-make-default",
+      title: "Make it default",
+      description: `Draft an outbox PR to promote ${title}`,
+      glyph: "↑",
+      run: () => handlePromotePrompt(detail),
+    });
+  }
+  unregisterPalette?.();
+  unregisterPalette = registerPalette("prompts", items, commands);
+}
+
 async function readUsedBy(api, signal) {
   const [adwListRes, libRes] = await Promise.all([
     fetchJson(api.adws, signal, false),
@@ -400,6 +488,56 @@ async function readDetail(api, routePath, items, loops, signal) {
   return { kind: "prompt", target: matched, detail: res.data?.item ?? null, error: res.error ?? null };
 }
 
+async function readEngineDefault(api, detail, signal) {
+  if (!detail?.name) return null;
+  if (detail.level === "engine" && typeof detail.content === "string") {
+    engineCache.set(detail.name, detail.content);
+    return detail.content;
+  }
+  if (engineCache.has(detail.name)) return engineCache.get(detail.name);
+  const res = await fetchJson(api.item(detail.name, "engine"), signal, true);
+  if (typeof res.data?.item?.content === "string") {
+    engineCache.set(detail.name, res.data.item.content);
+    return res.data.item.content;
+  }
+  return detail.content ?? "";
+}
+
+async function readPromptExtras(api, detail, drafts, signal) {
+  if (!detail?.name) {
+    return { engineContent: null, versions: [], versionsError: null, proposal: null };
+  }
+  const pendingSummary = findPendingProposals(drafts, detail.name)[0] ?? null;
+  const [engineContent, versionsRes, draftRes] = await Promise.all([
+    readEngineDefault(api, detail, signal),
+    fetchJson(api.versions(detail.name), signal, false),
+    pendingSummary ? fetchJson(api.draftItem(pendingSummary.id), signal, false) : Promise.resolve({ data: null }),
+  ]);
+  if (signal?.aborted) return null;
+  const versions = normalizeVersionEntries(versionsRes.data, detail);
+  const proposal = draftRes?.data?.draft ?? pendingSummary;
+  return {
+    engineContent,
+    versions,
+    versionsError: versionsRes.error ?? null,
+    proposal,
+  };
+}
+
+async function checkAskRunStatus(askRun, signal) {
+  if (!askRun?.id) return askRun;
+  const res = await fetchJson(runMeta(askRun.id).detail, signal, false);
+  if (signal?.aborted) return askRun;
+  const run = res.data?.run ?? res.data;
+  if (!run?.status || run.status === "queued" || run.status === "running") return askRun;
+  if (isVersionConflictRun(run)) {
+    staleWrite.value = "This item changed. Review the latest version before trying again.";
+  } else if (run.status === "failed") {
+    notice.value = `Failed: ${run.summary || run.error || "Ask run failed"}`;
+  }
+  return null;
+}
+
 async function loadPrompts(route, background = false) {
   const api = routes();
   const routePath = promptPath(route);
@@ -410,7 +548,18 @@ async function loadPrompts(route, background = false) {
   const previous = promptsView.peek();
   const pathChanged = routePath !== previous.selectedPath;
   if (!background && pathChanged) {
-    promptsView.value = { ...previous, selectedPath: routePath, detailError: null, detailLoading: Boolean(routePath) };
+    compareController?.abort();
+    compareController = null;
+    promptsView.value = {
+      ...previous,
+      selectedPath: routePath,
+      detailError: null,
+      detailLoading: Boolean(routePath),
+      versionsLoading: Boolean(routePath),
+      versionsError: null,
+      compare: null,
+      problems: [],
+    };
   }
   const [listRes, draftsRes, loopsRes, usedBy] = await Promise.all([
     fetchJson(api.list, abortSignal, false),
@@ -437,7 +586,18 @@ async function loadPrompts(route, background = false) {
   const resolved = routePath ? await readDetail(api, routePath, items, loops, abortSignal)
     : { kind: "prompt", target: null, detail: null, error: null };
   if (abortSignal.aborted || generation !== readGeneration) return;
-  promptsView.value = {
+  const nextDetail = resolved.detail ?? (pathChanged ? null : previous.detail);
+  const extras = resolved.kind === "prompt" && nextDetail
+    ? await readPromptExtras(api, nextDetail, drafts, abortSignal)
+    : { engineContent: null, versions: [], versionsError: null, proposal: null };
+  if (abortSignal.aborted || generation !== readGeneration || !extras) return;
+  const currentAskRun = promptsView.peek().askRun;
+  const nextAskRun = currentAskRun && currentAskRun.name === nextDetail?.name
+    ? await checkAskRunStatus(currentAskRun, abortSignal)
+    : (pathChanged ? null : currentAskRun);
+  if (abortSignal.aborted || generation !== readGeneration) return;
+  const nextState = {
+    ...promptsView.peek(),
     items,
     loops,
     drafts,
@@ -445,25 +605,241 @@ async function loadPrompts(route, background = false) {
     selectedPath: routePath,
     selectedKind: resolved.kind,
     target: resolved.target,
-    detail: resolved.detail ?? (pathChanged ? null : previous.detail),
+    detail: nextDetail,
+    engineContent: extras.engineContent,
+    versions: extras.versions,
+    versionsLoading: false,
+    versionsError: extras.versionsError,
+    compare: pathChanged ? null : promptsView.peek().compare,
+    proposal: extras.proposal,
+    problems: pathChanged ? [] : promptsView.peek().problems,
+    askRun: nextAskRun,
     listError,
     detailError: resolved.error,
     settled: true,
     detailLoading: false,
   };
+  promptsView.value = nextState;
+  updatePaletteRegistration(nextState);
+  refreshKeybar();
   if (pathChanged && typeof document !== "undefined") {
     const focus = document.getElementById("pane-focus");
     if (focus) focus.scrollTop = 0;
   }
 }
 
+export async function reloadCurrentPrompt(name = "") {
+  invalidatePromptCache(name);
+  if (currentRoute?.screen === "prompts") await loadPrompts(currentRoute, true);
+}
+
+export async function selectVersionCompare(row, liveEntry) {
+  const state = promptsView.peek();
+  const detail = state.detail;
+  if (!detail?.name || !row) return;
+  if (row.live || !liveEntry || row.selector === liveEntry.selector) {
+    compareController?.abort();
+    compareController = null;
+    promptsView.value = { ...state, compare: null };
+    return;
+  }
+  const heading = compareHeading(row, liveEntry);
+  compareController?.abort();
+  const controller = compareController = new AbortController();
+  promptsView.value = {
+    ...state,
+    compare: { selector: row.selector, heading, diff: "", loading: true, error: null },
+  };
+  const api = routes();
+  const res = await fetchJson(api.diff(detail.name, row.selector, liveEntry.selector), controller.signal, false);
+  if (controller.signal.aborted) return;
+  promptsView.value = {
+    ...promptsView.peek(),
+    compare: {
+      selector: row.selector,
+      heading,
+      diff: res.data?.diff ?? "",
+      loading: false,
+      error: res.error?.message ?? null,
+    },
+  };
+}
+
+export function clearVersionCompare() {
+  compareController?.abort();
+  compareController = null;
+  if (promptsView.peek().compare) {
+    promptsView.value = { ...promptsView.peek(), compare: null };
+  }
+}
+
+export function editorTextFor(detail) {
+  if (!detail) return "";
+  const buffered = unsavedText(detail.path);
+  if (buffered != null) return buffered;
+  return splitFrontMatter(detail.content ?? "").body;
+}
+
+export async function handleSavePrompt(detailOverride = null) {
+  const state = promptsView.peek();
+  const detail = detailOverride ?? state.detail;
+  if (!detail?.name || state.saving) return { ok: false };
+  const title = promptFileName(detail.path, detail.name);
+  const editorText = editorTextFor(detail);
+  promptsView.value = { ...state, saving: true };
+  try {
+    return await savePromptOverride({
+      detail,
+      title,
+      editorText,
+      onProblems: (problems) => {
+        promptsView.value = { ...promptsView.peek(), problems };
+      },
+      onSaved: async () => {
+        await reloadCurrentPrompt(detail.name);
+      },
+    });
+  } finally {
+    promptsView.value = { ...promptsView.peek(), saving: false };
+  }
+}
+
+export function handleRevertPrompt(detailOverride = null) {
+  const state = promptsView.peek();
+  const detail = detailOverride ?? state.detail;
+  if (!detail?.name || !isLocalOverride(detail)) return;
+  const title = promptFileName(detail.path, detail.name);
+  revertPromptToDefault({
+    detail,
+    title,
+    onReverted: () => {
+      promptsView.value = { ...promptsView.peek(), problems: [], compare: null };
+      reloadCurrentPrompt(detail.name);
+    },
+  });
+}
+
+export async function handlePromotePrompt(detailOverride = null) {
+  const state = promptsView.peek();
+  const detail = detailOverride ?? state.detail;
+  if (!detail?.name || !isLocalOverride(detail)) return { ok: false };
+  const title = promptFileName(detail.path, detail.name);
+  return promotePromptToDefault({ detail, title });
+}
+
+export async function handleAskPrompt(instruction) {
+  const state = promptsView.peek();
+  const detail = state.detail;
+  if (!detail?.name || state.busyAction) return { ok: false };
+  const title = promptFileName(detail.path, detail.name);
+  promptsView.value = { ...state, busyAction: "ask" };
+  try {
+    return await askPromptChange({
+      detail,
+      title,
+      instruction,
+      onStarted: (run) => {
+        promptsView.value = {
+          ...promptsView.peek(),
+          askRun: { id: run.id, name: detail.name, path: detail.path },
+        };
+      },
+    });
+  } finally {
+    promptsView.value = { ...promptsView.peek(), busyAction: "" };
+  }
+}
+
+export async function handleAcceptProposal(proposalOverride = null) {
+  const state = promptsView.peek();
+  const detail = state.detail;
+  const proposal = proposalOverride ?? state.proposal;
+  if (!detail?.name || !proposal?.id || state.busyAction) return { ok: false };
+  const title = promptFileName(detail.path, detail.name);
+  promptsView.value = { ...state, busyAction: "accept" };
+  try {
+    return await acceptProposal({
+      detail,
+      title,
+      proposal,
+      onAccepted: async () => {
+        promptsView.value = { ...promptsView.peek(), problems: [], compare: null };
+        await reloadCurrentPrompt(detail.name);
+      },
+    });
+  } finally {
+    promptsView.value = { ...promptsView.peek(), busyAction: "" };
+  }
+}
+
+export async function handleTryProposal(proposalOverride = null) {
+  const state = promptsView.peek();
+  const detail = state.detail;
+  const proposal = proposalOverride ?? state.proposal;
+  if (!detail?.name || !proposal?.id || state.busyAction) return { ok: false };
+  const used = state.usedBy?.[detail.name] ?? state.usedBy?.[normalizePromptName(detail.path)] ?? [];
+  promptsView.value = { ...state, busyAction: "try" };
+  try {
+    return await tryProposal({
+      detail,
+      proposal,
+      usedBy: used,
+      onTried: async () => {
+        await reloadCurrentPrompt(detail.name);
+      },
+    });
+  } finally {
+    promptsView.value = { ...promptsView.peek(), busyAction: "" };
+  }
+}
+
+export function handleDiscardProposal(proposalOverride = null) {
+  const state = promptsView.peek();
+  const proposal = proposalOverride ?? state.proposal;
+  if (!proposal?.id) return;
+  discardProposal({
+    proposal,
+    onDiscarded: () => {
+      reloadCurrentPrompt(state.detail?.name || "");
+    },
+  });
+}
+
+function handleLiveEvent(event) {
+  if (!currentRoute || currentRoute.screen !== "prompts") return;
+  if (event.kind === "draft.changed" || event.kind === "config.prompt.changed" || event.kind === "reset") {
+    const name = promptsView.peek().detail?.name || "";
+    if (event.kind !== "draft.changed") invalidatePromptCache(name);
+    loadPrompts(currentRoute, true);
+    return;
+  }
+  if (event.kind === "run.ended") {
+    const askRun = promptsView.peek().askRun;
+    if (askRun && event.data?.id === askRun.id) {
+      if (isVersionConflictRun(event.data)) {
+        staleWrite.value = "This item changed. Review the latest version before trying again.";
+      } else if (event.data?.status === "failed") {
+        notice.value = `Failed: ${event.data.summary || event.data.error || "Ask run failed"}`;
+      }
+      promptsView.value = { ...promptsView.peek(), askRun: null };
+      loadPrompts(currentRoute, true);
+    }
+  }
+}
+
 export function stopPrompts() {
   activeController?.abort();
   activeController = null;
+  compareController?.abort();
+  compareController = null;
   if (refreshTimer != null) {
     clearInterval(refreshTimer);
     refreshTimer = null;
   }
+  unsubscribeLive?.();
+  unsubscribeLive = null;
+  unregisterPalette?.();
+  unregisterPalette = null;
   currentRoute = null;
 }
 
@@ -474,6 +850,7 @@ export function syncPrompts(route) {
   }
   const sameHash = currentRoute?.hash === route.hash;
   currentRoute = route;
+  if (!unsubscribeLive) unsubscribeLive = onLiveEvent(handleLiveEvent);
   if (!sameHash) loadPrompts(route, false);
   if (refreshTimer == null && typeof setInterval !== "undefined") {
     refreshTimer = setInterval(() => {
@@ -484,7 +861,10 @@ export function syncPrompts(route) {
 }
 
 export function retryPrompts() {
-  if (currentRoute?.screen === "prompts") loadPrompts(currentRoute, false);
+  if (currentRoute?.screen === "prompts") {
+    invalidatePromptCache(promptsView.peek().detail?.name || "");
+    loadPrompts(currentRoute, false);
+  }
 }
 
 class WatchingPrompts extends Component {
@@ -522,6 +902,31 @@ export class PromptQueue extends WatchingPrompts {
   settle() {
     if (!this.base) return;
     this.base.uiCreate = notifyNewPrompt;
+    this.base.uiContext = () => {
+      const state = promptsView.peek();
+      const detail = state.selectedKind === "prompt" ? state.detail : null;
+      if (!detail) return null;
+      const proposal = state.proposal;
+      const validProposal = Boolean(proposal && proposal.state !== "invalid" && proposal.check_report?.ok !== false);
+      const dirty = isPromptDirty(detail.path);
+      const listHints = [
+        [["c"], "new prompt"],
+        [["Cmd Enter"], dirty || !validProposal ? "save as override" : "accept"],
+        ...(proposal ? [[["dd"], "discard"]] : []),
+        [["i"], "insert"],
+        [["j", "k"], "move"],
+        [["h", "l"], "pane"],
+        [["u"], "undo"],
+      ];
+      return {
+        hints: listHints,
+        onPrimary: () => {
+          if (dirty || !validProposal) handleSavePrompt(detail);
+          else handleAcceptProposal(proposal);
+        },
+        remove: proposal ? () => handleDiscardProposal(proposal) : null,
+      };
+    };
     syncList(this.base);
     const active = this.activeId();
     if (active && this.shown !== active) {
@@ -536,6 +941,7 @@ export class PromptQueue extends WatchingPrompts {
     return matched?.path ?? routePath;
   }
   render({ route, view, retry }) {
+    dirtyRevision.value;
     const state = view ?? promptsView.value;
     const api = routes();
     const active = this.activeId();
@@ -553,9 +959,10 @@ export class PromptQueue extends WatchingPrompts {
           <div class="pr-group-head"><span>Prompts</span><span class="pr-group-count">${countLabel}</span></div>
           ${rows.length ? rows.map((row) => {
             const selected = row.path === active;
+            const dirty = isPromptDirty(row.path);
             return html`<a key=${row.path} class=${`pr-row${selected ? " selected" : ""}`} href=${api.hash(row.path)}
               title=${row.path} data-row="" data-item=${row.path} aria-current=${selected ? "page" : undefined}>
-              <span class="pr-row-name">${row.title}</span>
+              <span class="pr-row-name">${row.title}${dirty ? html`<span class="pr-dirty-dot" title="Unsaved changes" aria-label="unsaved">•</span>` : null}</span>
               ${row.pending > 0 ? html`<span class="pr-chip pr-pending">◆ ${row.pending}</span>` : null}
               ${row.override ? html`<span class="pr-chip pr-plain">local</span>` : null}
               <span class="pr-row-ver">${row.version}</span>
@@ -619,6 +1026,7 @@ function NonPromptPanel({ detail, target }) {
 }
 
 export function PromptFocus({ route, view, retry }) {
+  dirtyRevision.value;
   const state = view ?? promptsView.value;
   const routePath = promptPath(route);
   if (!routePath) {
@@ -644,6 +1052,11 @@ export function PromptFocus({ route, view, retry }) {
   const used = state.usedBy?.[detail.name] ?? state.usedBy?.[normalizePromptName(detail.path)] ?? [];
   const runsText = Number.isFinite(detail.runs7d) ? `${detail.runs7d} runs in 7d` : "0 runs in 7d";
   const passText = Number.isFinite(detail.passRate) ? `pass ${detail.passRate}%` : "pass —";
+  const liveBody = splitFrontMatter(detail.content ?? "").body;
+  const engineBody = splitFrontMatter(state.engineContent ?? detail.content ?? "").body;
+  const currentText = unsavedText(detail.path) ?? liveBody;
+  const dirty = isPromptDirty(detail.path);
+  const liveEntry = (state.versions ?? []).find((entry) => entry.live) ?? null;
   return html`<article class="pr-main" data-prompt=${detail.name || title}>
     ${state.detailError ? html`<${Fault} what=${title} fault=${state.detailError} retry=${retry} />` : null}
     <header class="pr-head">
@@ -661,6 +1074,54 @@ export function PromptFocus({ route, view, retry }) {
         <span>${passText}</span>
       </div>
     </header>
-    <${PromptViewer} content=${detail.content} />
+    <${PromptEditorPanel}
+      detail=${detail}
+      title=${title}
+      editorText=${currentText}
+      engineBody=${engineBody}
+      liveEntry=${liveEntry}
+      override=${override}
+      dirty=${dirty}
+      saving=${state.saving}
+      problems=${state.problems}
+      compare=${state.compare}
+      onChange=${(next) => {
+        setUnsavedText(detail.path, next, liveBody);
+        refreshKeybar();
+      }}
+      onSave=${() => handleSavePrompt(detail)}
+      onRevert=${() => handleRevertPrompt(detail)}
+      onClearCompare=${clearVersionCompare}
+    />
   </article>`;
+}
+
+export function PromptAuxiliary({ route, view }) {
+  const state = view ?? promptsView.value;
+  const routePath = promptPath(route);
+  if (!routePath || !state.detail || state.selectedKind !== "prompt" || (state.detail.kind && state.detail.kind !== "prompt")) {
+    return null;
+  }
+  const detail = state.detail;
+  const title = promptFileName(detail.path, detail.name);
+  return html`<div class="pr-aux" data-prompt-aux=${detail.name || title}>
+    <${PromptHistory}
+      entries=${state.versions}
+      compareSelector=${state.compare?.selector ?? ""}
+      loading=${state.versionsLoading}
+      error=${state.versionsError}
+      onSelect=${selectVersionCompare}
+    />
+    <${PromptChat}
+      detail=${detail}
+      title=${title}
+      proposal=${state.proposal}
+      askRun=${state.askRun}
+      busyAction=${state.busyAction}
+      onAccept=${handleAcceptProposal}
+      onTry=${handleTryProposal}
+      onDiscard=${handleDiscardProposal}
+      onAsk=${handleAskPrompt}
+    />
+  </div>`;
 }
