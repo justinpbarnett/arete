@@ -646,7 +646,7 @@ class Check:
                       "token": fixture_token["id"], "principal": f"client:{fixture_token['id']}",
                       "item": fixture_item["id"], "subscription": f"PS-{sub_id}", "sha256": fixture_sha,
                       "device": "local", "lease": fixture_lease.label, "draft": draft_for_discard["id"],
-                      "source": "pipeline"}
+                      "source": "pipeline", "connector": "github"}
         for op in self.published["operations"]:
             name, method, path = (op[key] for key in ("name", "method", "path"))
             values = op["example"]["input"].copy()

@@ -16,7 +16,7 @@ REMOTE = frozenset([
     "event.page", "intake.add", "outbox.list", "outbox.get",
 ])
 FLOOR_PREFIXES = ("secret.", "token.", "principal.", "pairing.", "push.", "export.")
-FLOOR_OPERATIONS = {"session.end", "webhook.rotate", "serve.install", "account.list"}
+FLOOR_OPERATIONS = {"session.end", "webhook.rotate", "serve.install", "account.list", "account.status"}
 TARGET_DEPENDENT_FLOORS = {"outbox.approve", "config.activate"}
 CALL_RATES = api_http.RateLimits(command_limit=(2, 10))
 SIMPLE_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")

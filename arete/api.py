@@ -631,6 +631,26 @@ def read(name, values, handler, *, conn=None):
     if name == "account.list":
         with foundation.reader() as c:
             return {"accounts": credentials.account_rows(c)}
+    if name == "account.status":
+        from . import connectors
+
+        return {
+            "accounts": connectors.discover_accounts(
+                caller=_config_actor(handler),
+                service=values.get("service"),
+                connector_id=values.get("connector"),
+                endpoint=values.get("endpoint"),
+            )
+        }
+    if name == "connector.list":
+        from . import connectors
+
+        return {"connectors": connectors.list_connector_views(caller=_config_actor(handler))}
+    if name == "connector.get":
+        from . import connectors
+
+        found = connectors.get_connector_view(values["id"], caller=_config_actor(handler))
+        return {"connector": needed(found, values["id"])}
     if name == "token.list":
         return {"tokens": tokens.listing(handler.person)}
     if name == "token.get":
@@ -994,7 +1014,7 @@ def _resolve_activate_draft_id(values: dict) -> str:
 
 def _needs_config_presence(name: str, values: dict, handler=None) -> dict | None:
     """Return extra_detail dict if this config/settings write requires Gate C presence, else None."""
-    actor = _config_actor(handler)
+    actor = _config_actor(handler) if handler is not None else principals.current()
     root = paths.CONFIG_DIR.resolve()
     if name == "config.activate":
         draft_id = _resolve_activate_draft_id(values)
