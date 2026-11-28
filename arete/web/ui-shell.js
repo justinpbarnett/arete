@@ -9,6 +9,7 @@ import { InboxFocus, InboxQueue, RunQuestions, selectedInbox } from "./ui-inbox.
 import { TriageAndon, TriageFocus, TriageQueue, TriageSubtitle, triageAndonCount } from "./ui-triage.js";
 import { FloorFocus, FloorQueue, floorSubtitle } from "./ui-floor.js";
 import { TaskFocus as TaskScreenFocus, TaskQueue as TaskScreenQueue } from "./ui-task.js";
+import { IntakeFocus, IntakeQueue, IntakeSubtitle, intakeNewCount } from "./ui-intake.js";
 import { BoardFocus, BoardHead, BoardQueue } from "./ui-board.js";
 import { SidebarGroups, activateMyWork, allBoardState, isHumanOwner, isMyWorkSelected, isOpenTask } from "./ui-board-projects.js";
 import { SettingsFocus, SettingsQueue } from "./ui-settings.js";
@@ -33,9 +34,7 @@ function duration(seconds) {
     : value >= 60 ? `${Math.floor(value / 60)}m ${value % 60}s` : `${value}s`;
 }
 
-const classic = {
-  intake: ["/#triage", "Open ticket intake in classic"],
-};
+const classic = {};
 
 function NotPorted({ screen }) {
   const link = classic[screen];
@@ -66,7 +65,8 @@ export function Sidebar({ route, snapshot, now }) {
         : id === "runs" ? snapshot.running
           : id === "board" ? (openTotal || null)
             : id === "my-work" ? (myWorkCount || null)
-              : null;
+              : id === "intake" ? (intakeNewCount.value ? `${intakeNewCount.value} new` : null)
+                : null;
       const selected = id === "my-work" ? myWorkOn
         : id === "board" ? (boardRootSelected || route.screen === "task")
           : route.active === id;
@@ -102,6 +102,7 @@ function runQueueBody({ view, route, retry }) {
 
 const runPage = () => ({ title: "Runs", subtitle: html`<${RunSubtitle} />`, queue: "Runs", focus: "Run" });
 const triagePage = () => ({ title: "Triage", subtitle: html`<${TriageSubtitle} />`, queue: "Queue", focus: "Focus" });
+const intakePage = (now) => ({ title: "Intake", subtitle: html`<${IntakeSubtitle} now=${now} />`, queue: "Intake", focus: "Focus" });
 const promptsPage = (view) => ({ ...data.prompts(), subtitle: html`<${PromptSubtitle} view=${view} />` });
 
 function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
@@ -116,6 +117,8 @@ function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
       html`<${BoardFocus} route=${route} now=${now} />`];
     case "task": return [html`<${TaskScreenQueue} route=${route} now=${now} retry=${retry} />`,
       html`<${TaskScreenFocus} route=${route} now=${now} retry=${retry} />`];
+    case "intake": return [html`<${IntakeQueue} route=${route} now=${now} retry=${retry} />`,
+      html`<${IntakeFocus} route=${route} now=${now} retry=${retry} />`];
     case "run": return [runQueueBody({ view: runs, route, retry }), html`
       ${runs.detail?.run?.status === "needs-info" ? html`<${RunQuestions} resource=${snapshot.questions} run=${runs.id} retry=${retry} />` : null}
       <${RunFocus} key=${runs.id} view=${runs} now=${now} retry=${retry} />`];
@@ -140,9 +143,10 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
   const page = route.screen === "run" ? runPage()
     : route.screen === "floor" ? { ...data.floor(route), subtitle: floorSubtitle(now) }
       : route.screen === "triage" ? triagePage()
-        : route.screen === "prompts" ? promptsPage(prompts)
-          : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
-            : data[route.screen](route);
+        : route.screen === "intake" ? intakePage(now)
+          : route.screen === "prompts" ? promptsPage(prompts)
+            : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
+              : data[route.screen](route);
   const [queue, focus, auxiliary] = panels({ route, snapshot, resources, now, retry, runs, prompts });
   const parent = route.screen === "triage" && route.path[0]
     ? ["#triage", "Back to triage"]

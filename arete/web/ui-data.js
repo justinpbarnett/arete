@@ -164,7 +164,27 @@ export function taskActivity(id = "") {
       `/api/v1/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(node)}/${encodeURIComponent(String(attempt))}/turns`,
   };
 }
-export function intake() { return { title: "Intake", subtitle: "Incoming work", queue: "Intake", focus: "Focus" }; }
+export function intake(id = "") {
+  const raw = id && typeof id === "object" ? (id.path?.[0] ?? "") : String(id ?? "");
+  const slug = raw.trim();
+  const itemPath = (item) => `/api/v1/intake/${encodeURIComponent(item)}`;
+  return {
+    title: "Intake",
+    subtitle: "Incoming work",
+    queue: "Intake",
+    focus: "Focus",
+    list: "/api/v1/intake",
+    create: "/api/v1/intake",
+    item: itemPath,
+    detail: slug ? itemPath(slug) : "/api/v1/intake",
+    accept: (item) => `${itemPath(item)}/accept`,
+    dismiss: (item) => `${itemPath(item)}/dismiss`,
+    sources: "/api/v1/sources",
+    tasks: "/api/v1/tasks",
+    blob: (sha) => `/api/v1/blobs/${encodeURIComponent(sha)}`,
+    hash: (item = "") => item ? `#intake/${encodeURIComponent(item)}` : "#intake",
+  };
+}
 export function outbox() { return { title: "Outbox", subtitle: "Drafts and deliveries waiting for review", queue: "Delivery queue", focus: "Review" }; }
 export function prompts() {
   const promptBase = (name) => `/api/v1/config/prompt/${encodeURIComponent(name)}`;

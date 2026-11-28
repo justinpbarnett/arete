@@ -24,6 +24,7 @@ import "./ui-incidents.js";
 import { observeBoardSignals } from "./ui-board.js";
 import { observeTaskSignals } from "./ui-task.js";
 import { observeActivitySignals } from "./ui-task-activity.js";
+import { observeIntakeSignals } from "./ui-intake.js";
 import "./ui-settings-credentials.js";
 
 initSettingsPrefs();
@@ -66,6 +67,7 @@ effect(() => {
   observeBoardSignals();
   observeTaskSignals();
   observeActivitySignals();
+  observeIntakeSignals();
   const prompts = observePromptSignals();
   consoleOpen.value;
   const runFault = selected.screen === "run" && (runs.queueError || runs.detailError);
