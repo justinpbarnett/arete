@@ -88,8 +88,10 @@ def repo_named(cfg: config.Config, name: str) -> config.Repo:
 
 def start(repo_name: str, prompt: str = "", title: str = "", kind: str = "", ticket: str = "",
           force: bool = True, claim=None) -> dict:
+    from .store import exports as exports_store
     from .store import factory as factory_state
 
+    exports_store.require_not_fenced()
     factory_state.admit()
     prompt, ticket = prompt.strip(), ticket.strip()
     if not prompt and not ticket:
@@ -241,9 +243,11 @@ def begin(cfg: config.Config, repo: config.Repo, tid: str, force: bool, poller_p
 
     from . import configrepo, leases
     from . import lines as lines_mod
+    from .store import exports as exports_store
     from .store import factory as factory_state
     from .store import projects as projects_store
 
+    exports_store.require_not_fenced()
     factory_state.admit()
     with PENDING_LOCK, util.lock(START_LOCK, wait=True):
         if run := live_run(repo.name, tid):

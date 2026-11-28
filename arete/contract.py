@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 42
+MINOR = 43
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -2082,6 +2082,51 @@ OPERATIONS += [
                  errors=("validation", "invalid_state")),
      "scope": "run:start"},
 ]
+EXPORT_PART = obj({"name": STRING, "sha256": STRING, "bytes": INTEGER})
+EXPORT_PRINCIPAL = obj({"id": STRING, "kind": STRING, "role": NULL_TEXT})
+EXPORT_SECRET = obj({"name": STRING, "scope": STRING, "fingerprint": NULL_TEXT})
+EXPORT_MANIFEST = obj({
+    "format": INTEGER,
+    "instance_id": STRING,
+    "instance_tag": STRING,
+    "engine_sha": STRING,
+    "schema_version": INTEGER,
+    "parts": array(EXPORT_PART),
+    "counts": mapping(INTEGER),
+    "principals": array(EXPORT_PRINCIPAL),
+    "secrets": array(EXPORT_SECRET),
+    "moved_to": NULL_TEXT,
+})
+EXPORT = obj({
+    "id": STRING,
+    "subject": STRING,
+    "state": {**STRING, "enum": ["queued", "running", "done", "failed"]},
+    "format": INTEGER,
+    "label": STRING,
+    "runs_since": NULL_TEXT,
+    "moved_to": NULL_TEXT,
+    "created": STRING,
+    "created_by": STRING,
+    "finished": NULL_TEXT,
+    "bytes": NULL_INT,
+    "blob": NULL_TEXT,
+    "manifest": {**EXPORT_MANIFEST, "type": ["object", "null"]},
+    "error": NULL_TEXT,
+    "version": INTEGER,
+})
+EXPORT_CREATE = obj({"label": STRING, "runs_since": NULL_TEXT, "moved_to": NULL_TEXT}, [])
+
+OPERATIONS += [
+    {**operation("export.create", "exports", envelope({"export": EXPORT}),
+                 EXPORT_CREATE, {"label": "backup"}, "POST",
+                 errors=("validation", "invalid_state", "gate_refused", "presence_expired"),
+                 success_status=202),
+     "scope": "*"},
+    {**operation("export.get", "exports/{export}", envelope({"export": EXPORT}),
+                 obj({"export": STRING}), {"export": "EX-1"}),
+     "scope": "*"},
+]
+
 for _op in OPERATIONS:
     if _op["name"] in ("run.stop", "serve.install"):
         optional = {"pid", "was", "ticket", "said"}

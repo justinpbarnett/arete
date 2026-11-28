@@ -404,6 +404,29 @@ def read_item(ref: Reference, settings: config.SecretsConfig, *, durable=False) 
     return read_file(*file_location(ref, settings), private=private, durable=private and durable)
 
 
+def item_exists(ref: Reference, settings: config.SecretsConfig) -> bool:
+    """Check whether a secret reference exists in its backend without reading its value."""
+    if ref.store == "keychain":
+        try:
+            result = security("find-generic-password", "-s", ref.service, "-a", ref.item)
+        except StoreError:
+            return False
+        return result.returncode == 0
+    try:
+        path, root = file_location(ref, settings)
+    except (StoreMissing, StoreError, ValueError, OSError):
+        return False
+    private = ref.store == "pve_store"
+    try:
+        with file_parent(path, root, private=private) as parent:
+            if private:
+                require_exact_entry(parent, path.name)
+            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            return private_file(info) if private else stat.S_ISREG(info.st_mode)
+    except (FileNotFoundError, StoreError, OSError):
+        return False
+
+
 def write_item(ref: Reference, settings: config.SecretsConfig, value: bytes, *, create_only=False) -> None:
     if ref.store == "keychain":
         update = "" if create_only else " -U"
@@ -662,8 +685,20 @@ class KeyInitialization:
         db.after_commit(committed)
 
 
+def _copied_uninitialized_key_ref(c, meta) -> bool:
+    return (
+        bool(meta.get(KEY_REF))
+        and KEY_PROOF not in meta
+        and KEY_STORE_DIR not in meta
+        and KEY_LOCAL not in meta
+        and not credentials.has_fingerprints(c)
+    )
+
+
 def lookup_key(c, settings, local, meta):
     if meta.get(KEY_REF):
+        if _copied_uninitialized_key_ref(c, meta):
+            return meta, None
         return meta, referenced_key(meta, settings)
     if KEY_REF in meta or KEY_PROOF in meta or KEY_STORE_DIR in meta:
         raise FingerprintKeyMissing("fingerprint_key_missing")
@@ -707,7 +742,7 @@ def key_context(c, settings, local, meta=None):
 
 
 def ensure_key(c, settings, local, meta, key, *, recovering=False):
-    if reference := meta.get(KEY_REF):
+    if (reference := meta.get(KEY_REF)) and key is not None:
         initialization = KeyInitialization(meta["instance_id"], reference, meta[KEY_STORE_DIR] or None)
         initialization.retire(key, {field: meta[field] for field in (KEY_REF, KEY_STORE_DIR, KEY_PROOF)})
         if meta.get(KEY_LOCAL) and local.exists():
@@ -760,7 +795,11 @@ def ensure_key(c, settings, local, meta, key, *, recovering=False):
         if KEY_LOCAL not in meta:
             binding[KEY_LOCAL] = local_proof
         local_init.retire(fallback, {KEY_LOCAL: local_proof})
-    c.executemany("INSERT INTO schema_meta (key, value) VALUES (?, ?)", binding.items())
+    c.executemany(
+        "INSERT INTO schema_meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        binding.items(),
+    )
     return key
 
 
@@ -772,7 +811,7 @@ def fingerprint_key(settings: config.SecretsConfig | None = None) -> bytes:
     try:
         with ExitStack() as cleanup, db.reader() as c:
             meta = db.metadata(c)
-            if reference := meta.get(KEY_REF):
+            if (reference := meta.get(KEY_REF)) and not _copied_uninitialized_key_ref(c, meta):
                 key = referenced_key(meta, settings)
                 if not pinned and meta.get(KEY_LOCAL) and local.exists():
                     if db.in_write():

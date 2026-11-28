@@ -18,6 +18,9 @@ TABLES = {
     "run_streams": "kept",
     "waits": "90 days after cleared",
 }
+PATHS = [
+    ("run_streams", "path", "state"),
+]
 
 LEASE_MUTABLE_COLUMNS = frozenset((
     "vm_name",

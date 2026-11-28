@@ -11,6 +11,9 @@ from .db import IncompatibleSchema, NoDatabase, reader, tx
 TABLES = {
     "private_evidence": "kept",
 }
+PATHS = [
+    ("private_evidence", "private_path", "state"),
+]
 
 STATUSES = frozenset(("open", "uploaded", "access_restored", "stopped"))
 

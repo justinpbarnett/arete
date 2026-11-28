@@ -52,9 +52,10 @@ _acquisition_thread: threading.Thread | None = None
 
 
 class Down(Exception):
-    def __init__(self, url, cause):
-        super().__init__(f"server unreachable at {url} ({cause})")
-        self.answer = {"error": str(self), "reason": "server_down"}
+    def __init__(self, url, cause, *, reason: str = "server_down"):
+        message = cause if reason == "moved" else f"server unreachable at {url} ({cause})"
+        super().__init__(message)
+        self.answer = {"error": str(self), "reason": reason}
 
 
 class Failed(Exception):
@@ -302,6 +303,11 @@ def server(deadline=None, *, where=None) -> Server:
     current = _invocation.get()
     if current is not None and current.server is not None:
         return current.server
+    if where is None and not configured_server():
+        from .store import db as foundation
+
+        if moved := foundation.read_moved_to():
+            raise Down(moved, f"this instance moved to {moved}", reason="moved")
     where, local = local_credential_endpoint(where or discover())
     resp = request("GET", META, read_seconds=CONNECT_SECONDS, where=where, buffered=True, deadline=deadline)
     api_ver = (resp.getheader("Arete-API", "") or "").strip()
@@ -764,9 +770,50 @@ def wait_for_presence(method: str, path: str, body: dict | None, key: str, where
             raise Failed({"code": "presence_expired", "error": f"Presence approval for {item} expired."}, 409)
         time.sleep(min(RETRY_SECONDS, remaining))
         response = request(method, path, body, key=key, where=where, buffered=True, deadline=deadline)
-        if response.status != 202:
-            return decoded(response, method, path)
-        decoded(response, method, path)
+        answer = decoded(response, method, path)
+        if response.status != 202 or answer.get("state") != "awaiting_presence":
+            return answer
+
+
+def wait_ver(
+    subject: str,
+    *,
+    after_ver: int = 0,
+    since: str | None = None,
+    timeout: float = 120.0,
+    done=None,
+    where: Server | None = None,
+    token: str | None = None,
+) -> dict:
+    """Wait on /api/v1/events for an event on subject with ver > after_ver (and matching done)."""
+    deadline = time.monotonic() + timeout
+    cursor = since if since is not None else "0"
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Failed({"error": f"timed out waiting for {subject}"})
+        poll_s = min(10.0, remaining)
+        query = urlencode({"subject": subject, "since": cursor, "timeout": f"{poll_s:.2f}"})
+        path = f"/api/v1/events?{query}"
+        resp = request(
+            "GET",
+            path,
+            read_seconds=poll_s + CALL_SECONDS,
+            where=where,
+            buffered=True,
+            deadline=deadline,
+            token=token,
+            extra_headers={"Accept": "application/json"},
+        )
+        payload = decoded(resp, "GET", path)
+        for ev in payload.get("events") or []:
+            ev_ver = ev.get("ver")
+            if ev_ver is not None and int(ev_ver) > after_ver and (done is None or done(ev)):
+                return ev
+        if payload.get("reset"):
+            raise Failed({"error": f"event stream reset while waiting for {subject}"})
+        if nxt := payload.get("next"):
+            cursor = str(nxt)
 
 
 def requires_api_1_2(method: str, path: str) -> Failed:

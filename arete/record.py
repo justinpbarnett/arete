@@ -163,6 +163,9 @@ def start(kind: str, *, run_id: str = "", tag: str = "", lock: str = "", resolut
             row_with_chain = {**row, "chain": chain_val or minted}
             try:
                 with foundation.tx() as c:
+                    from .store import exports as exports_store
+
+                    exports_store.check_launch_fence(c)
                     if run_store.has_pins(c):
                         for sha, blob_kind, size in blob_rows:
                             blob_store.record_row(c, sha, blob_kind, size)

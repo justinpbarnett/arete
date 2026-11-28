@@ -647,6 +647,18 @@ class Check:
 
         lines_mod.ensure(config.load())
         with principals.acting(principals.owner() or "hand"):
+            from . import util as util_mod
+            from .store import db as db_store
+            from .store import exports as exports_store
+
+            with db_store.tx() as c:
+                if exports_store.available(c) and exports_store.get_raw(c, 1) is None:
+                    now_iso = util_mod.iso()
+                    c.execute(
+                        "INSERT INTO exports (id, state, format, label, created, created_by, finished, bytes, "
+                        "blob, manifest, version) VALUES (1, 'done', 1, 'fixture', ?, ?, ?, 0, NULL, NULL, 2)",
+                        (now_iso, principals.owner() or "hand", now_iso),
+                    )
             if lines_mod.get_line(f"{replay.SAMPLE_REPO}-pipeline") is None:
                 lines_mod.create_line({
                     "id": f"{replay.SAMPLE_REPO}-pipeline",
@@ -776,6 +788,7 @@ class Check:
                 key = {"Idempotency-Key": f"check-{name}"} if contract.keyed_write(op) else None
                 denied = {"token.issue": 426, "token.rotate": 426, "pairing.claim": 426, "session.end": 401,
                           "secret.set": 426, "secret.remove": 202, "webhook.rotate": 426, "push.subscribe": 202,
+                          "export.create": 202,
                           "lease.claim": 403, "lease.heartbeat": 403, "lease.release": 403,
                           "run.append": 403, "step.report": 403, "run.note": 403, "run.settle": 403,
                           "run.ask_token": 403, "queue.claim": 403, "outbox.post": 403}
