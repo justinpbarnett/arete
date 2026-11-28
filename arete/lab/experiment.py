@@ -700,10 +700,22 @@ def diff_resolved_docs(
         if e_exp != a_exp and not _matches_declared("harness", declared):
             add("harness")
 
-    e_prices = expected_doc.get("prices")
-    a_prices = actual_doc.get("prices")
-    if e_prices != a_prices and not _matches_declared("prices", declared):
+    def _prices_content(doc: dict, key: str) -> object:
+        val = doc.get(key)
+        if isinstance(val, dict):
+            return {k: v for k, v in val.items() if k != "commit"}
+        return val
+
+    if (
+        _prices_content(expected_doc, "prices") != _prices_content(actual_doc, "prices")
+        and not _matches_declared("prices", declared)
+    ):
         add("prices")
+    if (
+        _prices_content(expected_doc, "billing_prices") != _prices_content(actual_doc, "billing_prices")
+        and not _matches_declared("billing_prices", declared)
+    ):
+        add("billing_prices")
 
     return changed
 

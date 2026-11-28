@@ -229,6 +229,12 @@ def _normalize_resolved_doc(doc: dict) -> dict:
     }
     harness = doc.get("harness")
     harness_norm = {k: v for k, v in harness.items() if k != "label"} if isinstance(harness, dict) else harness
+    prices_doc = doc.get("prices")
+    prices_norm = {k: v for k, v in prices_doc.items() if k != "commit"} if isinstance(prices_doc, dict) else prices_doc
+    billing_doc = doc.get("billing_prices")
+    billing_norm = (
+        {k: v for k, v in billing_doc.items() if k != "commit"} if isinstance(billing_doc, dict) else billing_doc
+    )
     return {
         "prompts": prompts_norm,
         "prompt_appends": appends_norm,
@@ -237,7 +243,8 @@ def _normalize_resolved_doc(doc: dict) -> dict:
         "routes": routes_norm,
         "settings": settings_norm,
         "harness": harness_norm,
-        "prices": doc.get("prices"),
+        "prices": prices_norm,
+        "billing_prices": billing_norm,
         "engine_sha": doc.get("engine_sha"),
     }
 
