@@ -235,6 +235,7 @@ INTAKE_FILES_MINER_SCHEMA = 84
 EXPORTS_SCHEMA = 85
 RUNS_LOG_RELATIVE_SCHEMA = 86
 ACCOUNTS_NULLABLE_FP_SCHEMA = 87
+RUNS_HOST_FENCE_SCHEMA = 88
 TASK_ADMISSION_CAPABILITY = "task_admission_v1"
 ACTIVE_LINE_VALIDATOR_CAPABILITY = "active_line_validator_v1"
 MONEY_INTEGER_READERS_CAPABILITY = "money_integer_readers_v1"
@@ -270,7 +271,8 @@ NEEDED = max(m.n for m in _CHAIN if m.phase != "contract"
                              INTAKE_EXPAND_SCHEMA, INTAKE_BACKFILL_SCHEMA,
                              RUN_STREAMS_SCHEMA, RUNS_ARM_SCHEMA,
                              SOURCES_CUTOVER_SCHEMA, INTAKE_FILES_MINER_SCHEMA,
-                             EXPORTS_SCHEMA, RUNS_LOG_RELATIVE_SCHEMA, ACCOUNTS_NULLABLE_FP_SCHEMA))
+                             EXPORTS_SCHEMA, RUNS_LOG_RELATIVE_SCHEMA, ACCOUNTS_NULLABLE_FP_SCHEMA,
+                             RUNS_HOST_FENCE_SCHEMA))
 MIGRATE_WAIT_SECONDS = 60
 _CHECKED = set()
 _OWNER = threading.local()
@@ -389,6 +391,7 @@ class Moved(refusals.Conflict, RuntimeError):
 
 
 _EXPORT_WRITE: ContextVar[bool] = ContextVar("export_write", default=False)
+_ADOPT_WRITE: ContextVar[bool] = ContextVar("adopt_write", default=False)
 
 
 @contextmanager
@@ -400,14 +403,22 @@ def export_write_scope():
         _EXPORT_WRITE.reset(token)
 
 
-def read_move_fence(db_path: Path | None = None) -> tuple[str | None, str | None]:
-    """Read schema_meta moving and moved_to strictly read-only without modifying arete.db or WAL."""
+@contextmanager
+def adopt_write_scope():
+    token = _ADOPT_WRITE.set(True)
+    try:
+        yield
+    finally:
+        _ADOPT_WRITE.reset(token)
+
+
+def _read_meta_keys_readonly(keys: tuple[str, ...], db_path: Path | None = None) -> dict[str, str]:
     target = paths.DB_FILE if db_path is None else db_path
     try:
         if not target.is_file() or target.stat().st_size == 0:
-            return None, None
+            return {}
     except OSError:
-        return None, None
+        return {}
     conn = None
     try:
         wal = Path(str(target) + "-wal")
@@ -417,19 +428,80 @@ def read_move_fence(db_path: Path | None = None) -> tuple[str | None, str | None
         else:
             conn = connect_db(target, readonly=True, timeout=5)
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").fetchone():
-            return None, None
-        found = dict(conn.execute("SELECT key, value FROM schema_meta WHERE key IN ('moving', 'moved_to')"))
-        return (found.get("moving") or None), (found.get("moved_to") or None)
+            return {}
+        marks = ",".join("?" for _ in keys)
+        return dict(conn.execute(f"SELECT key, value FROM schema_meta WHERE key IN ({marks})", keys))  # noqa: S608
     except (sqlite3.Error, OSError, PermissionError):
-        return None, None
+        return {}
     finally:
         if conn is not None:
             with suppress(BaseException):
                 conn.close()
 
 
+def read_move_fence(db_path: Path | None = None) -> tuple[str | None, str | None]:
+    """Read schema_meta moving and moved_to strictly read-only without modifying arete.db or WAL."""
+    found = _read_meta_keys_readonly(("moving", "moved_to"), db_path)
+    return (found.get("moving") or None), (found.get("moved_to") or None)
+
+
+def read_host_fence(db_path: Path | None = None) -> tuple[str | None, str | None, str | None, str | None]:
+    """Read serve_host, serve_host_name, moving, moved_to strictly read-only without modifying arete.db or WAL."""
+    found = _read_meta_keys_readonly(("serve_host", "serve_host_name", "moving", "moved_to"), db_path)
+    return (
+        found.get("serve_host") or None,
+        found.get("serve_host_name") or None,
+        found.get("moving") or None,
+        found.get("moved_to") or None,
+    )
+
+
+def read_draining(db_path: Path | None = None) -> str | None:
+    """Read schema_meta.draining strictly read-only without modifying arete.db or WAL."""
+    return _read_meta_keys_readonly(("draining",), db_path).get("draining") or None
+
+
+def is_draining(conn: sqlite3.Connection | None = None) -> bool:
+    if conn is not None:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").fetchone():
+            return False
+        row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'draining' AND value IS NOT NULL AND value != ''"
+        ).fetchone()
+        return row is not None
+    return bool(read_draining())
+
+
 def read_moved_to(db_path: Path | None = None) -> str | None:
     return read_move_fence(db_path)[1]
+
+
+def read_running_rows_readonly(db_path: Path | None = None) -> list[dict]:
+    """Read running rows from runs strictly read-only without modifying arete.db or WAL."""
+    target = paths.DB_FILE if db_path is None else db_path
+    try:
+        if not target.is_file() or target.stat().st_size == 0:
+            return []
+    except OSError:
+        return []
+    conn = None
+    try:
+        wal = Path(str(target) + "-wal")
+        has_wal = wal.is_file() and wal.stat().st_size > 0
+        if not paths.ISOLATED and not has_wal and not util.lock_is_held("serve"):
+            conn = sqlite3.connect(f"{target.absolute().as_uri()}?mode=ro&immutable=1", uri=True, timeout=5)
+        else:
+            conn = connect_db(target, readonly=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").fetchone():
+            return []
+        return [dict(r) for r in conn.execute("SELECT * FROM runs WHERE status = 'running' ORDER BY started, id")]
+    except (sqlite3.Error, OSError, PermissionError):
+        return []
+    finally:
+        if conn is not None:
+            with suppress(BaseException):
+                conn.close()
 
 
 def refuse_empty_file() -> None:
@@ -905,10 +977,11 @@ def workspace_store_is_new():
             and not any(paths.RUNS_DIR.iterdir()) and not any(paths.WORKTREES_DIR.iterdir()))
 
 
-def migrate(contracts=True, *, workspace_snapshots: Path | None = None, through: int | None = None):
+def migrate(contracts=True, *, workspace_snapshots: Path | None = None, through: int | None = None,
+            allow_moved: bool = False):
     from .. import backup, config
 
-    if moved := read_moved_to(paths.DB_FILE):
+    if not allow_moved and (moved := read_moved_to(paths.DB_FILE)):
         raise Moved(moved)
     pid = os.getpid()
     if _is_forbidden_worker(pid):
@@ -1193,7 +1266,7 @@ def owned(mode, timeout, before_commit=None, *, fenced=True):
     try:
         with owning_transaction(lambda: connect(timeout=timeout), "BEGIN IMMEDIATE" if mode == "write" else "BEGIN", timing,
                                 commit=mode == "write", before_commit=guarded_commit if bounded else before_commit) as conn:
-            if mode == "write" and conn.execute(
+            if mode == "write" and not _ADOPT_WRITE.get() and conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
             ).fetchone():
                 fence_rows = dict(
