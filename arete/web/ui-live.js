@@ -181,14 +181,6 @@ function readers(screen, id, repo) {
     requests.tasks = (signal) => data.boardTasks((url) => read(url, { versioned: true }, signal),
       () => taskList(signal, { conditional: false }));
   }
-  if (screen === "task") {
-    requests.tasks = (signal) => taskList(signal, { select: (body) => ({
-      tasks: Array.isArray(body.tasks) ? data.sortTasks(body.tasks) : null,
-    }) });
-    if (id) {
-      requests.task = projection("task", data.taskDetail(id, repo), /^t-[a-f0-9]+$/i.test(id) ? id.toLowerCase() : id);
-    }
-  }
   if (screen === "settings") requests.health = projection("health", "/api/health");
   return requests;
 }
@@ -581,7 +573,8 @@ function update(event) {
     run.duringRead?.push(event);
     batch(() => { applyEvent(run, event, !run.readingBoard); publishRuns(); });
     notifyLive(event);
-  } else if (event.kind.startsWith("task.") || event.kind.startsWith("inbox.")
+  } else if (event.kind.startsWith("task.") || event.kind.startsWith("inbox.") || event.kind.startsWith("outbox.")
+      || event.kind === "comment.changed"
       || ["project.changed", "line.changed", "view.changed", "ref.changed", "principal.changed",
         "draft.changed", "config.prompt.changed"].includes(event.kind)) {
     notifyLive(event);

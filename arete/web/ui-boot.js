@@ -22,6 +22,8 @@ import { triageAndonCount } from "./ui-triage.js";
 import "./ui-triage-kinds.js";
 import "./ui-incidents.js";
 import { observeBoardSignals } from "./ui-board.js";
+import { observeTaskSignals } from "./ui-task.js";
+import { observeActivitySignals } from "./ui-task-activity.js";
 import "./ui-settings-credentials.js";
 
 initSettingsPrefs();
@@ -62,6 +64,8 @@ effect(() => {
   const runs = runView.value;
   triageAndonCount.value;
   observeBoardSignals();
+  observeTaskSignals();
+  observeActivitySignals();
   const prompts = observePromptSignals();
   consoleOpen.value;
   const runFault = selected.screen === "run" && (runs.queueError || runs.detailError);

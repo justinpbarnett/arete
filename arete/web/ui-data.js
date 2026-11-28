@@ -129,7 +129,41 @@ export function projects() {
     board: "/api/v1/screens/board",
   };
 }
-export function task() { return { title: "Task", subtitle: "Work, activity and runs", queue: "Tasks", focus: "Overview" }; }
+export function task(id = "") {
+  const raw = id && typeof id === "object" ? (id.path?.[0] ?? "") : String(id ?? "");
+  const slug = raw.trim();
+  const encoded = encodeURIComponent(slug);
+  return {
+    title: "Task",
+    subtitle: "Work, activity and runs",
+    queue: "Tasks",
+    focus: "Overview",
+    screen: slug ? `/api/v1/screens/task?${new URLSearchParams({ task: slug })}` : "/api/v1/screens/task",
+    siblings: (project = "") => project ? `/api/v1/tasks?${new URLSearchParams({ project })}` : "/api/v1/tasks",
+    allTasks: "/api/v1/tasks",
+    runs: (taskId = slug) => `/api/v1/runs?${new URLSearchParams({ task: taskId })}`,
+    intake: (item) => `/api/v1/intake/${encodeURIComponent(item)}`,
+    outbox: (taskId = slug) => `/api/v1/outbox?${new URLSearchParams({ task: taskId })}`,
+    sync: (taskId = slug) => `/api/v1/tasks/${encodeURIComponent(taskId)}/sync`,
+    detail: slug ? `/api/v1/tasks/${encoded}` : "/api/v1/tasks",
+    settings: "/api/v1/settings",
+    insights: "/api/v1/screens/insights?days=7",
+    costByDay: "/api/v1/insights/cost?by=day&days=7",
+  };
+}
+export function taskActivity(id = "") {
+  const slug = String(id ?? "").trim();
+  const encoded = encodeURIComponent(slug);
+  return {
+    history: `/api/v1/tasks/${encoded}/history`,
+    events: `/api/v1/events?${new URLSearchParams({ task: slug })}`,
+    comments: `/api/v1/tasks/${encoded}/comments`,
+    run: (runId) => `/api/v1/runs/${encodeURIComponent(runId)}`,
+    runSteps: (runId) => `/api/v1/runs/${encodeURIComponent(runId)}/steps`,
+    stepTurns: (runId, node, attempt = 1) =>
+      `/api/v1/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(node)}/${encodeURIComponent(String(attempt))}/turns`,
+  };
+}
 export function intake() { return { title: "Intake", subtitle: "Incoming work", queue: "Intake", focus: "Focus" }; }
 export function outbox() { return { title: "Outbox", subtitle: "Drafts and deliveries waiting for review", queue: "Delivery queue", focus: "Review" }; }
 export function prompts() {

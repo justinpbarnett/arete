@@ -28552,3 +28552,351 @@ class FloorUiTests(unittest.TestCase):
             uiLive.stop();
         """], capture_output=True, text=True, timeout=12, check=False, cwd=Path(__file__).resolve().parents[1])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class TaskScreenAndActivityTests(unittest.TestCase):
+    def test_task_and_activity_assets_served_routes_and_csp_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        task_js = (web / "ui-task.js").read_text(encoding="utf-8")
+        task_css = (web / "ui-task.css").read_text(encoding="utf-8")
+        activity_js = (web / "ui-task-activity.js").read_text(encoding="utf-8")
+        ui_html = (web / "ui.html").read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        for name in ("ui-task.js", "ui-task.css", "ui-task-activity.js"):
+            self.assertIn(f"/{name}", served)
+            self.assertEqual(served[f"/{name}"][0], (web / name).read_bytes())
+        self.assertIn("/api/v1/screens/task", task_js)
+        self.assertIn("ui-run-waterfall.js", task_js)
+        self.assertIn("/api/v1/tasks", activity_js)
+        self.assertIn("comments", activity_js)
+        self.assertIn("@media (width < 1400px)", task_css)
+        self.assertIn("/ui-task.css", ui_html)
+        self.assertIn("/ui-task.js", ui_html)
+        self.assertIn("/ui-task-activity.js", ui_html)
+        for text in (task_js, task_css, activity_js):
+            for forbidden in ("style=", "innerHTML", "insertAdjacentHTML", "outerHTML", "dangerouslySetInnerHTML", "javascript:"):
+                self.assertNotIn(forbidden, text)
+
+    def test_task_screen_tabs_waitbox_properties_keys_and_slots(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import { task as taskRoutes, taskActivity } from "./arete/web/ui-data.js";
+            import {
+              TaskFocus,
+              buildTaskProperties,
+              copyTaskId,
+              cycleTaskTab,
+              externalShort,
+              filterAndSortSiblings,
+              getTaskTab,
+              navigateBackToBoard,
+              openTaskExternalLink,
+              registerTaskOutboxApprover,
+              registerTaskTab,
+              resolveDefaultTaskId,
+              setTaskTab,
+              syncWord,
+              taskScreenState,
+              taskUiState,
+            } from "./arete/web/ui-task.js";
+            import "./arete/web/ui-task-activity.js";
+            import { boardUiState } from "./arete/web/ui-board.js";
+            import { notice } from "./arete/web/ui-notice.js";
+
+            function textOf(node) {
+              if (node == null || typeof node === "boolean") return "";
+              if (typeof node === "string" || typeof node === "number") return String(node);
+              if (Array.isArray(node)) return node.map(textOf).join("");
+              return textOf(node.props?.children);
+            }
+            function* walk(node) {
+              if (Array.isArray(node)) { for (const c of node) yield* walk(c); }
+              else if (node && typeof node === "object") { yield node; yield* walk(node.props?.children); }
+            }
+
+            const tr = taskRoutes("T-142");
+            assert.equal(tr.screen, "/api/v1/screens/task?task=T-142");
+            assert.equal(tr.siblings("arete"), "/api/v1/tasks?project=arete");
+            assert.equal(tr.runs("T-142"), "/api/v1/runs?task=T-142");
+            assert.equal(tr.intake("IN-401"), "/api/v1/intake/IN-401");
+            assert.equal(tr.outbox("T-142"), "/api/v1/outbox?task=T-142");
+            const ar = taskActivity("T-142");
+            assert.equal(ar.history, "/api/v1/tasks/T-142/history");
+            assert.equal(ar.events, "/api/v1/events?task=T-142");
+            assert.equal(ar.comments, "/api/v1/tasks/T-142/comments");
+
+            const sibs = [
+              { id: "T-100", project: "arete", repo: "arete", title: "Ready task", state: "ready", priority: 2, owner: "agent build", updated: "2026-11-27T10:00:00Z", needs_you: 0 },
+              { id: "T-142", project: "arete", repo: "arete", title: "Live task", state: "running", priority: 1, owner: "u:justin", updated: "2026-11-27T12:00:00Z", needs_you: 1, needs_you_ids: ["TR-1"], primary_ref: { system: "jira", key: "CAMP-42", ext_state: "In Progress", sync: "ahead", fetched_at: "2026-11-27T15:38:00Z", url: "https://example.test/CAMP-42", facts: { labels: ["API", "UI"] } } },
+              { id: "T-200", project: "other", repo: "other", title: "Other project", state: "ready", priority: 1, owner: "u:justin", updated: "2026-11-27T11:00:00Z", needs_you: 0 },
+            ];
+            assert.equal(resolveDefaultTaskId(sibs), "T-142");
+            assert.equal(resolveDefaultTaskId([sibs[0], sibs[2]]), "T-100");
+            assert.deepEqual(filterAndSortSiblings(sibs, sibs[1], {}).scoped.map((t) => t.id), ["T-100", "T-142"]);
+            assert.deepEqual(filterAndSortSiblings(sibs, sibs[1], { filters: ["mine"] }).filtered.map((t) => t.id), ["T-142"]);
+            assert.deepEqual(filterAndSortSiblings(sibs, sibs[1], { filters: ["ny"] }).filtered.map((t) => t.id), ["T-142"]);
+            assert.deepEqual(filterAndSortSiblings(sibs, sibs[1], { query: "Ready" }).filtered.map((t) => t.id), ["T-100"]);
+            assert.equal(externalShort(sibs[1]), "Jira CAMP-42 In Progress");
+            assert.equal(syncWord(sibs[1], [{ id: "OB-301", state: "draft" }]), "↑1 local ahead");
+
+            const liveRun = { id: "pip-20261127-a3f1", status: "running", step: "implement", model: "claude-sonnet", cost_usd: 1.05, started: "2026-11-27T15:00:00Z" };
+            const draft = { id: "OB-301", state: "draft", kind: "reply", object: "#arete-dev", summary: "Draft reply" };
+            const props = buildTaskProperties(sibs[1], [liveRun], [draft], {
+              activeRunDetail: { run: liveRun, steps: [{ node: "implement", status: "running", model: "claude-sonnet-5-5" }] },
+              buildModel: "claude-opus",
+              daySpend: 41.8,
+              dayBudget: 120,
+            });
+            assert.equal(props.model, "claude-sonnet-5-5");
+            assert.equal(props.modelSub, "implement · run a3f1");
+            assert.equal(props.runCost, 1.05);
+            assert.equal(props.daySpend, 41.8);
+            assert.equal(props.dayBudget, 120);
+            assert.deepEqual(props.labels, ["API", "UI"]);
+            const fallbackProps = buildTaskProperties(sibs[0], [], [], { buildModel: "claude-opus" });
+            assert.equal(fallbackProps.model, "claude-opus");
+            assert.equal(fallbackProps.hasRun, false);
+
+            taskScreenState.value = {
+              id: "T-142",
+              task: { ...sibs[1], body: "Serve turns via `GET /api/v1/runs`\\n- stream live", estimate: "M · 420 lines", intake: ["IN-401"], created: "2026-11-26T10:00:00Z" },
+              sources: [],
+              runs: [liveRun],
+              children: [],
+              comments: [{ id: 1, author: "owner", body: "First note", ts: "2026-11-27T15:00:00Z", version: 1 }],
+              outbox: [draft],
+              intake: {
+                item: { id: "IN-401", author: "Owen Hale", source: "#arete-dev", received: "2026-11-26T14:03:00Z", raw: "watch what the agent is doing turn by turn" },
+                candidates: [{ n: 1, task_id: "T-142", title: "Turn stream", quote_start: 0, quote_end: 42, fields: { project: "arete", priority: "P2" } }],
+              },
+              activeRunDetail: { run: liveRun, steps: [{ node: "implement", status: "running", model: "claude-sonnet-5-5" }] },
+              loaded: true,
+              error: null,
+            };
+            taskUiState.value = { ...taskUiState.peek(), tab: "overview", buildModel: "claude-opus", daySpend: 41.8, dayBudget: 120 };
+
+            const focus = new TaskFocus();
+            const tree = focus.render({ route: { screen: "task", path: ["T-142"] }, now: Date.parse("2026-11-27T15:10:00Z") });
+            const rendered = textOf(tree);
+            assert.ok(rendered.includes("◆ 1 WAITS ON YOU"));
+            assert.ok(rendered.includes("OB-301 reply to #arete-dev"));
+            assert.ok(rendered.includes("Approve and send"));
+            assert.ok(rendered.includes("watch what the agent is doing turn by turn"));
+            assert.ok(rendered.includes("Extracted fields"));
+            assert.ok(rendered.includes("claude-sonnet-5-5"));
+            assert.ok(rendered.includes("$1.05 this run"));
+            assert.ok(rendered.includes("day $41.80 of $120.00"));
+            assert.ok(rendered.includes("M · 420 lines"));
+
+            const approveBtn = [...walk(tree)].find((n) => n.type === "button" && textOf(n).includes("Approve and send"));
+            assert.ok(approveBtn);
+            approveBtn.props.onClick();
+            assert.equal(taskUiState.value.tab, "outbox");
+            const outboxTree = focus.render({ route: { screen: "task", path: ["T-142"] }, now: Date.parse("2026-11-27T15:10:00Z") });
+            assert.ok(!textOf(outboxTree).includes("WAITS ON YOU"));
+
+            let approvedItem = null;
+            registerTaskOutboxApprover((item) => { approvedItem = item.id; });
+            setTaskTab("overview");
+            const tree2 = focus.render({ route: { screen: "task", path: ["T-142"] }, now: Date.parse("2026-11-27T15:10:00Z") });
+            const approveBtn2 = [...walk(tree2)].find((n) => n.type === "button" && textOf(n).includes("Approve and send"));
+            approveBtn2.props.onClick();
+            assert.equal(approvedItem, "OB-301");
+            registerTaskOutboxApprover(null);
+
+            setTaskTab("overview");
+            cycleTaskTab(1);
+            assert.equal(taskUiState.value.tab, "activity");
+            cycleTaskTab(1);
+            assert.equal(taskUiState.value.tab, "runs");
+            cycleTaskTab(-1);
+            assert.equal(taskUiState.value.tab, "activity");
+            assert.ok(getTaskTab("activity"));
+            registerTaskTab("runs", { render: () => "CUSTOM-RUNS-SLOT", count: () => 7 });
+            setTaskTab("runs");
+            assert.ok(textOf(focus.render({ route: { screen: "task", path: ["T-142"] }, now: 0 })).includes("CUSTOM-RUNS-SLOT"));
+
+            taskScreenState.value = { ...taskScreenState.peek(), task: { ...sibs[0], body: "" }, runs: [], outbox: [], intake: null };
+            setTaskTab("overview");
+            const emptyBodyText = textOf(focus.render({ route: { screen: "task", path: ["T-100"] }, now: 0 }));
+            assert.ok(emptyBodyText.includes("No description; the source below is the spec."));
+
+            let opened = null;
+            globalThis.open = (url, target, features) => { opened = { url, target, features }; };
+            assert.equal(openTaskExternalLink(sibs[1], [], null), true);
+            assert.deepEqual(opened, { url: "https://example.test/CAMP-42", target: "_blank", features: "noopener,noreferrer" });
+
+            globalThis.location = { origin: "http://dashboard.test", pathname: "/ui.html", hash: "#task/T-142" };
+            copyTaskId(sibs[1]);
+            assert.equal(notice.value, "Copied T-142");
+
+            const backHash = navigateBackToBoard(sibs[1]);
+            assert.equal(backHash, "#board/arete");
+            assert.equal(location.hash, "#board/arete");
+            assert.equal(boardUiState.value.selectedByBoard.arete, "T-142");
+        """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_task_activity_timeline_expand_drafts_and_note_post(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import {
+              SOURCE_REPLY_NOTICE,
+              TaskActivityTab,
+              activityState,
+              buildActivityRows,
+              postActivityNote,
+              setActivityDraft,
+              toggleActivityRow,
+            } from "./arete/web/ui-task-activity.js";
+            import { setTaskTab, taskUiState } from "./arete/web/ui-task.js";
+
+            function textOf(node) {
+              if (node == null || typeof node === "boolean") return "";
+              if (typeof node === "string" || typeof node === "number") return String(node);
+              if (Array.isArray(node)) return node.map(textOf).join("");
+              return textOf(node.props?.children);
+            }
+            function* walk(node) {
+              if (Array.isArray(node)) { for (const c of node) yield* walk(c); }
+              else if (node && typeof node === "object") { yield node; yield* walk(node.props?.children); }
+            }
+
+            const rows = buildActivityRows({
+              comments: [
+                { id: 1, author: "owner", body: "Human note", ts: "2026-11-27T15:35:00Z" },
+                { id: 2, author: "agent:plan", body: "Plan summary\\nLine 2 detail", ts: "2026-11-27T13:20:00Z" },
+              ],
+              runs: [
+                { id: "pip-1", status: "running", started: "2026-11-27T14:00:00Z", device: "macbook" },
+              ],
+              events: [
+                { id: "1.1", seq: 1, kind: "task.created", actor: "u:justin", at: "2026-11-27T12:00:00Z", data: { title: "Demo" } },
+                { id: "1.2", seq: 2, kind: "comment.changed", actor: "owner", at: "2026-11-27T15:35:00Z", data: { body: "Human note" } },
+              ],
+              outbox: [
+                { id: "OB-301", state: "draft", kind: "reply", object: "#arete-dev", drafted_by: "agent:triage", plain_summary: "Reply preview", created: "2026-11-27T15:01:00Z" },
+              ],
+              optimistic: [
+                { id: "opt:1", author: "owner", body: "Human note", at: "2026-11-27T15:35:01Z" },
+              ],
+            });
+            assert.equal(rows.length, 5);
+            assert.equal(rows[0].text, "Human note");
+            assert.equal(rows[0].glyph, "●");
+            assert.equal(rows[1].kind, "drafted");
+            assert.equal(rows[1].outboxId, "OB-301");
+            assert.equal(rows[2].kind, "run-started");
+            assert.equal(rows[2].expandable, true);
+            assert.equal(rows[3].isAgent, true);
+            assert.equal(rows[3].expandable, true);
+            assert.equal(rows[3].glyph, "◇");
+
+            assert.equal(toggleActivityRow(rows[3]), true);
+            assert.equal(activityState.value.expanded[rows[3].id], true);
+            assert.equal(toggleActivityRow(rows[3]), false);
+            assert.equal(activityState.value.expanded[rows[3].id], false);
+
+            setTaskTab("activity");
+            toggleActivityRow(rows[1]);
+            assert.equal(taskUiState.value.tab, "outbox");
+
+            setActivityDraft("T-142", "draft one");
+            setActivityDraft("T-143", "draft two");
+            assert.equal(activityState.value.drafts["T-142"], "draft one");
+            assert.equal(activityState.value.drafts["T-143"], "draft two");
+
+            const fetched = [];
+            globalThis.fetch = async (url, opts = {}) => {
+              fetched.push({ url, method: opts.method || "GET", headers: opts.headers, body: opts.body });
+              if (url === "/api/v1/runs/pip-1") {
+                return Response.json({ run: { id: "pip-1", status: "running", cost_usd: 0.43 }, steps: [{ node: "implement", try: 1, status: "running" }] });
+              }
+              if (url === "/api/v1/runs/pip-1/steps/implement/1/turns") {
+                return Response.json({ turns: [{ n: 1, tool: "read_file", summary: "Read file" }] });
+              }
+              if (url === "/api/v1/tasks/T-142/comments" && opts.method === "POST") {
+                return Response.json({ seq: "1.9", task: { id: "T-142" } });
+              }
+              if (url === "/api/v1/tasks/T-142/history") {
+                return Response.json({
+                  seq: "1.9",
+                  comments: [{ id: 10, author: "owner", body: "Posted note", ts: "2026-11-27T16:00:00Z" }],
+                  runs: [],
+                  events: [],
+                });
+              }
+              return Response.json({}, { status: 404 });
+            };
+
+            activityState.value = { ...activityState.peek(), id: "T-142", comments: [], runs: [], events: [], optimistic: [], loaded: true };
+            toggleActivityRow(rows[2]);
+            await new Promise((r) => setTimeout(r, 20));
+            assert.equal(activityState.value.runTurns["pip-1"].turns.length, 1);
+
+            const res = await postActivityNote("T-142", "Posted note");
+            assert.ok(res);
+            const postCall = fetched.find((f) => f.url === "/api/v1/tasks/T-142/comments");
+            assert.equal(postCall.method, "POST");
+            const postHeaders = new Headers(postCall.headers);
+            assert.equal(postHeaders.get("X-Arete"), "1");
+            assert.match(postHeaders.get("Idempotency-Key"), /^[0-9a-f]{32}$/);
+            assert.deepEqual(JSON.parse(postCall.body), { body: "Posted note" });
+            assert.equal(activityState.value.drafts["T-142"], "");
+            assert.equal(activityState.value.optimistic.length, 0);
+            assert.equal(activityState.value.comments.length, 1);
+
+            const tab = new TaskActivityTab();
+            const vnode = tab.render({ ctx: { id: "T-142", outbox: [], comments: activityState.value.comments, runs: [] } });
+            const txt = textOf(vnode);
+            assert.ok(txt.includes("Posted note"));
+            assert.ok(txt.includes(SOURCE_REPLY_NOTICE));
+            const replyBtn = [...walk(vnode)].find((n) => n.type === "button" && textOf(n).includes("Reply to source"));
+            assert.equal(replyBtn.props.disabled, true);
+        """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_task_screen_and_comment_idempotency_live_api(self):
+        cfg_file = paths.CONFIG_FILE
+        prev_cfg = cfg_file.read_text(encoding="utf-8") if cfg_file.exists() else None
+        repo_dir = Path(tempfile.mkdtemp(dir=paths.STATE_DIR))
+        self.addCleanup(lambda: cfg_file.write_text(prev_cfg, encoding="utf-8") if prev_cfg is not None else cfg_file.unlink(missing_ok=True))
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(
+            f'[[repo]]\nname = "demo"\npath = {json.dumps(str(repo_dir))}\ntracker = "local"\ngithub = "org/demo"\n',
+            encoding="utf-8",
+        )
+
+        db.migrate()
+        actor = principals.seed_owner("fixture@example.test")
+        auth = {"Authorization": fixture_bearer(actor), "Content-Type": "application/json"}
+        create_body = json.dumps({"repo": "demo", "title": "Task detail check", "body": "Body text"}).encode()
+        st, _, raw = VersionedApiTests.wire_exchange(
+            "POST", "/api/v1/tasks", {**auth, "Idempotency-Key": "a" * 32, "Content-Length": str(len(create_body))},
+            create_body,
+        )
+        self.assertEqual(st, 200, raw.decode())
+        tid = json.loads(raw)["task"]["id"]
+
+        note_key = "b" * 32
+        note_body = json.dumps({"body": "Keep this note once"}).encode()
+        note_headers = {**auth, "Idempotency-Key": note_key, "Content-Length": str(len(note_body))}
+        st1, _, raw1 = VersionedApiTests.wire_exchange("POST", f"/api/v1/tasks/{tid}/comments", note_headers, note_body)
+        st2, _, raw2 = VersionedApiTests.wire_exchange("POST", f"/api/v1/tasks/{tid}/comments", note_headers, note_body)
+        self.assertEqual(st1, 200, raw1.decode())
+        self.assertEqual(st2, 200, raw2.decode())
+
+        st_h, _, raw_h = VersionedApiTests.wire_exchange("GET", f"/api/v1/tasks/{tid}/history", auth, b"")
+        self.assertEqual(st_h, 200, raw_h.decode())
+        history = json.loads(raw_h)
+        matching = [c for c in history["comments"] if c["body"] == "Keep this note once"]
+        self.assertEqual(len(matching), 1)
+        self.assertTrue(matching[0]["author"] in ("owner", "u:owner") or matching[0]["author"].startswith("u:"))
+
+        st_s, _, raw_s = VersionedApiTests.wire_exchange("GET", f"/api/v1/screens/task?task={tid}", auth, b"")
+        self.assertEqual(st_s, 200, raw_s.decode())
+        screen = json.loads(raw_s)
+        self.assertEqual(screen["task"]["id"], tid)
+        self.assertEqual(len(screen["comments"]), 1)
+        self.assertEqual(screen["comments"][0]["body"], "Keep this note once")
