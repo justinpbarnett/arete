@@ -142,6 +142,8 @@ def _run_workspace_refs(run_row: dict) -> tuple[str | None, str | None]:
 
 
 def meta():
+    from . import dashboard
+
     with foundation.reader() as conn:
         data = foundation.metadata(conn)
         stream = events.metadata(conn)
@@ -152,9 +154,12 @@ def meta():
                        "started": util.iso(datetime.fromtimestamp(IMPORTED_NS / 1_000_000_000, tz=UTC)),
                        "python": platform.python_version(),
                        "state_dir": paths.short_path(paths.STATE_DIR),
-                       "config_file": paths.short_path(paths.CONFIG_FILE)},
+                       "config_file": paths.short_path(paths.CONFIG_FILE),
+                       "draining": dashboard.POSTS_IN_FLIGHT.draining()},
             "oldest_client": contract.OLDEST_CLIENT,
-            "instance": {k: data[f"instance_{k}"] for k in ("id", "tag", "name", "created")},
+            "instance": {**{k: data[f"instance_{k}"] for k in ("id", "tag", "name", "created")},
+                         "draining": data.get("draining") or None,
+                         "moved_to": data.get("moved_to") or None},
             "schema": {"version": int(data["schema_version"]),
                        "oldest_writer": int(data["oldest_writer"]) if data["oldest_writer"] is not None else None},
             "stream": stream,
@@ -1372,13 +1377,15 @@ def dispatch(handler, op, path_values, query):
     except refusals.Refusal as error:
         if getattr(error, "code", None) == "factory_off":
             raise contract.Problem("conflict", str(error)) from error
+        if getattr(error, "code", None) == "invalid_state":
+            raise contract.Problem("invalid_state", str(error), **getattr(error, "details", {})) from error
         if not getattr(error, "code", None) and error.status in (400, 404):
             raise contract.Problem("not_found" if error.status == 404 else "invalid_input", str(error)) from error
         raise
 
 
 _NON_ATOMIC_COMMANDS = frozenset((
-    "run.stop", "serve.install", "inbox.resolve", "inbox.retry", "settings.update", "loop.enable", "loop.disable",
+    "run.stop", "serve.install", "serve.drain", "inbox.resolve", "inbox.retry", "settings.update", "loop.enable", "loop.disable",
     "device.probe", "source.poll", "outbox.approve", "outbox.retry", "outbox.reject", "chat.file", "triage.send",
     "task.create", "task.update", "task.run", "task.sync", "task_ref.link", "session.start", "run.resume", "run.repair",
     "run.step",
@@ -1893,10 +1900,14 @@ def mutation(name, values, handler):
         result = {"run": run_object(row)}
     elif name == "chat.create":
         from . import chat
+        from .store import exports as exports_store
 
+        text = (values.get("text") or "").strip()
+        if text:
+            exports_store.require_not_fenced()
         shown = chat.new(values.get("project", ""))
         run_row = None
-        if text := (values.get("text") or "").strip():
+        if text:
             shown, run_row, created = chat.send_v1(shown["id"], text, queue_if_busy=True)
             _set_run_location(handler, run_row["id"] if run_row else "", created=created)
         elif handler is not None:
@@ -2003,6 +2014,41 @@ def mutation(name, values, handler):
         result = {"item": item}
     elif name == "serve.install":
         result = dashboard.install_serve(handler.server.inside_serve)
+    elif name == "serve.drain":
+        from .store import exports as exports_store
+
+        cred = getattr(handler, "credential", None)
+        if cred is not None and cred.role != "owner":
+            raise credential_http.problem("scope_missing")
+        snap, woken = exports_store.drain_start()
+        for lid in woken:
+            leases.wake(lid)
+        wait_seconds = prefer_wait(handler, default=0.0, maximum=10.0)
+        deadline = time.monotonic() + wait_seconds
+        while (snap["running"] or snap["sending"]) and time.monotonic() < deadline:
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            snap = exports_store.drain_snapshot()
+        if snap["running"] or snap["sending"]:
+            with foundation.reader() as conn:
+                head = events.metadata(conn)["head"]
+            if handler is not None:
+                handler.success_status = 202
+            result = {
+                "accepted": True,
+                "watch": f"/api/v1/events?since={quote(head, safe='')}",
+                **snap,
+            }
+        else:
+            if handler is not None:
+                handler.success_status = 200
+            result = snap
+    elif name == "serve.undrain":
+        from .store import exports as exports_store
+
+        cred = getattr(handler, "credential", None)
+        if cred is not None and cred.role != "owner":
+            raise credential_http.problem("scope_missing")
+        result = exports_store.drain_clear()
     elif name == "hook.ingest":
         result = {"received": tool_events.ingest(values["origin"], values.get("stream", ""),
                                                  values["offset"], values["events"])}

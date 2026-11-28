@@ -203,8 +203,10 @@ def published_baseline(repo: config.Repo) -> str:
 def launch(prompt: str, *, device: str = "local", model: str = "", run_with: str = "", tools: list[str] | None = None,
            repo: str = "", budget_usd: float | None = None, task: bool = False, draft_pr: bool = False,
            chat: int = 0) -> dict:
+    from .store import exports as exports_store
     from .store import factory as factory_state
 
+    exports_store.require_not_fenced()
     factory_state.admit()
     prompt = prompt.strip()
     if not prompt:

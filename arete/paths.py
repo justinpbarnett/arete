@@ -1,6 +1,8 @@
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tomllib
 from functools import lru_cache
@@ -215,6 +217,46 @@ def record_dir(run_id: str) -> Path:
 
 def draft_dir(run_id: str) -> Path:
     return RUNS_DIR / run_id / "draft"
+
+
+_IO_PLATFORM_UUID = re.compile(r'"IOPlatformUUID"\s*=\s*"([^"]+)"')
+
+
+@lru_cache(maxsize=1)
+def _machine_id() -> str:
+    if ON_MAC:
+        try:
+            res = subprocess.run(
+                ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env={"PATH": "/usr/sbin:/usr/bin:/bin"},
+            )
+            if res.returncode == 0 and (match := _IO_PLATFORM_UUID.search(res.stdout)):
+                return match.group(1).strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for candidate in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
+        try:
+            text = candidate.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            continue
+    return ""
+
+
+@lru_cache(maxsize=64)
+def _host_id_for(resolved_state: str) -> str:
+    payload = f"{_machine_id()}\n{resolved_state}".encode()
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def host_id() -> str:
+    """Return a 16-hex host identifier derived from the machine id and resolved STATE_DIR."""
+    return _host_id_for(str(STATE_DIR.resolve()))
 
 
 def ensure_dirs() -> None:

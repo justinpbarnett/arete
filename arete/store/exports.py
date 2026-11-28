@@ -376,16 +376,18 @@ def fail_incomplete_on_start() -> list[dict]:
 
 
 def check_launch_fence(conn: sqlite3.Connection) -> None:
-    """Raise control.Busy if moving or moved_to is set in schema_meta."""
+    """Raise control.Busy if moving or moved_to is set, or control.Draining if draining is set."""
     from .. import control
 
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").fetchone():
         return
-    meta = dict(conn.execute("SELECT key, value FROM schema_meta WHERE key IN ('moving', 'moved_to')"))
+    meta = dict(conn.execute("SELECT key, value FROM schema_meta WHERE key IN ('moving', 'moved_to', 'draining')"))
     if moved := meta.get("moved_to"):
         raise control.Busy("moved", message=f"this instance moved to {moved}")
     if moving := meta.get("moving"):
         raise control.Busy("export", message=f"export {moving} is in progress")
+    if meta.get("draining"):
+        raise control.Draining()
 
 
 def require_not_fenced() -> None:
@@ -397,3 +399,121 @@ def require_not_fenced() -> None:
         raise control.Busy("moved", message=f"this instance moved to {moved_to}")
     if moving:
         raise control.Busy("export", message=f"export {moving} is in progress")
+    if foundation.read_draining():
+        raise control.Draining()
+
+
+def _drain_run_view(row: sqlite3.Row | dict) -> dict:
+    d = dict(row)
+    issue = d.get("issue_key") if "issue_key" in d else d.get("issue")
+    return {
+        "id": str(d["id"]),
+        "kind": str(d.get("kind") or ""),
+        "repo": d.get("repo"),
+        "issue": str(issue) if issue is not None else None,
+        "loop": d.get("loop"),
+        "status": str(d.get("status") or ""),
+        "summary": d.get("summary"),
+    }
+
+
+def drain_snapshot(conn: sqlite3.Connection | None = None) -> dict:
+    """Return current draining state, running runs, sending outbox items, and drain-parked runs."""
+    def _read(c: sqlite3.Connection) -> dict:
+        meta = foundation.metadata(c)
+        since = meta.get("draining") or None
+        running: list[dict] = []
+        parked: list[dict] = []
+        sending: list[dict] = []
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").fetchone():
+            has_leases = c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'leases'").fetchone()
+            running_sql = (
+                "SELECT * FROM runs WHERE status = 'running' "
+                "OR id IN (SELECT run_id FROM leases WHERE released IS NULL AND run_id IS NOT NULL) "
+                "ORDER BY started, id"
+                if has_leases
+                else "SELECT * FROM runs WHERE status = 'running' ORDER BY started, id"
+            )
+            running = [_drain_run_view(r) for r in c.execute(running_sql)]
+            if since:
+                parked = [
+                    _drain_run_view(r)
+                    for r in c.execute(
+                        "SELECT * FROM runs WHERE status = 'failed' "
+                        "AND summary LIKE 'parked: the instance is draining%' "
+                        "AND COALESCE(finished, started) >= ? ORDER BY finished, id",
+                        (since,),
+                    )
+                ]
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outbox'").fetchone():
+            sending = [
+                {
+                    "id": f"OB-{int(r['id'])}",
+                    "kind": str(r["kind"] or ""),
+                    "target": str(r["target"] or ""),
+                    "object": str(r["object"] or ""),
+                }
+                for r in c.execute(
+                    "SELECT id, kind, target, object FROM outbox WHERE state = 'sending' ORDER BY id"
+                )
+            ]
+        return {
+            "draining": bool(since),
+            "since": since,
+            "running": running,
+            "sending": sending,
+            "parked": parked,
+        }
+
+    if conn is not None:
+        return _read(conn)
+    with foundation.reader() as c:
+        return _read(c)
+
+
+def drain_start() -> tuple[dict, list[int]]:
+    """Set schema_meta.draining and enqueue one pause(ref=drain) control per open pipeline lease."""
+    from . import devices as device_store
+
+    woken: list[int] = []
+    now = util.iso()
+    with foundation.tx(fenced=False) as c:
+        meta = foundation.metadata(c)
+        if not meta.get("draining"):
+            c.execute(
+                "INSERT INTO schema_meta (key, value) VALUES ('draining', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (now,),
+            )
+        has_leases = c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'leases'").fetchone()
+        has_controls = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_controls'"
+        ).fetchone()
+        if has_leases and has_controls:
+            open_rows = c.execute(
+                "SELECT l.id AS lease_id, l.run_id "
+                "FROM leases l JOIN runs r ON r.id = l.run_id "
+                "WHERE l.released IS NULL AND r.kind = 'pipeline' AND r.status IN ('running', 'queued') "
+                "ORDER BY l.id"
+            ).fetchall()
+            for row in open_rows:
+                lid = int(row["lease_id"])
+                rid = str(row["run_id"])
+                exists = c.execute(
+                    "SELECT 1 FROM run_controls "
+                    "WHERE run_id = ? AND lease_id = ? AND kind = 'pause' "
+                    "AND json_extract(payload, '$.ref') = 'drain' LIMIT 1",
+                    (rid, lid),
+                ).fetchone()
+                if exists is None:
+                    device_store.insert_run_control(c, rid, lid, "pause", {"ref": "drain"})
+                    woken.append(lid)
+        snap = drain_snapshot(c)
+    return snap, woken
+
+
+def drain_clear() -> dict:
+    """Clear schema_meta.draining; parked runs stay parked."""
+    with foundation.tx(fenced=False) as c:
+        c.execute("DELETE FROM schema_meta WHERE key = 'draining'")
+    return {"draining": False}

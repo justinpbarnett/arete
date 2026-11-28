@@ -468,22 +468,25 @@ def spawn_unparked(repo_name: str, tid: str | int, readmission: runlimits.Readmi
             # Hold the instance fence across parent admission revalidation and queued-run insert,
             # releasing both transaction and fence before child launch.
             resolved_line = str(line or "").strip()
-            with configrepo.maybe_instance_fence(), db.tx() as c:
-                if projects_store.available(c):
-                    if not resolved_line:
-                        found_line = lines_mod.resolve_line_for_ticket(c, repo_name, tid)
-                        if found_line is not None:
-                            resolved_line = found_line["id"]
-                    if resolved_line:
-                        lines_mod.assert_line_active(c, resolved_line)
-                with principals.acting("rule:poll"):
-                    run_id = pipeline.queue_run(
-                        repo_name,
-                        str(tid),
-                        continues=continues or None,
-                        restart="resume" if continues else "",
-                        line=resolved_line,
-                    )
+            try:
+                with configrepo.maybe_instance_fence(), db.tx() as c:
+                    if projects_store.available(c):
+                        if not resolved_line:
+                            found_line = lines_mod.resolve_line_for_ticket(c, repo_name, tid)
+                            if found_line is not None:
+                                resolved_line = found_line["id"]
+                        if resolved_line:
+                            lines_mod.assert_line_active(c, resolved_line)
+                    with principals.acting("rule:poll"):
+                        run_id = pipeline.queue_run(
+                            repo_name,
+                            str(tid),
+                            continues=continues or None,
+                            restart="resume" if continues else "",
+                            line=resolved_line,
+                        )
+            except control.Draining:
+                return False
             if command:
                 full_command = [*command, "--run-id", run_id, *(["--line", resolved_line] if resolved_line else [])]
                 record.write_launch(run_id, full_command, pipeline.RUNS_LOG)
@@ -622,6 +625,8 @@ def start_pick(cfg: config.Config, queue: RepoQueue, pick: Pick, skips: pipeline
                started_lines: list[str] | None = None) -> str:
     from . import tasks, unblock
 
+    if not dry_run and db.is_draining():
+        return "refused"
     repo, layer = queue.repo, queue.layer
     tid = pick.tid
     if not pilot.pickable(str(tid), repo.name) or (
