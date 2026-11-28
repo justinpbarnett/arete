@@ -13,6 +13,7 @@ import { dismissMenu } from "./ui-menu.js";
 import { startHooks } from "./ui-hooks.js";
 import { feedbackCommand, startFeedback } from "./ui-feedback.js";
 import { sessionCommand } from "./ui-sessions.js";
+import { consoleCommand, consoleOpen, startConsole } from "./ui-console.js";
 import { normalizePrimary } from "./ui-list.js";
 import { pairedBrowser } from "./browser-auth.js";
 import { browserPaired } from "./ui-notice.js";
@@ -62,6 +63,7 @@ effect(() => {
   triageAndonCount.value;
   observeBoardSignals();
   const prompts = promptsView.value;
+  consoleOpen.value;
   const runFault = selected.screen === "run" && (runs.queueError || runs.detailError);
   const promptFault = selected.screen === "prompts" && Boolean(prompts.listError || prompts.detailError);
   connection.value = connectivity(latest, now.value);
@@ -118,8 +120,9 @@ configurePalette(screenKeys.map(([key, id, title, href], index) => ({ key, id, t
   pending.value = "";
   sheet.value = false;
   dismissMenu();
-}, () => { mode.value = "NORMAL"; }, [feedbackCommand]);
+}, () => { mode.value = "NORMAL"; }, [feedbackCommand, consoleCommand]);
 startFeedback();
+startConsole();
 startKeys();
 globalCommands([{ id: "run-checks", title: "Run checks now", run: () => dispatch(actions.checks) }, sessionCommand]);
 startHooks();

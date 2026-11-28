@@ -18,6 +18,7 @@ import { RunFocus, RunQueue, RunSubtitle } from "./ui-run.js";
 import { TopBar } from "./ui-topbar.js";
 import { PromptCrumbs, PromptFocus, PromptQueue, PromptSubtitle } from "./ui-prompts.js";
 import { browserPaired, clientNotice, staleWrite } from "./ui-notice.js";
+import { ConsoleDock, consoleOpen } from "./ui-console.js";
 
 const html = htm.bind(h);
 const glyphs = { floor: "▦", triage: "!", "my-work": "○", board: "▤", runs: "▷", intake: "↓", outbox: "↑", prompts: "≡", adws: "◇", insights: "▥", settings: "⚙" };
@@ -136,7 +137,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
     : selectedInbox(route) && route.screen === "outbox"
       ? ["#outbox", "Back to Outbox"]
       : route.screen === "task" && route.path[0] ? ["#board", "Back to Board"] : null;
-  return html`<div class="ui-app" data-screen=${route.screen} data-detail=${parent ? "" : undefined}>
+  return html`<div class="ui-app" data-screen=${route.screen} data-detail=${parent ? "" : undefined} data-console=${consoleOpen.value ? "" : undefined}>
     <${Sidebar} route=${route} snapshot=${snapshot} now=${now} />
     <main class="main">
       <${TopBar} route=${route} snapshot=${snapshot} now=${now} runs=${runs} page=${page} />
@@ -167,6 +168,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
       <${ReasonBox} />
       <${SessionBox} />
     </main>
+    ${consoleOpen.value ? html`<${ConsoleDock} />` : null}
     <${KeySheet} />
     <${Palette} />
   </div>`;
