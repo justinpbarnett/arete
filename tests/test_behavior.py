@@ -26141,3 +26141,436 @@ class InsightsUiTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class FloorUiTests(unittest.TestCase):
+    def test_floor_assets_served_and_safe(self):
+        db.migrate()
+        principals.seed_owner("fixture@example.test")
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        assets = ("ui-floor.js", "ui-floor.css", "ui-ticks.js", "ui-floor-chart.js", "ui-floor-timeline.js")
+        _, served = dashboard.web_snapshot()
+        texts = {}
+        for name in assets:
+            path = web / name
+            raw = path.read_bytes()
+            texts[name] = path.read_text(encoding="utf-8")
+            route = f"/{name}"
+            self.assertIn(route, served)
+            self.assertEqual(served[route][0], raw)
+            status, _, body = VersionedApiTests.wire_exchange("GET", route, {}, b"")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, raw)
+
+        floor_js = texts["ui-floor.js"]
+        chart_js = texts["ui-floor-chart.js"]
+        timeline_js = texts["ui-floor-timeline.js"]
+        ticks_js = texts["ui-ticks.js"]
+        floor_css = texts["ui-floor.css"]
+
+        self.assertIn("/api/v1/screens/floor", floor_js)
+        self.assertIn("PATCH", floor_js)
+        for event_name in ("run.", "step.", "inbox.", "line.changed", "source.", "device.changed"):
+            self.assertIn(event_name, floor_js)
+        self.assertIn("/api/v1/runs", chart_js)
+        self.assertIn("/steps", chart_js)
+
+        for js_text in (floor_js, chart_js, timeline_js, ticks_js):
+            for forbidden in ("setInterval", "LIVE_MS", "style=", "innerHTML", "insertAdjacentHTML"):
+                self.assertNotIn(forbidden, js_text)
+        for forbidden in ("style=", "innerHTML"):
+            self.assertNotIn(forbidden, floor_css)
+
+    def test_floor_table_detail_hold_undo_health_and_live_timeline(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import { setTimeout as delay } from "node:timers/promises";
+
+            const streams = [];
+            class Source {
+              static CLOSED = 2;
+              constructor(url) {
+                this.url = new URL(url, "http://dashboard.test");
+                this.readyState = 0;
+                this.handlers = new Map();
+                streams.push(this);
+              }
+              addEventListener(kind, handler) { this.handlers.set(kind, handler); }
+              open() { this.readyState = 1; this.onopen(); }
+              close() { this.readyState = Source.CLOSED; }
+              send(event, frame = "message", id = event.id) {
+                const handle = frame === "message" ? this.onmessage : this.handlers.get(frame);
+                handle({ data: JSON.stringify(event), lastEventId: id });
+              }
+            }
+            const locks = {
+              request(_name, { signal }, use) {
+                return signal.aborted ? Promise.resolve() : use();
+              },
+            };
+            Object.defineProperty(globalThis, "navigator", { value: { locks } });
+            globalThis.EventSource = Source;
+            globalThis.document = new EventTarget();
+            globalThis.document.querySelector = () => null;
+            globalThis.document.querySelectorAll = () => [];
+            globalThis.window = { addEventListener() {}, removeEventListener() {} };
+            globalThis.location = { hash: "#floor", host: "localhost", protocol: "http:" };
+            globalThis.addEventListener = () => {};
+            globalThis.setInterval = () => 0;
+
+            const NOW = Date.parse("2026-11-28T14:00:00Z");
+            const days = Array.from({ length: 14 }, (_, i) => `2026-11-${String(i + 15).padStart(2, "0")}`);
+            const lines = [
+              { id: "workshop", name: "workshop", repo: "workshop", project: "main", kind: "pipeline", adw_route: "feature", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 0, tasks_in_progress: 0, stations: [{ name: "plan", state: "idle", wip: 0 }, { name: "implement", state: "idle", wip: 0 }] },
+              { id: "arete", name: "arete", repo: "arete", project: "main", kind: "pipeline", adw_route: "feature", wip_limit: 4, concurrency: 4, paused: false, paused_why: "", version: 2, runs_going: 2, tasks_in_progress: 3, stations: [{ name: "prepare", state: "done", wip: 0 }, { name: "plan", state: "done", wip: 0 }, { name: "implement", state: "running", wip: 2 }, { name: "checks", state: "waiting", wip: 1 }] },
+              { id: "repair", name: "repair", repo: "repair", project: "main", kind: "pipeline", adw_route: "repair", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 0, tasks_in_progress: 0, stations: [{ name: "diagnose", state: "fault", wip: 0 }, { name: "verify", state: "idle", wip: 0 }] },
+              { id: "trailhead", name: "trailhead", repo: "trailhead", project: "main", kind: "pipeline", adw_route: "feature", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 1, tasks_in_progress: 1, stations: [{ name: "plan", state: "running", wip: 1 }] },
+              { id: "protolearn", name: "protolearn", repo: "protolearn", project: "main", kind: "pipeline", adw_route: "feature", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 0, tasks_in_progress: 0, stations: [] },
+              { id: "upkeep", name: "upkeep", repo: "upkeep", project: "main", kind: "pipeline", adw_route: "upkeep", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 0, tasks_in_progress: 0, stations: [{ name: "check", state: "fault", wip: 0 }] },
+              { id: "bugbash", name: "bugbash", repo: "bugbash", project: "main", kind: "pipeline", adw_route: "bugfix", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 1, tasks_in_progress: 1, stations: [{ name: "fix", state: "running", wip: 1 }] },
+              { id: "research", name: "research", repo: "research", project: "main", kind: "pipeline", adw_route: "study", wip_limit: 2, concurrency: 2, paused: false, paused_why: "", version: 1, runs_going: 1, tasks_in_progress: 1, stations: [{ name: "read", state: "running", wip: 1 }] },
+            ];
+            const sources = [
+              { id: "github", kind: "github", line: "arete", error_streak: 0, last_ok: "2026-11-28T13:55:00Z", note: "ok" },
+              { id: "jira", kind: "jira", line: "trailhead", error_streak: 0, last_ok: "2026-11-28T13:50:00Z", note: "ok" },
+              { id: "asana", kind: "asana", line: "protolearn", error_streak: 3, why: "ASANA_TOKEN missing", note: "401 since 13:12", polled: "2026-11-28T13:59:00Z" },
+              { id: "slack", kind: "slack", line: "arete", error_streak: 0, last_ok: "2026-11-28T13:58:00Z", note: "ok" },
+              { id: "email", kind: "email", line: "research", error_streak: 0, last_ok: "2026-11-28T13:45:00Z", note: "ok" },
+              { id: "calendar", kind: "calendar", line: "workshop", error_streak: 0, last_ok: "2026-11-28T13:40:00Z", note: "ok" },
+              { id: "linear", kind: "linear", line: "bugbash", error_streak: 0, last_ok: "2026-11-28T13:52:00Z", note: "ok" },
+              { id: "sentry", kind: "sentry", line: "repair", error_streak: 0, last_ok: "2026-11-28T13:57:00Z", note: "ok" },
+            ];
+            const devices = [
+              { id: "mac-studio", kind: "local", status: "ok", spec: "M2 Ultra 128G", leases: ["L-1"] },
+              { id: "vm-a", kind: "proxmox", status: "ok", spec: "8c 32G", leases: [] },
+              { id: "vm-b", kind: "proxmox", status: "fault", spec: "8c 32G", note: "unreachable", leases: [] },
+              { id: "vm-c", kind: "proxmox", status: "ok", spec: "8c 32G", leases: ["L-2"] },
+              { id: "vm-d", kind: "ssh", status: "ok", spec: "4c 16G", leases: [] },
+              { id: "vm-e", kind: "exe", status: "ok", spec: "4c 16G", leases: [] },
+            ];
+            const inboxItems = [
+              { id: "TR-101", priority: 1, state: "open", line: "arete", run_id: "pip-20261128-130000-0001", title: "T-109 needs approval", raised: "2026-11-28T13:15:00Z" },
+              { id: "TR-102", priority: 1, state: "open", line: "protolearn", title: "ASANA_TOKEN missing", raised: "2026-11-28T13:12:00Z" },
+              { id: "TR-103", priority: 2, state: "open", line: "arete", title: "Confirm API naming", raised: "2026-11-28T13:25:00Z" },
+            ];
+            const runs = [
+              { id: "pip-20261128-090000-0000", line: "arete", repo: "arete", kind: "pipeline", adw: "feature", status: "done", started: "2026-11-28T09:00:00Z", finished: "2026-11-28T09:40:00Z", cost_usd: 12.0, task: "T-101" },
+              { id: "pip-20261128-130000-0001", line: "arete", repo: "arete", kind: "pipeline", adw: "feature", status: "running", started: "2026-11-28T13:00:00Z", finished: null, cost_usd: 18.0, task: "T-109", node: "implement" },
+              { id: "pip-20261128-131000-0002", line: "arete", repo: "arete", kind: "pipeline", adw: "feature", status: "running", started: "2026-11-28T13:10:00Z", finished: null, cost_usd: 12.0, task: "T-110", node: "plan" },
+              { id: "pip-20261128-120000-0003", line: "repair", repo: "repair", kind: "pipeline", adw: "repair", status: "failed", started: "2026-11-28T12:00:00Z", finished: "2026-11-28T12:12:00Z", cost_usd: 4.0, task: "T-202", summary: "verify failed" },
+            ];
+            const stepsByRun = {
+              "pip-20261128-130000-0001": [
+                { id: 1, node: "prepare", name: "prepare", try: 1, status: "done", seconds: 60, band: [30, 120] },
+                { id: 2, node: "plan", name: "plan", try: 1, status: "done", seconds: 180, band: [120, 300] },
+                { id: 3, node: "implement", name: "implement", try: 1, status: "running", seconds: 900, queued_at: "2026-11-28T13:45:00Z", band: [300, 1200] },
+              ],
+            };
+            const tasks = Array.from({ length: 16 }, (_, i) => ({
+              id: `T-${100 + i}`,
+              line: i < 4 ? "arete" : "trailhead",
+              repo: i < 4 ? "arete" : "trailhead",
+              title: `Task ${100 + i}`,
+              state: i === 0 ? "running" : "done",
+              owner: "agent",
+              updated: `2026-11-28T13:${String(10 + i).padStart(2, "0")}:00Z`,
+            }));
+            const series = {
+              days: 14,
+              dates: days,
+              lines: Object.fromEntries(lines.map((l, idx) => [l.id, {
+                counts: days.map((_, d) => (idx === 1 ? 3 : 1) + (d % 3)),
+                band: { p10: 1, median: 3, p90: 5 },
+              }])),
+            };
+
+            const fetches = [];
+            const patches = [];
+            globalThis.fetch = async (url, options = {}) => {
+              const u = new URL(url, "http://dashboard.test");
+              const path = u.pathname;
+              const method = options.method || "GET";
+              fetches.push({ method, path });
+              if (method === "PATCH" && path.startsWith("/api/v1/lines/")) {
+                const lid = decodeURIComponent(path.slice("/api/v1/lines/".length));
+                const body = JSON.parse(options.body);
+                patches.push({ lid, body });
+                const target = lines.find((l) => l.id === lid);
+                assert.equal(body.base_version, target.version);
+                target.paused = Boolean(body.paused);
+                target.paused_why = body.paused_why ?? "";
+                target.version += 1;
+                return Response.json({ seq: "1.50", data: { ...target }, ver: target.version, subject: `line:${lid}` });
+              }
+              if (path === "/api/v1/screens/floor") {
+                return Response.json({
+                  seq: "1.10",
+                  now: "2026-11-28T14:00:00Z",
+                  zone: "REACTIVE",
+                  handledWithoutYouPct: 74,
+                  andon: { count: 10, high: 3, med: 7, low: 3, standing: 13, limit: 10, aim: 5, zone: "REACTIVE", why: "13 standing, limit 10" },
+                  lines,
+                  live: runs.filter((r) => r.status === "running"),
+                  series,
+                });
+              }
+              if (path === "/api/v1/lines") return Response.json({ seq: "1.10", lines });
+              if (path === "/api/v1/sources") return Response.json({ seq: "1.10", sources });
+              if (path === "/api/v1/devices") return Response.json({ seq: "1.10", devices });
+              if (path === "/api/v1/inbox") return Response.json({ seq: "1.10", items: inboxItems });
+              if (path === "/api/v1/runs") return Response.json({ seq: "1.10", runs });
+              if (path.startsWith("/api/v1/runs/") && path.endsWith("/steps")) {
+                const rid = decodeURIComponent(path.slice("/api/v1/runs/".length, -"/steps".length));
+                return Response.json({ seq: "1.10", steps: stepsByRun[rid] ?? [] });
+              }
+              if (path === "/api/v1/insights/cost") return Response.json({ seq: "1.10", cost_usd: 42 });
+              if (path === "/api/v1/screens/insights") return Response.json({ seq: "1.10", budgetDailyUsd: 120, handledWithoutYouPct: 74 });
+              if (path === "/api/v1/tasks") return Response.json({ seq: "1.10", tasks });
+              if (path === "/api/v1/screen") {
+                return Response.json({
+                  seq: "1.10",
+                  sidebar: { running: 5, needs_you: 10, health: "ok", serve: { at: "2026-11-28T14:00:00Z", age_seconds: 2, alive: true } },
+                  asks: { asks: [] },
+                  view: { live: { rows: { slots: 5, max_parallel: 8, runs: [] } } },
+                }, { headers: { "Arete-Seq": "1.10" } });
+              }
+              return Response.json({ error: "not found" }, { status: 404 });
+            };
+
+            const uiLive = await import("./arete/web/ui-live.js");
+            const topbar = await import("./arete/web/ui-topbar.js");
+            const floor = await import("./arete/web/ui-floor.js");
+            const chartMod = await import("./arete/web/ui-floor-chart.js");
+            const timelineMod = await import("./arete/web/ui-floor-timeline.js");
+            const undoMod = await import("./arete/web/ui-undo.js");
+            const paletteMod = await import("./arete/web/ui-palette.js");
+
+            function textOf(node) {
+              if (node == null || typeof node === "boolean") return "";
+              if (typeof node === "string" || typeof node === "number") return String(node);
+              if (Array.isArray(node)) return node.map(textOf).join("");
+              if (typeof node.type === "function") {
+                if (node.type.prototype?.render) {
+                  const inst = new node.type(node.props);
+                  inst.props = node.props;
+                  return textOf(inst.render(node.props, inst.state || {}));
+                }
+                return textOf(node.type(node.props));
+              }
+              return textOf(node.props?.children);
+            }
+            function* walk(node) {
+              if (Array.isArray(node)) { for (const c of node) yield* walk(c); }
+              else if (node && typeof node === "object") {
+                if (typeof node.type === "function" && !node.type.prototype?.render) {
+                  yield* walk(node.type(node.props));
+                } else if (typeof node.type === "function" && node.type.prototype?.render) {
+                  const inst = new node.type(node.props);
+                  inst.props = node.props;
+                  yield* walk(inst.render(node.props, inst.state || {}));
+                } else {
+                  yield node;
+                  yield* walk(node.props?.children);
+                }
+              }
+            }
+
+            const feed = uiLive.live("floor");
+            const unsub = floor.connectFloor();
+            await floor.loadFloor();
+            await floor.loadLineSteps("arete");
+            for (let i = 0; i < 50 && !streams.length; i++) await delay(1);
+            assert.equal(streams.length, 1);
+            streams[0].open();
+
+            const snap = { slots: 5, capacity: 8 };
+            const renderQueue = (nowMs = NOW) => {
+              const q = new floor.FloorQueue();
+              q.props = { snapshot: snap, now: nowMs };
+              return q.render(q.props);
+            };
+            const renderFocus = (nowMs = NOW) => {
+              const f = new floor.FloorFocus();
+              f.props = { snapshot: snap, now: nowMs };
+              return f.render(f.props);
+            };
+
+            const qNodes = [...walk(renderQueue())];
+            const qText = textOf(renderQueue());
+            assert.ok(qText.includes("10"));
+            assert.ok(qText.includes("3 high · 7 med"));
+            assert.ok(qText.includes("3 low, apart"));
+            assert.ok(qText.includes("of 8 slots"));
+            assert.ok(qText.includes("REACTIVE"));
+            assert.ok(qText.includes("$42"));
+            assert.ok(qText.includes("of $120"));
+            assert.ok(qText.includes("74% without you"));
+            assert.ok(qText.includes("8 lines"));
+
+            const rowEls = qNodes.filter((n) => n.props?.["data-row"] === "");
+            assert.equal(rowEls.length, 8);
+            assert.equal(rowEls[0].props["data-item"], "arete");
+            assert.equal(rowEls[0].props["data-status"], "needs-you");
+            assert.equal(rowEls[1].props["data-item"], "protolearn");
+            assert.equal(rowEls[2].props["data-item"], "repair");
+            assert.equal(rowEls[2].props["data-status"], "fault");
+            assert.equal(rowEls.at(-1).props["data-item"], "workshop");
+            assert.equal(rowEls.at(-1).props["data-status"], "idle");
+
+            const sparkSvgs = qNodes.filter((n) => n.type === "svg" && String(n.props?.class || "").includes("floor-spark"));
+            assert.equal(sparkSvgs.length, 8);
+            assert.equal(sparkSvgs[0].props.width, 64);
+            assert.equal(sparkSvgs[0].props.height, 22);
+
+            const srcRows = qNodes.filter((n) => n.props?.["data-source"]);
+            assert.equal(srcRows.length, 8);
+            assert.equal(srcRows[0].props["data-source"], "asana");
+            assert.equal(srcRows[0].props["data-degraded"], "true");
+            assert.equal(srcRows[0].props.href, "#intake/asana");
+            assert.ok(qText.includes("1 degraded"));
+
+            const devRows = qNodes.filter((n) => n.props?.["data-device"]);
+            assert.equal(devRows.length, 6);
+            assert.equal(devRows[0].props["data-device"], "vm-b");
+            assert.equal(devRows[0].props["data-up"], "false");
+            assert.equal(devRows[0].props.href, "#settings/devices");
+            assert.ok(qText.includes("5 up · 1 stopped"));
+
+            const leftEvs = qNodes.filter((n) => n.props?.class === "floor-ev");
+            assert.equal(leftEvs.length, 14);
+
+            floor.toggleFloorFilter("fault");
+            assert.equal(floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows.length, 2);
+            floor.toggleFloorFilter("fault");
+
+            floor.setFloorSort("name");
+            assert.equal(floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows[0].id, "arete");
+            floor.setFloorSort("status");
+
+            topbar.selectLine("arete");
+            const fNodes = [...walk(renderFocus())];
+            const fText = textOf(renderFocus());
+            assert.ok(fText.includes("TR-101"));
+            assert.ok(fText.includes("T-109 needs approval"));
+            assert.ok(fText.includes("implement 3 of 4"));
+            assert.ok(fText.includes("✓ NORMAL"));
+            assert.ok(fText.includes("● 1 running"));
+            assert.ok(fText.includes("✓ 1 done"));
+            assert.ok(fText.includes("◆ 1 waited on you"));
+            topbar.selectLine("repair");
+            const repairText = textOf(renderFocus());
+            assert.ok(repairText.includes("▲ 1 fault"));
+            assert.ok(repairText.includes("▲ fault 12m"));
+            topbar.selectLine("arete");
+            const adwLink = fNodes.find((n) => n.type === "a" && n.props?.href === "#adws/feature");
+            assert.ok(adwLink);
+            const mcRow = fNodes.find((n) => n.props?.["data-run"] === "pip-20261128-130000-0001" && n.type === "a");
+            assert.equal(mcRow.props.href, "#run/pip-20261128-130000-0001");
+            const detailActs = fNodes.filter((n) => String(n.props?.class || "").includes("floor-act-item"));
+            assert.equal(detailActs.length, 3);
+
+            const barBefore = fNodes.find((n) => n.type === "rect" && n.props?.class === "m-run");
+            const fNodesLater = [...walk(renderFocus(NOW + 30 * 60000))];
+            const barAfter = fNodesLater.find((n) => n.type === "rect" && n.props?.class === "m-run");
+            assert.ok(Number(barAfter.props.width) > Number(barBefore.props.width));
+
+            const okHold = await floor.holdOrResumeLine(floor.floorState.value.lines.find((l) => l.id === "arete"));
+            assert.equal(okHold, true);
+            assert.equal(patches.at(-1).lid, "arete");
+            assert.equal(patches.at(-1).body.paused, 1);
+            assert.equal(patches.at(-1).body.paused_why, "held from the dashboard");
+            assert.ok(textOf(renderFocus()).includes("Resume line"));
+            assert.ok(textOf(renderQueue()).includes("HELD"));
+
+            await undoMod.undo();
+            assert.equal(patches.at(-1).lid, "arete");
+            assert.equal(patches.at(-1).body.paused, 0);
+            assert.ok(textOf(renderFocus()).includes("Hold line"));
+
+            const qInst = new floor.FloorQueue();
+            qInst.registerCommands();
+            paletteMod.openPalette();
+            paletteMod.queryPalette("Floor as timeline");
+            assert.equal(paletteMod.palette.value.matches[0].title, "Floor as timeline");
+            paletteMod.runPalette(0);
+            assert.equal(floor.floorLayout.value, "timeline");
+            const tlNodes = [...walk(renderQueue())];
+            assert.ok(tlNodes.some((n) => n.props?.["data-display"] === "timeline"));
+            assert.ok(timelineMod.laneHeight(2) === 30);
+            assert.ok(timelineMod.laneHeight(5) === 42);
+            const areteLaneSvg = tlNodes.find((n) => n.type === "svg" && String(n.props?.["aria-label"] || "").startsWith("arete 24 hour timeline"));
+            assert.ok(areteLaneSvg);
+            const areteBars = [...walk(areteLaneSvg)].filter((n) => n.type === "rect" && ["m-run", "m2", "mny", "mf"].includes(n.props?.class));
+            assert.equal(areteBars.length, 3);
+            qInst.unregisterPalette();
+
+            const fetchesBeforeEvents = fetches.length;
+            const workshopIdxBefore = floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows.findIndex((r) => r.id === "workshop");
+            assert.equal(workshopIdxBefore, 7);
+
+            streams[0].send({
+              id: "1.11",
+              kind: "run.started",
+              subject: "run:pip-20261128-140000-0099",
+              at: "2026-11-28T14:00:00Z",
+              data: { id: "pip-20261128-140000-0099", line: "workshop", repo: "workshop", status: "running", started: "2026-11-28T14:00:00Z", cost_usd: 8.0, node: "plan", task: "T-999" },
+            });
+            streams[0].send({
+              id: "1.12",
+              kind: "step.started",
+              subject: "step:pip-20261128-140000-0099/implement/1",
+              at: "2026-11-28T14:01:00Z",
+              data: { run: "pip-20261128-140000-0099", step: "implement", node: "implement", try: 1, status: "running" },
+            });
+            streams[0].send({
+              id: "1.13",
+              kind: "inbox.raised",
+              subject: "inbox:TR-200",
+              at: "2026-11-28T14:02:00Z",
+              data: { id: "TR-200", priority: 1, state: "open", line: "workshop", run_id: "pip-20261128-140000-0099", title: "Need owner input on workshop" },
+            });
+            streams[0].send({
+              id: "1.14",
+              kind: "source.failed",
+              subject: "source:github",
+              at: "2026-11-28T14:02:10Z",
+              data: { source: "github", error: "503 unavailable", error_streak: 2 },
+            });
+            streams[0].send({
+              id: "1.15",
+              kind: "device.changed",
+              subject: "device:mac-studio",
+              at: "2026-11-28T14:02:20Z",
+              data: { id: "mac-studio", status: "fault", note: "stopped by test" },
+            });
+
+            assert.equal(fetches.length, fetchesBeforeEvents, "no timer fetch during live SSE updates");
+            assert.equal(floor.floorState.value.andon.count, 11);
+            assert.equal(floor.floorState.value.andon.high, 4);
+            assert.equal(floor.floorState.value.spendToday, 50);
+
+            const rowsAfterEvent = floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows;
+            const workshopIdxAfter = rowsAfterEvent.findIndex((r) => r.id === "workshop");
+            assert.equal(workshopIdxAfter, workshopIdxBefore, "turning needs-you must not move row under cursor");
+            assert.equal(rowsAfterEvent[workshopIdxAfter].status, "needs-you");
+            assert.equal(rowsAfterEvent[workshopIdxAfter].running, 1);
+            assert.equal(rowsAfterEvent[workshopIdxAfter].waiting, 1);
+            assert.equal(rowsAfterEvent[workshopIdxAfter].question, "Need owner input on workshop");
+            assert.equal(rowsAfterEvent[workshopIdxAfter].stations.find((s) => s.name === "implement").state, "running");
+
+            const afterTimelineText = textOf(renderQueue(NOW + 120000));
+            assert.ok(afterTimelineText.includes("● 6 of 8 slots") || afterTimelineText.includes("6 of 8 slots"));
+            assert.ok(afterTimelineText.includes("$50"));
+            assert.ok(afterTimelineText.includes("2 degraded"));
+            assert.ok(afterTimelineText.includes("4 up · 2 stopped"));
+
+            floor.resortFloorLines();
+            const rowsResorted = floor.computeFloorRows(floor.floorState.value, floor.floorFilters.value, floor.floorSort.value, NOW).rows;
+            assert.ok(rowsResorted.findIndex((r) => r.id === "workshop") < 3, "explicit resort moves needs-you line to top group");
+
+            unsub();
+            uiLive.stop();
+        """], capture_output=True, text=True, timeout=12, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+

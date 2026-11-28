@@ -6,7 +6,8 @@ import { KeyBar, KeySheet } from "./ui-keybar.js";
 import { List } from "./ui-list.js";
 import { Fault, Gate } from "./ui-states.js";
 import { InboxFocus, InboxQueue, RunQuestions, selectedInbox } from "./ui-inbox.js";
-import { FloorFocus, FloorQueue, TaskFocus, TaskQueue } from "./ui-work.js";
+import { TaskFocus, TaskQueue } from "./ui-work.js";
+import { FloorFocus, FloorQueue, floorSubtitle } from "./ui-floor.js";
 import { SettingsFocus, SettingsQueue } from "./ui-settings.js";
 import { InsightsFocus, InsightsQueue, InsightsRangeControl, insightsSubtitle } from "./ui-insights.js";
 import { Palette, openPalette } from "./ui-palette.js";
@@ -84,8 +85,8 @@ const runPage = () => ({ title: "Runs", subtitle: html`<${RunSubtitle} />`, queu
 
 function panels({ route, snapshot, resources, now, retry, runs }) {
   switch (route.screen) {
-    case "floor": return [html`${snapshot.slots == null ? null : html`<p class="slots mono">Slots ${snapshot.slots} / ${snapshot.capacity}</p>`}
-      <${FloorQueue} snapshot=${snapshot} retry=${retry} />`, html`<${FloorFocus} snapshot=${snapshot} retry=${retry} />`];
+    case "floor": return [html`<${FloorQueue} snapshot=${snapshot} now=${now} retry=${retry} />`,
+      html`<${FloorFocus} snapshot=${snapshot} now=${now} retry=${retry} />`];
     case "triage":
     case "outbox": return [html`<${InboxQueue} snapshot=${snapshot} route=${route} retry=${retry} />`,
       html`<${InboxFocus} snapshot=${snapshot} route=${route} retry=${retry} />`];
@@ -106,6 +107,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs }) {
   const actionList = fixture.value;
   const counts = actionList?.counts();
   const page = route.screen === "run" ? runPage()
+    : route.screen === "floor" ? { ...data.floor(route), subtitle: floorSubtitle(now) }
     : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
     : data[route.screen](route);
   const [queue, focus] = panels({ route, snapshot, resources, now, retry, runs });

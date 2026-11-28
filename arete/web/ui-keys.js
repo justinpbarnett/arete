@@ -134,7 +134,9 @@ function currentIndex(list) {
 
 function place(list, row) {
   listId = list.dataset.list;
-  cursors.set(listId, itemId(row));
+  const id = itemId(row);
+  cursors.set(listId, id);
+  list.uiSelect?.(id);
   marks();
   row.scrollIntoView({ block: "nearest" });
 }
@@ -302,7 +304,8 @@ function normal(event) {
   if (["s", "S", "R"].includes(key)) {
     const context = actionContext();
     const action = context?.run ? (key === "R" ? context.run.retry : null)
-      : context?.item && (context.setAside ?? actions[key === "s" ? "snooze" : key === "S" ? "shelve" : "repair"]);
+      : context?.setAside ? (key === "s" ? context.setAside : null)
+      : context?.item && actions[key === "s" ? "snooze" : key === "S" ? "shelve" : "repair"];
     if (action) { perform(action, context); return true; }
     if (key === "R" && readRetry.peek()) { readRetry.peek()(); return true; }
   }

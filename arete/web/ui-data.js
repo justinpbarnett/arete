@@ -74,7 +74,7 @@ export const taskHash = (id, repo = "") => `#task/${encodeURIComponent(id)}${rep
 export const askHash = (id) => `#triage/ask/${encodeURIComponent(id)}`;
 export const taskDetail = (id, repo) => `/api/tasks/${encodeURIComponent(id)}${repo ? `?${new URLSearchParams({ repo })}` : ""}`;
 
-export function floor() { return { title: "Floor", subtitle: "The work in flight", queue: "Running work", focus: "Overview" }; }
+export function floor() { return { title: "Floor", subtitle: "The work in flight", queue: "Lines", focus: "Line detail" }; }
 export function triage() { return { title: "Triage", subtitle: "Work that needs you", queue: "Queue", focus: "Focus" }; }
 export function board(route) { return { title: route.active === "my-work" ? "Open work" : "Board", subtitle: "Local tasks and their progress", queue: "Tasks", focus: "Overview" }; }
 export function task() { return { title: "Task", subtitle: "Work, activity and runs", queue: "Tasks", focus: "Overview" }; }
