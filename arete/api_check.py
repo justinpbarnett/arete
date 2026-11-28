@@ -924,12 +924,12 @@ class Check:
         headers, raw = self.request("GET", "/api/meta")
         require(headers.get("Deprecation") == "true" and json.loads(raw) == primary,
                 "GET /api/meta lost its legacy metadata or deprecation header")
-        sidebar, live = self.read("/api/sidebar"), self.read("/api/live")
-        require(sidebar["seq"] == live["seq"] and sidebar["running"] == len(live["live"]["rows"]["runs"]),
-                "GET /api/sidebar and GET /api/live disagree without a write")
+        self.request("GET", "/api/sidebar", status=404)
+        self.request("GET", "/api/live", status=404)
+        self.read("/api/usage?days=1")
         self.read("/api/chats")
         days = json.loads(paths.state_path(paths.API_ALIASES_FILE).read_bytes())
-        require(all(key in days for key in ("GET /api/meta", "GET /api/sidebar", "POST /api/tasks", "GET /api/events")),
+        require(all(key in days for key in ("GET /api/meta", "GET /api/chats", "POST /api/tasks", "GET /api/events")),
                 "legacy alias requests were not recorded under their frozen routes")
 
     def reserved(self):

@@ -30,7 +30,6 @@ from . import (
     contract,
     control,
     credential_http,
-    devices,
     event_stream,
     events,
     gh,
@@ -58,7 +57,6 @@ from . import (
     util,
     verify_faults,
     webhooks,
-    webpush,
 )
 from .refusals import Stated as Refusal
 from .store import db as foundation
@@ -80,7 +78,6 @@ EVENT_STREAM_PATHS = ("/api/events", "/api/v1/events")
 EVENTS_PATH = re.compile(r"/api(?:/v1)?/runs/([^/]+)/events")
 RUN_RESOURCE_PATH = re.compile(r"/api/(?:v1/)?runs/([^/]+)(?:/.*)?")
 RUN_READ_ALIAS_PATH = re.compile(r"/api/(?:log|feed)/([^/]+)")
-SESSION_RUN_PATH = re.compile(r"/api/sessions/([^/]+)/(?:send|stop)")
 CHAT_SESSION_RUN_PATH = re.compile(r"/api/chats/[^/]+/sessions/([^/]+)/(?:report|stop)")
 STEP_RESOURCE_PATH = re.compile(r"/api/v1/steps(?:/[^/]+)?")
 EVENTS_TYPE = "application/x-ndjson"
@@ -116,17 +113,17 @@ def web_snapshot() -> tuple[str, dict[str, tuple[bytes, str]]]:
         digest.update(f"{f.name}\0{len(body)}\0".encode())
         digest.update(body)
     code = digest.hexdigest()[:12]
-    colors = install_files.colors_from_css(next(body for f, body in bodies.items() if f.name == "pattern.css"))
+    colors = install_files.colors_from_css(next(body for f, body in bodies.items() if f.name == "ui-tokens.css"))
     served = {}
     for f, body in bodies.items():
-        if f.name == "index.html":
+        if f.name == "ui.html":
             for mark in (CODE_MARK, THEME_MARK):
                 if mark not in body:
-                    raise RuntimeError(f"index.html lost {mark.decode()}, so an open page could not tell when its "
+                    raise RuntimeError(f"ui.html lost {mark.decode()}, so an open page could not tell when its "
                                        "code is old or take its colours.")
             page = body.replace(CODE_MARK, f'<meta name="arete-code" content="{code}">'.encode())
-            served["/"] = (page.replace(THEME_MARK, f'<meta name="theme-color" content="{colors["ground"]}">'.encode()),
-                           WEB_TYPES[f.suffix])
+            page = page.replace(THEME_MARK, f'<meta name="theme-color" content="{colors["canvas"]}">'.encode())
+            served["/"] = served["/ui.html"] = (page, WEB_TYPES[f.suffix])
         elif f.suffix == ".webmanifest":
             served[f"/{f.name}"] = (install_files.manifest(body, colors), WEB_TYPES[f.suffix])
         elif f.name == "pair.html":
@@ -258,7 +255,7 @@ def canonical_methods(path: str) -> tuple[str, ...]:
 
 
 def fault_run_id(path: str, query: dict[str, str]) -> str | None:
-    for route in (RUN_RESOURCE_PATH, RUN_READ_ALIAS_PATH, SESSION_RUN_PATH, CHAT_SESSION_RUN_PATH):
+    for route in (RUN_RESOURCE_PATH, RUN_READ_ALIAS_PATH, CHAT_SESSION_RUN_PATH):
         if match := route.fullmatch(path):
             return unquote(match[1])
     if path == "/api/v1/line-stream" or STEP_RESOURCE_PATH.fullmatch(path):
@@ -446,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(fault.status, body, kind, "no-store")
             if method == "GET" and path in WEB_BY_PATH:
                 payload, kind = WEB_BY_PATH[path]
-                if path == "/ui.html":
+                if path in ("/", "/ui.html"):
                     writes.activate_grace()
                     if self.verify_controls is not None:
                         payload = payload.replace(b"</head>", b'<meta name="arete-scratch" content="1">\n</head>', 1)
@@ -776,15 +773,6 @@ class Handler(BaseHTTPRequestHandler):
         if action == "try":
             return api.mutation("loop.try", {"loop": name}, None)["run"]
         raise Refusal(404, f"Loops take enable, disable, start or try, not {action}.")
-
-    def draft_loop(self) -> dict:
-        b = self.body()
-        return api.mutation("loop.draft", {
-            "sentence": str(b.get("sentence") or ""),
-            "name": str(b.get("name") or ""),
-            "repo": str(b.get("repo") or ""),
-            "model": str(b.get("model") or ""),
-        }, None)["run"]
 
     def launch_session(self) -> dict:
         b = self.body()
@@ -1167,10 +1155,6 @@ def get_meta(handler, rest, query):
     return api.meta()
 
 
-def get_push(handler, rest, query):
-    return webpush.subscription_state()
-
-
 def get_sidebar(handler, rest, query):
     return board.sidebar(chat.pulse())
 
@@ -1210,21 +1194,6 @@ def get_triage(handler, rest, query):
 
 def get_outcomes(handler, rest, query):
     return board.panel(board.outcomes)
-
-
-def get_insight(handler, rest, query):
-    chart = unquote(rest)
-    values = {"chart": chart, **{k: v for k, v in query.items() if k in ("days", "by", "min_seq", "price_version", "run_id", "step")}}
-    with foundation.one_read() as conn:
-        seq = event_store.metadata(conn)["head"]
-        payload, validator = api.read_insight(values, conn=conn)
-        if handler is not None:
-            api_http.set_etag_context((seq, validator))
-        return {"seq": seq, **payload}
-
-
-def get_find(handler, rest, query):
-    return board.find()
 
 
 def get_usage(handler, rest, query):
@@ -1317,19 +1286,6 @@ def post_capture_evidence(handler, rest, query):
     raise NoRoute
 
 
-def post_settings(handler, rest, query):
-    body = handler.body()
-    base_version = body.get("base_version")
-    values = {k: v for k, v in body.items() if k != "base_version"}
-    return settings.save(values, base_version=base_version, actor=principals.current(),
-                         source="dashboard", idem=handler.headers.get("Idempotency-Key", ""))
-
-
-def post_chat_new(handler, rest, query):
-    created = api.mutation("chat.create", {"project": str(handler.body().get("project") or "")}, None)
-    return chat.view(created["chat"]["id"])
-
-
 def post_chat(handler, rest, query):
     parts = chat_session_parts(rest)
     if parts and len(parts) == 2 and parts[1] == "sessions":
@@ -1375,10 +1331,6 @@ def post_incident(handler, rest, query):
     if action in STEERING:
         return getattr(oncall, action)(board.incident_number(incident_id))
     raise NoRoute
-
-
-def post_loop_new(handler, rest, query):
-    return handler.draft_loop()
 
 
 def post_loop(handler, rest, query):
@@ -1456,18 +1408,6 @@ def steer_run(run_id, text):
 
 def drop_chat(chat_id):
     return chat.drop_draft(whole_number(chat_id))
-
-
-def post_push_subscribe(handler, rest, query):
-    return webpush.subscribe(handler.body(), principals.contact(handler.person))
-
-
-def post_push_remove(handler, rest, query):
-    return webpush.remove(str(handler.body().get("id") or ""))
-
-
-def post_push_test(handler, rest, query):
-    return webpush.send_test(config.load_or_problem()[0])
 
 
 def _ask_alias_answers(ask: dict, body: dict) -> list[dict]:
@@ -1576,43 +1516,6 @@ def post_sessions(handler, rest, query):
     return handler.launch_session()
 
 
-def post_session(handler, rest, query):
-    session_id, _, action = unquote(rest).rpartition("/")
-    if action == "send":
-        return steer_run(session_id, str(handler.body().get("text", "")))
-    if action == "stop":
-        session = run_store.run_get(session_id)
-        if not session or session["kind"] != "session":
-            raise control.NotFound(f"no session {session_id}")
-        return stop_run(handler, session_id)
-    raise NoRoute
-
-
-def post_device(handler, rest, query):
-    import concurrent.futures
-
-    name, _, action = unquote(rest).rpartition("/")
-    if action == "probe":
-        key = handler.headers.get("Idempotency-Key") or secrets.token_hex(12)
-        wait_seconds = api.prefer_wait(handler, default=2.0, maximum=10.0)
-        future = devices.probe_async(name, idem=key)
-        try:
-            return future.result(timeout=wait_seconds)
-        except concurrent.futures.TimeoutError:
-            handler.success_status = 202
-            return {
-                "accepted": True,
-                "watch": f"/api/v1/events?idem={quote(key, safe='')}",
-                "device": name,
-            }
-    raise NoRoute
-
-
-def post_triage_refresh(handler, rest, query):
-    res = api.mutation("triage.refresh", {}, None)
-    return {"run": res.get("run") or ""}
-
-
 def post_triage(handler, rest, query):
     raw_ref, _, action = rest.rpartition("/")
     ref, action = unquote(raw_ref), unquote(action)
@@ -1668,19 +1571,14 @@ def post_proposal(handler, rest, query):
     return reject_rule(pid)
 
 
-def post_serve_install(handler, rest, query):
-    return install_serve(handler.server.inside_serve)
-
-
 ROUTES = tuple((entry["method"], entry["path"], globals()[entry["provider"]]) for entry in contract.ALIASES
                if not entry.get("transport"))
 CLI_ALIASES = (post_ask, post_chat, post_incident_switch, post_incident, post_loop, post_proposal, post_run,
-               post_serve_install, post_session, post_sessions)
+               post_sessions)
 
 
 def atomic_alias(route, rest):
-    return ((route is post_chat and rest.endswith("/drop"))
-            or (route is post_session and rest.endswith("/send")))
+    return route is post_chat and rest.endswith("/drop")
 
 
 def handlers() -> tailnet.Handlers:

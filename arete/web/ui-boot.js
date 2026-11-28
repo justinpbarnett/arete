@@ -1,9 +1,9 @@
 import { h, render } from "./vendor-preact.js";
 import { signal, effect, batch } from "./vendor-signals.js";
 import { Shell } from "./ui-shell.js";
-import { current, listen } from "./ui-router.js";
+import { current, listen, resolveAskHash } from "./ui-router.js";
 import { visit } from "./ui-data.js";
-import { live, connectivity, readFault, runView, screenReads } from "./ui-live.js";
+import { live, connectivity, onStreamEvent, readFault, runView, screenReads } from "./ui-live.js";
 import { applyQueue } from "./ui-run.js";
 import { observePromptSignals, retryPrompts, syncPrompts } from "./ui-prompts.js";
 import { observeAdwSignals, retryAdws, syncAdws } from "./ui-adws.js";
@@ -13,11 +13,11 @@ import { actions, dispatch } from "./ui-actions.js";
 import { dismissMenu } from "./ui-menu.js";
 import { startHooks } from "./ui-hooks.js";
 import { feedbackCommand, startFeedback } from "./ui-feedback.js";
-import { sessionCommand } from "./ui-sessions.js";
-import { consoleCommand, consoleOpen, startConsole } from "./ui-console.js";
+import { openSessionBox, sessionCommand } from "./ui-sessions.js";
+import { consoleCommand, consoleOpen, openConsole, startConsole } from "./ui-console.js";
 import { normalizePrimary } from "./ui-list.js";
 import { pairedBrowser } from "./browser-auth.js";
-import { browserPaired } from "./ui-notice.js";
+import { browserPaired, checkServedCode, newCodeReady, setPageCode } from "./ui-notice.js";
 import { initSettingsPrefs } from "./ui-settings.js";
 import { triageAndonCount } from "./ui-triage.js";
 import "./ui-triage-kinds.js";
@@ -32,10 +32,24 @@ import "./ui-settings-credentials.js";
 import "./ui-settings-tables.js";
 import "./ui-settings-rules.js";
 
+setPageCode(document.querySelector('meta[name="arete-code"]')?.content || "");
+onStreamEvent((event) => {
+  if (event?.kind === "serve.beat" && event.code) checkServedCode(event.code);
+});
+
 initSettingsPrefs();
 startOutboxSidebarSync();
 
 const route = signal(current());
+function applyLegacyAction(selected) {
+  if (selected.legacyAction === "launch") openSessionBox();
+  else if (selected.legacyAction === "chat") openConsole({ focus: true });
+  else if (selected.legacyAction === "ask" && selected.askId) {
+    resolveAskHash(selected.askId).then((target) => {
+      if (target && location.hash !== target) location.hash = target;
+    }).catch(() => {});
+  }
+}
 const connect = ({ screen, path }) => live(screen, ...path.slice(0, 2));
 let feed = connect(route.value);
 const snapshot = feed.snapshot;
@@ -81,6 +95,7 @@ effect(() => {
   const prompts = observePromptSignals();
   const adws = observeAdwSignals();
   consoleOpen.value;
+  newCodeReady.value;
   const runFault = selected.screen === "run" && (runs.queueError || runs.detailError);
   const promptFault = selected.screen === "prompts" && Boolean(prompts.listError || prompts.detailError);
   const adwFault = selected.screen === "adws" && Boolean(adws.list.error || adws.detail.error);
@@ -93,6 +108,7 @@ effect(() => {
 });
 
 listen((selected) => {
+  applyLegacyAction(selected);
   if (selected.hash === route.value.hash) return;
   finish();
   batch(() => {
@@ -144,3 +160,11 @@ startConsole();
 startKeys();
 globalCommands([{ id: "run-checks", title: "Run checks now", run: () => dispatch(actions.checks) }, sessionCommand]);
 startHooks();
+applyLegacyAction(route.value);
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+navigator.serviceWorker?.addEventListener("message", (event) => {
+  if (typeof event.data?.triage === "string") location.hash = event.data.triage;
+  else if (typeof event.data?.ask === "string") location.hash = `#ask/${encodeURIComponent(event.data.ask)}`;
+});

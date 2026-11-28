@@ -22,7 +22,7 @@ import { RunFocus, RunQueue, RunSubtitle } from "./ui-run.js";
 import { TopBar } from "./ui-topbar.js";
 import { PromptAuxiliary, PromptCrumbs, PromptFocus, PromptQueue, PromptSubtitle } from "./ui-prompts.js";
 import { AdwAuxiliary, AdwFocus, AdwQueue, AdwSubtitle } from "./ui-adws.js";
-import { browserPaired, clientNotice, staleWrite } from "./ui-notice.js";
+import { browserPaired, clientNotice, newCodeReady, staleWrite } from "./ui-notice.js";
 import { ConsoleDock, consoleOpen } from "./ui-console.js";
 
 const html = htm.bind(h);
@@ -36,13 +36,8 @@ function duration(seconds) {
     : value >= 60 ? `${Math.floor(value / 60)}m ${value % 60}s` : `${value}s`;
 }
 
-const classic = {};
-
-function NotPorted({ screen }) {
-  const link = classic[screen];
-  return html`<div class="ops-detail"><h3>Not yet in the new dashboard</h3>
-    ${link ? html`<a href=${link[0]}>${link[1]}</a>` : html`<p>Edit ADWs in your checkout. Loop operations are available in classic.</p>`}
-    ${screen === "adws" ? html`<a href="/#loops">Open loops in classic</a>` : null}</div>`;
+function NotPorted() {
+  return html`<div class="ops-detail"><h3>Unknown screen</h3></div>`;
 }
 
 export function Sidebar({ route, snapshot, now }) {
@@ -186,6 +181,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
             <p class="subtitle">${page.subtitle}</p>`}
         ${counts ? html`<p class="subtitle">${counts.total} open · ${counts.needsYou} need you · ${counts.high} high · ${counts.med} med</p>` : null}
       </header>`}
+      ${newCodeReady.value ? html`<p class="ui-state" data-state="new-code" role="status"><span>New code is ready. Reload.</span><button type="button" class="ui-state-retry" data-act="reload-code" onClick=${() => location.reload()}>Reload</button></p>` : null}
       ${clientNotice.value ? html`<p class="ui-state" role="status">${clientNotice.value}</p>` : null}
       ${staleWrite.value ? html`<p class="ui-state" data-state="stale" role="status">${staleWrite.value}</p>` : null}
       <div class=${`pane-grid${focus ? "" : " single"}`}>

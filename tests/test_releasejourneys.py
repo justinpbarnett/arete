@@ -90,7 +90,7 @@ class WheelIdentityTests(unittest.TestCase):
         wheel_info = "arete-0.1.0.dist-info"
         files = {
             "arete/__init__.py": b'__version__ = "0.1.0"\n',
-            "arete/web/index.html": asset,
+            "arete/web/ui.html": asset,
             f"{wheel_info}/METADATA": b"Name: arete\nVersion: 0.1.0.post1\n",
             f"{wheel_info}/WHEEL": b"Wheel-Version: 1.0\n",
             f"{wheel_info}/entry_points.txt": b"[console_scripts]\narete = arete.cli:main\n",
@@ -139,7 +139,7 @@ class WheelIdentityTests(unittest.TestCase):
                 archive.comment = b"same payload, different wheel bytes"
             with self.assertRaisesRegex(ValueError, "archive digest differs"):
                 self.identity(one, first_wheel)
-            (two / "arete" / "web" / "index.html").write_bytes(b"locally modified")
+            (two / "arete" / "web" / "ui.html").write_bytes(b"locally modified")
             with self.assertRaisesRegex(ValueError, "installed file differs from the wheel"):
                 self.identity(two, second_wheel)
 

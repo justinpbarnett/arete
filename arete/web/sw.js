@@ -79,14 +79,27 @@ self.addEventListener("push", (event) => {
   event.waitUntil(onPush());
 });
 
+function triageTarget(notification) {
+  const tag = String(notification?.tag || "");
+  if (tag && tag !== WAITING_TAG) {
+    const match = /^tr-(.+)$/i.exec(tag);
+    if (match) return `/#triage/TR-${encodeURIComponent(match[1])}`;
+  }
+  const item = String(notification?.data?.item || "");
+  if (item) {
+    const match = /^tr-(.+)$/i.exec(item);
+    return `/#triage/TR-${encodeURIComponent(match ? match[1] : item)}`;
+  }
+  return "/";
+}
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const ask = event.notification.data?.ask;
-  const target = ask ? `/#ask/${encodeURIComponent(ask)}` : "/";
+  const target = triageTarget(event.notification);
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     if (!windows.length) return self.clients.openWindow(target);
-    if (ask) windows[0].postMessage({ ask });
+    if (target !== "/") windows[0].postMessage({ triage: target.slice(1) });
     return windows[0].focus();
   })());
 });

@@ -729,13 +729,8 @@ with mock.patch.object(api_http, "log_request"), mock.patch("socket.getfqdn", re
                 seqs.add(data["derived_seq"])
             assert len(seqs) == 1
 
-            # GET /api/insights/cost answers the same body.
-            v1_cost = json.loads(api.request("GET", "/api/v1/insights/cost")[1])
-            alias_cost = json.loads(api.request("GET", "/api/insights/cost")[1])
-            assert v1_cost["chart"] == alias_cost["chart"] == "cost"
-            assert v1_cost["series"]["cost_nusd"] == alias_cost["series"]["cost_nusd"]
-            assert v1_cost["derived_seq"] == alias_cost["derived_seq"]
-            assert v1_cost["stale"] is False and alias_cost["stale"] is False
+            # Retired unversioned alias GET /api/insights/cost returns 404.
+            api.request("GET", "/api/insights/cost", status=404)
 
             # Remove one named provider -> full coverage fails, doctor fails, and affected chart reports stale=True!
             saved = derived.unregister("runs.tokens_in")

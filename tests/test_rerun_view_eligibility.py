@@ -16,12 +16,9 @@ from tests.support import workspace_state
 RENDER = """
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
 import { RunFocus } from './arete/web/ui-run.js';
 
 const noop = () => {};
-const legacy = { el: noop, cell: noop, table: noop, foldText: noop };
-runInNewContext(readFileSync('arete/web/run-page.js', 'utf8'), legacy);
 
 function* elements(node) {
   if (Array.isArray(node)) {
@@ -37,20 +34,13 @@ function* elements(node) {
 }
 
 for (const { detail, expected, phase } of JSON.parse(readFileSync(0, 'utf8'))) {
-  const mainButtons = [];
-  legacy.button = (label, _action, _click, options) => {
-    if (label === 'Rerun alone') mainButtons.push(options.of);
-  };
-  legacy.orchestrationDetail(detail, 'detail');
-  assert.deepEqual(mainButtons, expected, `main dashboard: ${phase}`);
-
   const props = { view: { detail, events: [], turns: [] }, now: Date.now(), retry: noop };
   const focus = new RunFocus(props);
   focus.state.tab = 'actions';
   const rows = [...elements(focus.render(props))].filter(node => node.type === 'tr');
   const uiButtons = rows.filter(row => [...elements(row)].some(node =>
     node.type === 'button' && node.props.children === 'Rerun alone')).map(row => row.key);
-  assert.deepEqual(uiButtons, expected, `/ui.html: ${phase}`);
+  assert.deepEqual(uiButtons, expected, `/: ${phase}`);
 }
 """
 
