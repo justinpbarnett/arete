@@ -69,6 +69,7 @@ def seed_db(state_dir, *, db_file=None):
                 directory.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src_db, target_db)
             shutil.copyfile(src_instance, target_db.parent / "backups" / "instance.json")
+            foundation.mark_writer(True)
             return
     foundation.migrate()
 

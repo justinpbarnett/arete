@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+import http.client
 import json
+import os
 import re
+from contextlib import closing
 from typing import TextIO
+from urllib.parse import urlsplit
 
 from . import outbound, paths
+
+ASK_TOKEN_ENV = "ARETE_ASK_TOKEN"  # noqa: S105
+ASK_URL_ENV = "ARETE_ASK_URL"
+ASK_RUN_ENV = "ARETE_ASK_RUN"
+ASK_STEP_ENV = "ARETE_ASK_STEP"
+ASK_TRY_ENV = "ARETE_ASK_TRY"
 
 TOOL = "ask_owner"
 STEER_LOCK = "task-steer"
@@ -152,9 +162,62 @@ def validate(value) -> tuple[dict, list[str]]:
     return {"questions": found, "why": text_of(value.get("why")), "tried": text_of(tried)}, problems
 
 
+def _post_ask(ask: dict) -> tuple[str, bool]:
+    token = os.environ.get(ASK_TOKEN_ENV, "").strip()
+    base_url = os.environ.get(ASK_URL_ENV, "").strip()
+    if not token or not base_url:
+        return SENT, False
+    run_id = os.environ.get(ASK_RUN_ENV, "").strip()
+    step = os.environ.get(ASK_STEP_ENV, "").strip() or "ask"
+    raw_try = os.environ.get(ASK_TRY_ENV, "1").strip()
+    try_no = int(raw_try) if raw_try.isdigit() and int(raw_try) > 0 else 1
+    parsed = urlsplit(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = int(parsed.port or 8797)
+    payload = json.dumps({
+        "run_id": run_id,
+        "ask": {
+            "step": step,
+            "call": step,
+            "try": try_no,
+            "questions": ask["questions"],
+            "why": ask["why"],
+            "tried": ask["tried"],
+        },
+    }).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Content-Length": str(len(payload)),
+        "Accept": "application/json",
+        "X-Arete-Step": step,
+    }
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=15)
+        with closing(conn):
+            conn.request("POST", "/api/v1/inbox", payload, headers)
+            with conn.getresponse() as resp:
+                raw = resp.read()
+                try:
+                    data = json.loads(raw.decode("utf-8")) if raw else {}
+                except ValueError:
+                    data = {}
+                if resp.status in (200, 201):
+                    return SENT, False
+                code = str(data.get("code") or "")
+                detail = str(data.get("detail") or data.get("error") or f"HTTP {resp.status}")
+                if resp.status == 409 and code == "already_open":
+                    return f"Not sent: {detail}", True
+                return f"Not sent: {detail}", True
+    except (OSError, http.client.HTTPException) as exc:
+        return f"Not sent: {exc}", True
+
+
 def reply(value) -> tuple[str, bool]:
-    _, problems = validate(value)
-    return ("Not sent: " + "; ".join(problems), True) if problems else (SENT, False)
+    ask, problems = validate(value)
+    if problems:
+        return "Not sent: " + "; ".join(problems), True
+    return _post_ask(ask)
 
 
 def answer_for(request: dict) -> dict:
@@ -208,10 +271,13 @@ def server_command() -> list[str]:
     return paths.cli_command("mcp-ask", flags=("-B",))
 
 
-def with_server(mcp_config: str) -> str:
+def with_server(mcp_config: str, *, env: dict[str, str] | None = None) -> str:
     found = json.loads(mcp_config) if mcp_config else {}
     command = server_command()
-    servers = {**(found.get("mcpServers") or {}), SERVER: {"command": command[0], "args": command[1:]}}
+    server_spec: dict[str, object] = {"command": command[0], "args": command[1:]}
+    if env:
+        server_spec["env"] = dict(env)
+    servers = {**(found.get("mcpServers") or {}), SERVER: server_spec}
     return json.dumps({**found, "mcpServers": servers})
 
 
@@ -221,21 +287,6 @@ def pi_tool() -> dict:
 
 def is_ask(name) -> bool:
     return isinstance(name, str) and (name == TOOL or name.endswith(f"__{TOOL}"))
-
-
-def found(events) -> list[dict]:
-    calls, failed = [], set()
-    for event in events:
-        if event.get("kind") == "tool_call" and is_ask(event.get("name")):
-            calls.append(event)
-        elif event.get("kind") == "tool_result" and event.get("error"):
-            failed.add(event.get("id"))
-    sent = []
-    for call in calls:
-        ask, problems = validate(call.get("input"))
-        if call.get("id") not in failed and not problems and ask not in sent:
-            sent.append(ask)
-    return sent
 
 
 class Asked(Exception):

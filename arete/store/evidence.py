@@ -337,6 +337,20 @@ def dismiss(ev_id: str, *, actor: str = "") -> dict | None:
 def mark_resumed(repo: str, ticket: str, run_id: str = "") -> int:
     if not paths.DB_FILE.exists():
         return 0
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        with reader() as c:
+            if not available(c):
+                return 0
+            count = c.execute(
+                "SELECT COUNT(*) FROM private_evidence WHERE repo = ? AND ticket = ? AND resume_pending = 1",
+                (repo, str(ticket)),
+            ).fetchone()[0]
+        if not count:
+            return 0
+        adopted.note(evidence_op={"op": "mark_resumed", "repo": repo, "ticket": str(ticket), "run_id": run_id})
+        return int(count)
     now = util.iso()
     with tx() as c:
         if not available(c):

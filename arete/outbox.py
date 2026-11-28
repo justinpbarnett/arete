@@ -1286,17 +1286,32 @@ def publish_push(
         if run_id
         else f"push:{repo_name}:{branch or base}:{head[:12]}:{secrets.token_hex(4)}"
     )
-    item_id = draft(
-        target="git",
-        kind="push",
-        object=obj,
-        body=json.dumps(payload),
-        drafted_by=drafted_by or (f"run:{run_id}" if run_id else "arete"),
-        slot=resolved_slot,
-        run_id=run_id or None,
-        summary=summary or f"push {repo_name} {head[:10]} -> {branch or base}",
-    )
-    result = deliver_now(item_id, retry_unknown=False)
+    from . import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        res = adopted.post_outbox(
+            target="git",
+            kind="push",
+            object=obj,
+            body=json.dumps(payload),
+            drafted_by=drafted_by or (f"run:{run_id}" if run_id else "arete"),
+            slot=resolved_slot,
+            summary=summary or f"push {repo_name} {head[:10]} -> {branch or base}",
+            deliver_now=True,
+        )
+        result = res.get("item") or {}
+    else:
+        item_id = draft(
+            target="git",
+            kind="push",
+            object=obj,
+            body=json.dumps(payload),
+            drafted_by=drafted_by or (f"run:{run_id}" if run_id else "arete"),
+            slot=resolved_slot,
+            run_id=run_id or None,
+            summary=summary or f"push {repo_name} {head[:10]} -> {branch or base}",
+        )
+        result = deliver_now(item_id, retry_unknown=False)
     if result["state"] == "sent":
         return result
     if result["state"] == "approved":

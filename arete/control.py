@@ -50,6 +50,27 @@ COST_DAYS = 7
 COST_GROUPS = ("step", "kind", "model", "route")
 STEP_FIELD_OF = {"step": "step", "kind": "task_kind", "model": "model"}
 TOKEN_FIELDS = ("tokens_in", "cache_read", "cache_write", "tokens_out")
+_SPAWNED_LOCK = threading.Lock()
+_SPAWNED_PROCS: dict[str, subprocess.Popen] = {}
+
+
+def register_spawned(run_id: str, proc: subprocess.Popen) -> None:
+    if run_id:
+        with _SPAWNED_LOCK:
+            _SPAWNED_PROCS[run_id] = proc
+
+
+def spawned_proc(run_id: str) -> subprocess.Popen | None:
+    if not run_id:
+        return None
+    with _SPAWNED_LOCK:
+        proc = _SPAWNED_PROCS.get(run_id)
+    if proc is not None and proc.poll() is not None:
+        with _SPAWNED_LOCK:
+            if _SPAWNED_PROCS.get(run_id) is proc:
+                _SPAWNED_PROCS.pop(run_id, None)
+        return None
+    return proc
 
 
 class NotFound(refusals.NotFound, LookupError):
@@ -157,6 +178,7 @@ def launch(command: list[str], log_name: str = DETACHED_LOG, keep: tuple[int, ..
     elif engine_copy.is_adw_command(command):
         worker_args = command[4:]
         kind = "adw"
+    effective_run_id = run_id
     if kind:
         env[WORKER_ENV] = kind
         effective_run_id = run_id or _command_run_id(worker_args)
@@ -222,9 +244,16 @@ def launch(command: list[str], log_name: str = DETACHED_LOG, keep: tuple[int, ..
         finally:
             with contextlib.suppress(OSError):
                 proc.stdin.close()
+    if effective_run_id:
+        register_spawned(effective_run_id, proc)
     launch_lease.passed()
+
     def reap():
         proc.wait()
+        if effective_run_id:
+            with _SPAWNED_LOCK:
+                if _SPAWNED_PROCS.get(effective_run_id) is proc:
+                    _SPAWNED_PROCS.pop(effective_run_id, None)
         factory.forget(key)
 
     threading.Thread(target=reap, name=f"reap-{proc.pid}", daemon=True).start()
@@ -265,11 +294,7 @@ def stop_run(run_id: str, base_version=None, *, public=False) -> dict:
     from . import leases
     from .store import devices as device_store
 
-    if r.get("lease_id") is not None:
-        gone = not leases.is_live(r)
-    else:
-        with record.dead(r) as dead_flag:
-            gone = dead_flag
+    gone = not leases.is_live(r)
     if gone:
         if not (r := record.ask_stop(run_id, base_version)):
             raise NotFound(f"no run {run_id}")
@@ -280,8 +305,6 @@ def stop_run(run_id: str, base_version=None, *, public=False) -> dict:
             return {"id": run_id, "stopped": True, "was": "gone", "ticket": "told by the next pipeline poll"}
         record.interrupt(r, devices.left_up(run_id))
         return {"id": run_id, "stopped": True, "was": "gone"}
-    if not r["pid"]:
-        raise Refused(f"{run_id} is still starting; stop it again in a moment")
     r = record.ask_stop(run_id, base_version) or r
     if r["status"] != "running":
         raise Refused(f"{run_id} is not running; it ended {r['status']}")
@@ -289,16 +312,16 @@ def stop_run(run_id: str, base_version=None, *, public=False) -> dict:
         with foundation.tx(fenced=False) as c:
             device_store.insert_run_control(c, run_id, int(r["lease_id"]), "stop", {"run_id": run_id})
         leases.wake(int(r["lease_id"]))
-    pid = int(r["pid"])
-    for kill in (os.killpg, os.kill):
-        try:
-            kill(pid, signal.SIGTERM)
-            break
-        except (ProcessLookupError, PermissionError):
-            continue
-    else:
-        raise Refused(f"could not signal run {run_id}; its stop request remains recorded")
-    return {"id": run_id, "stopped": True, "pid": pid}
+    proc = spawned_proc(run_id)
+    if proc is not None:
+        for kill in (os.killpg, os.kill):
+            try:
+                kill(proc.pid, signal.SIGTERM)
+                break
+            except (ProcessLookupError, PermissionError):
+                continue
+        return {"id": run_id, "stopped": True, "pid": proc.pid}
+    return {"id": run_id, "stopped": True}
 
 
 def database_beat() -> dict:

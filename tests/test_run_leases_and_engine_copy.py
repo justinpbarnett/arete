@@ -697,7 +697,9 @@ try:
             comments_before = task_store.task_comments(tid1)
             build_json.write_text(json.dumps({**orig_build, "seconds": 0}))
 
-            # Without advancing clock, next POST settles r1 at once and continues!
+            # Advance clock past lease expiry so the killed worker's lease lapses (#907: liveness by lease).
+            with db.tx(fenced=False) as c:
+                c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (r1,))
             st2, second = post("/api/tasks", {"repo": replay.SAMPLE_REPO, "ticket": tid1})
             assert st2 == 200 and second.get("run") and second["run"] != r1, (st2, second)
             r2 = second["run"]
@@ -741,11 +743,13 @@ try:
                     break
                 time.sleep(0.03)
             assert r3_pid, run_store.run_get(r3)
-            # Kill worker immediately so r3 stays status='running' while dead, then call stop_run (which records stop_asked without settling ticket run).
+            # Kill worker and expire lease so r3 stays status='running' while lease is lapsed, then call stop_run.
             os.kill(r3_pid, signal.SIGKILL)
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline and not leases.worker_exited(r3_pid):
                 time.sleep(0.02)
+            with db.tx(fenced=False) as c:
+                c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (r3,))
             with mock.patch.object(control.os, "kill", wraps=os.kill) as m_kill2, mock.patch.object(control.os, "killpg", wraps=os.killpg) as m_killpg2:
                 st_stop, stop_ans = post(
                     f"/api/v1/runs/{r3}/stop",

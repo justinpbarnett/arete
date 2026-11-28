@@ -498,14 +498,29 @@ class Budget:
             if not self.run.dry_run:
                 saved.update(left_out=self.left_out, repair_left_out=self.repair_left_out)
             compatibility = getattr(self, "compatibility", True)
-            try:
-                with foundation.tx(timeout=self.checkpoint_timeout) as conn:
-                    compatibility = not contracted(conn)
-                    self.compatibility = compatibility
-                    run_store.checkpoint(self.run.id, active, self.current_verification_seconds,
-                                         verify_open, self.repair_calls, at)
-            except sqlite3.Error as e:
-                self.run.log(f"budget checkpoint failed: {e}")
+            from . import worker_lease
+
+            if (adopted := worker_lease.current()) is not None and adopted.run_id == self.run.id:
+                compatibility = False
+                self.compatibility = False
+                run_lines.write(
+                    self.run.id,
+                    "budget_checkpoint",
+                    active_seconds=active,
+                    verify_seconds=self.current_verification_seconds,
+                    verify_open_seconds=verify_open,
+                    repair_calls=self.repair_calls,
+                    measured_at=at,
+                )
+            else:
+                try:
+                    with foundation.tx(timeout=self.checkpoint_timeout) as conn:
+                        compatibility = not contracted(conn)
+                        self.compatibility = compatibility
+                        run_store.checkpoint(self.run.id, active, self.current_verification_seconds,
+                                             verify_open, self.repair_calls, at)
+                except sqlite3.Error as e:
+                    self.run.log(f"budget checkpoint failed: {e}")
             if compatibility:
                 saved.update(run_seconds=active, run_seconds_at=at, repair_calls=self.repair_calls,
                              verification_seconds=self.current_verification_seconds,

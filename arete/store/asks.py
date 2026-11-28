@@ -54,12 +54,14 @@ def _sync_inbox(c, *sources: str) -> None:
 
 
 def ask_add(ask_id: str, run: str, repo: str, ticket: str, step: str, call: str, why: str, tried: str,
-            questions: list[dict], session: dict, *, recovery_route: str = "owner") -> bool:
+            questions: list[dict], session: dict, *, recovery_route: str = "owner", try_no: int = 0) -> bool:
     from . import tasks as task_store
 
     with db() as c:
         first = call != owner_asks.CHECK_RUNNER_CALL or c.execute(
             f"SELECT 1 FROM asks WHERE status='open' AND call=? AND {_latest(c)} LIMIT 1", (call,)).fetchone() is None  # noqa: S608
+        asks_cols = {r[1] for r in c.execute("PRAGMA table_info(asks)")}
+        has_try = "try" in asks_cols
         if task_store.has_identity_expand(c):
             task_num: int | None = None
             if run:
@@ -68,12 +70,20 @@ def ask_add(ask_id: str, run: str, repo: str, ticket: str, step: str, call: str,
                     task_num = int(rrow["task_id"])
             if task_num is None:
                 task_num = task_store.TaskStore.find_task_num(c, repo, str(ticket))
-            c.execute(
-                "INSERT OR REPLACE INTO asks (id, run, repo, ticket, step, call, why, tried, questions, asked, "
-                "session, recovery_route, task_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (ask_id, run, repo, str(ticket), step, call, why, tried, json.dumps(questions), util.iso(),
-                 json.dumps(session), recovery_route, task_num),
-            )
+            if has_try:
+                c.execute(
+                    "INSERT OR REPLACE INTO asks (id, run, repo, ticket, step, call, why, tried, questions, asked, "
+                    "session, recovery_route, task_id, try) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (ask_id, run, repo, str(ticket), step, call, why, tried, json.dumps(questions), util.iso(),
+                     json.dumps(session), recovery_route, task_num, int(try_no or 0)),
+                )
+            else:
+                c.execute(
+                    "INSERT OR REPLACE INTO asks (id, run, repo, ticket, step, call, why, tried, questions, asked, "
+                    "session, recovery_route, task_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (ask_id, run, repo, str(ticket), step, call, why, tried, json.dumps(questions), util.iso(),
+                     json.dumps(session), recovery_route, task_num),
+                )
         else:
             c.execute("INSERT OR REPLACE INTO asks (id, run, repo, ticket, step, call, why, tried, questions, asked, "
                       "session, recovery_route) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -81,6 +91,19 @@ def ask_add(ask_id: str, run: str, repo: str, ticket: str, step: str, call: str,
                        json.dumps(session), recovery_route))
         _sync_inbox(c, "asks", "runs")
         return first
+
+
+def has_open_attempt_ask(c, run: str, step: str, try_no: int) -> bool:
+    asks_cols = {r[1] for r in c.execute("PRAGMA table_info(asks)")}
+    if "try" in asks_cols and try_no > 0:
+        return c.execute(
+            "SELECT 1 FROM asks WHERE run = ? AND step = ? AND try = ? AND status = 'open' LIMIT 1",
+            (run, step, int(try_no)),
+        ).fetchone() is not None
+    return c.execute(
+        "SELECT 1 FROM asks WHERE run = ? AND step = ? AND status = 'open' LIMIT 1",
+        (run, step),
+    ).fetchone() is not None
 
 
 def ask_get(ask_id: str, connect=reader) -> dict | None:
