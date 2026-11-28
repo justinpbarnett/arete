@@ -221,6 +221,19 @@ def resources(name, values):
 
     cfg = config.load_or_problem()[0]
     if name == "run":
+        if task_id := values.get("task"):
+            task_row = task_store.task_get(task_id)
+            if task_row is None:
+                return []
+            num = task_row.get("num")
+            with foundation.reader() as c:
+                expanded = task_store.has_identity_expand(c)
+            task_runs = (
+                runs.ticket_runs(int(num), limit=500)
+                if expanded and num is not None
+                else runs.ticket_runs(task_row["repo"], task_row["id"], limit=500)
+            )
+            return [run_object(r) for r in task_runs]
         return [run_object(r) for r in runs.runs(limit=500)]
     if name == "project":
         return lines_mod.list_projects(cfg)

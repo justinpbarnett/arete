@@ -25,10 +25,13 @@ import "./ui-incidents.js";
 import { observeBoardSignals } from "./ui-board.js";
 import { observeTaskSignals } from "./ui-task.js";
 import { observeActivitySignals } from "./ui-task-activity.js";
+import { observeTaskTabsSignals } from "./ui-task-tabs.js";
 import { observeIntakeSignals } from "./ui-intake.js";
+import { observeOutboxSignals, startOutboxSidebarSync } from "./ui-outbox.js";
 import "./ui-settings-credentials.js";
 
 initSettingsPrefs();
+startOutboxSidebarSync();
 
 const route = signal(current());
 const connect = ({ screen, path }) => live(screen, ...path.slice(0, 2));
@@ -70,7 +73,9 @@ effect(() => {
   observeBoardSignals();
   observeTaskSignals();
   observeActivitySignals();
+  observeTaskTabsSignals();
   observeIntakeSignals();
+  observeOutboxSignals();
   const prompts = observePromptSignals();
   const adws = observeAdwSignals();
   consoleOpen.value;
@@ -92,7 +97,7 @@ listen((selected) => {
     feed = connect(selected);
     route.value = selected;
   });
-  const opensItem = selected.screen === "task" ? selected.path[0] : ["triage", "outbox"].includes(selected.screen) && selected.path[1];
+  const opensItem = ["task", "triage", "outbox"].includes(selected.screen) && selected.path[0];
   const grid = document.querySelector(".pane-grid");
   if (grid && selected.screen !== "run") grid.scrollTop = 0;
   if (opensItem) {

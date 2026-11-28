@@ -32687,3 +32687,487 @@ with (
         )
         self.assertEqual(res["tailnet_url"], "https://macbook.tailnet.ts.net:8797")
         self.assertTrue(res["tcp_url"].startswith("http://127.0.0.1:"))
+
+
+class OutboxAndTaskTabsUiTests(unittest.TestCase):
+    def test_outbox_diff_detail_and_task_tabs_assets_served_and_csp_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        outbox_js = (web / "ui-outbox.js").read_text(encoding="utf-8")
+        outbox_detail_js = (web / "ui-outbox-detail.js").read_text(encoding="utf-8")
+        outbox_css = (web / "ui-outbox.css").read_text(encoding="utf-8")
+        diff_js = (web / "ui-diff.js").read_text(encoding="utf-8")
+        task_tabs_js = (web / "ui-task-tabs.js").read_text(encoding="utf-8")
+        task_css = (web / "ui-task.css").read_text(encoding="utf-8")
+        ui_html = (web / "ui.html").read_text(encoding="utf-8")
+        shell_js = (web / "ui-shell.js").read_text(encoding="utf-8")
+        boot_js = (web / "ui-boot.js").read_text(encoding="utf-8")
+
+        _, served = dashboard.web_snapshot()
+        for name in (
+            "ui-outbox.js",
+            "ui-outbox-detail.js",
+            "ui-outbox.css",
+            "ui-diff.js",
+            "ui-task-tabs.js",
+        ):
+            self.assertIn(f"/{name}", served)
+            self.assertEqual(served[f"/{name}"][0], (web / name).read_bytes())
+
+        self.assertIn("/api/v1/outbox", outbox_js)
+        self.assertIn("/retry", outbox_detail_js)
+        self.assertIn("redactions", outbox_detail_js)
+        self.assertIn("export function WordDiff", diff_js)
+        self.assertIn('from "./ui-diff.js"', outbox_js)
+        self.assertIn('from "./ui-diff.js"', task_tabs_js)
+        self.assertIn('from "./ui-outbox.js"', task_tabs_js)
+        self.assertIn("/api/v1/runs", task_tabs_js)
+        self.assertIn("/api/v1/outbox", task_tabs_js)
+
+        for asset in ("/ui-outbox.css", "/ui-diff.js", "/ui-outbox.js", "/ui-outbox-detail.js", "/ui-task-tabs.js"):
+            self.assertIn(asset, ui_html)
+        self.assertIn("./ui-outbox.js", shell_js)
+        self.assertIn("./ui-outbox.js", boot_js)
+        self.assertIn("./ui-task-tabs.js", boot_js)
+
+        for text in (outbox_js, outbox_detail_js, outbox_css, diff_js, task_tabs_js, task_css):
+            for forbidden in (
+                "style=",
+                "innerHTML",
+                "insertAdjacentHTML",
+                "outerHTML",
+                "dangerouslySetInnerHTML",
+                "javascript:",
+            ):
+                self.assertNotIn(forbidden, text)
+
+    def test_run_list_task_filter_endpoint(self):
+        cfg_file = paths.CONFIG_FILE
+        prev_cfg = cfg_file.read_text(encoding="utf-8") if cfg_file.exists() else None
+        repo_dir = Path(tempfile.mkdtemp(dir=paths.STATE_DIR))
+        self.addCleanup(
+            lambda: cfg_file.write_text(prev_cfg, encoding="utf-8")
+            if prev_cfg is not None
+            else cfg_file.unlink(missing_ok=True)
+        )
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(
+            f'[[repo]]\nname = "demo"\npath = {json.dumps(str(repo_dir))}\ntracker = "local"\n',
+            encoding="utf-8",
+        )
+        db.migrate()
+        actor = principals.seed_owner("runs-filter@example.test")
+        auth = {"Authorization": fixture_bearer(actor), "Content-Type": "application/json"}
+
+        body1 = json.dumps({"repo": "demo", "title": "Task one", "body": "Task one body"}).encode()
+        st1, _, raw1 = VersionedApiTests.wire_exchange(
+            "POST", "/api/v1/tasks", {**auth, "Idempotency-Key": "1" * 32, "Content-Length": str(len(body1))}, body1,
+        )
+        self.assertEqual(st1, 200, raw1.decode())
+        t1_id = json.loads(raw1)["task"]["id"]
+        t1_num = int(task_store.task_get(t1_id)["num"])
+
+        body2 = json.dumps({"repo": "demo", "title": "Task two", "body": "Task two body"}).encode()
+        st2, _, raw2 = VersionedApiTests.wire_exchange(
+            "POST", "/api/v1/tasks", {**auth, "Idempotency-Key": "2" * 32, "Content-Length": str(len(body2))}, body2,
+        )
+        self.assertEqual(st2, 200, raw2.decode())
+        t2_id = json.loads(raw2)["task"]["id"]
+        t2_num = int(task_store.task_get(t2_id)["num"])
+
+        with principals.acting(actor):
+            record.start("pipeline", run_id="pip-404-running", repo="demo", issue=t1_id, task_id=t1_num, status="running")
+            record.start("pipeline", run_id="pip-404-done", repo="demo", issue=t1_id, task_id=t1_num, status="done")
+            record.start("pipeline", run_id="pip-404-failed", repo="demo", issue=t1_id, task_id=t1_num, status="failed")
+            record.start("pipeline", run_id="pip-404-other", repo="demo", issue=t2_id, task_id=t2_num, status="done")
+
+        st_f, _, raw_f = VersionedApiTests.wire_exchange("GET", f"/api/v1/runs?task={t1_id}", auth, b"")
+        self.assertEqual(st_f, 200, raw_f.decode())
+        filtered = json.loads(raw_f)
+
+        st_m, _, raw_m = VersionedApiTests.wire_exchange("GET", "/api/v1/runs?task=T-999999", auth, b"")
+        self.assertEqual(st_m, 200, raw_m.decode())
+        missing = json.loads(raw_m)
+
+        st_u, _, raw_u = VersionedApiTests.wire_exchange("GET", "/api/v1/runs", auth, b"")
+        self.assertEqual(st_u, 200, raw_u.decode())
+        unfiltered = json.loads(raw_u)
+
+        self.assertEqual(
+            sorted(r["id"] for r in filtered["runs"]),
+            ["pip-404-done", "pip-404-failed", "pip-404-running"],
+        )
+        statuses = {r["id"]: r["status"] for r in filtered["runs"]}
+        self.assertEqual(statuses["pip-404-running"], "running")
+        self.assertEqual(statuses["pip-404-done"], "done")
+        self.assertEqual(statuses["pip-404-failed"], "failed")
+        self.assertEqual(missing["runs"], [])
+        self.assertGreaterEqual(len(unfiltered["runs"]), 4)
+
+    def test_outbox_queue_diff_actions_detail_and_live_updates(self):
+        result = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """
+            import assert from "node:assert/strict";
+            import { outbox as outboxRoutes } from "./arete/web/ui-data.js";
+            import { WordDiff, LineDiff, computeWordDiff, computeLineDiff } from "./arete/web/ui-diff.js";
+            import {
+              OutboxDestinationBlock,
+              OutboxErrorBlock,
+              OutboxRedactionsBlock,
+              OutboxRevisionsBlock,
+              retryOutboxItem,
+              summarizeRedactions,
+            } from "./arete/web/ui-outbox-detail.js";
+            import {
+              NEW_DRAFT_NOTICE,
+              OutboxDraftBlock,
+              OutboxFocus,
+              OutboxQueue,
+              OutboxSubtitle,
+              applyOutboxStreamEvent,
+              approveAndRememberOutbox,
+              approveOutboxItem,
+              computeOutboxView,
+              discardOutboxContext,
+              outboxCount,
+              outboxState,
+              resetOutboxState,
+              resolveSelectedOutboxId,
+              saveOutboxEdit,
+              setDraftBuffer,
+              setOutboxGroupBy,
+              toggleOutboxFilter,
+              triggerNewDraftNotice,
+              undoOutboxItem,
+            } from "./arete/web/ui-outbox.js";
+            import { notice, staleWrite } from "./arete/web/ui-notice.js";
+
+            function expand(node) {
+              if (node == null || typeof node !== "object") return node;
+              if (Array.isArray(node)) return node.map(expand);
+              if (typeof node.type === "function" && !node.type.prototype?.render) return expand(node.type(node.props || {}));
+              return node.props?.children !== undefined ? { ...node, props: { ...node.props, children: expand(node.props.children) } } : node;
+            }
+            function textOf(node) {
+              const cur = expand(node);
+              if (cur == null || typeof cur === "boolean") return "";
+              if (typeof cur === "string" || typeof cur === "number") return String(cur);
+              if (Array.isArray(cur)) return cur.map(textOf).join("");
+              return textOf(cur.props?.children);
+            }
+
+            const r = outboxRoutes("OB-301");
+            assert.equal(r.list, "/api/v1/outbox");
+            assert.equal(r.item("OB-301"), "/api/v1/outbox/OB-301");
+            assert.equal(r.preview("OB-301"), "/api/v1/outbox/OB-301/preview");
+            assert.equal(r.approve("OB-301"), "/api/v1/outbox/OB-301/approve");
+            assert.equal(r.retry("OB-301"), "/api/v1/outbox/OB-301/retry");
+            assert.equal(r.targetDraft("github"), "/api/v1/config/target/github/draft");
+
+            const wd = computeWordDiff("Shipped fix yesterday", "Shipped fix today cleanly");
+            assert.equal(wd.changed, true);
+            assert.equal(wd.beforeRuns.some((x) => x.op === "-" && x.text.includes("yesterday")), true);
+            assert.equal(wd.afterRuns.some((x) => x.op === "+" && x.text.includes("today cleanly")), true);
+            const wdText = textOf(WordDiff({ before: "alpha beta", after: "alpha gamma" }));
+            assert.match(wdText, /removed from the AI draft/);
+            assert.match(wdText, /added by you/);
+            const ld = computeLineDiff("a\\nb", "a\\nc");
+            assert.equal(ld.some((x) => x.op === "-" && x.text === "b"), true);
+            assert.equal(ld.some((x) => x.op === "+" && x.text === "c"), true);
+            assert.match(textOf(LineDiff({ before: "a\\nb", after: "a\\nc" })), /c/);
+
+            resetOutboxState();
+            const now = Date.parse("2026-11-28T15:00:00Z");
+            const items = [
+              { id: "OB-301", target: "slack", kind: "reply", object: "#arete-dev", audience: "team", posts_as: "justin", state: "edited", rev: 2, version: 3, task_id: "T-142", drafted_by: "agent", created: "2026-11-28T14:50:00Z", updated: "2026-11-28T14:55:00Z", opened_at: null },
+              { id: "OB-302", target: "github", kind: "comment", object: "org/repo#12", audience: "self", posts_as: "gh", state: "draft", rev: 1, version: 1, task_id: "T-142", drafted_by: "agent", created: "2026-11-28T14:52:00Z", updated: "2026-11-28T14:52:00Z", opened_at: null },
+              { id: "OB-303", target: "github", kind: "comment", object: "org/repo#14", audience: "team", posts_as: "gh", state: "held", rev: 1, version: 2, task_id: "T-143", drafted_by: "agent", created: "2026-11-28T14:40:00Z", updated: "2026-11-28T14:45:00Z" },
+              { id: "OB-304", target: "slack", kind: "reply", object: "#ops", audience: "team", posts_as: "justin", state: "approved", rev: 1, version: 2, send_at: "2026-11-28T15:01:00Z", created: "2026-11-28T14:30:00Z", updated: "2026-11-28T14:59:00Z" },
+              { id: "OB-305", target: "email", kind: "email", object: "team@example.com", audience: "team", posts_as: "arete", state: "sent", rev: 1, version: 4, sent_at: "2026-11-28T14:20:00Z", sent_ref: "msg-9", created: "2026-11-28T14:10:00Z", updated: "2026-11-28T14:20:00Z" },
+              { id: "OB-308", target: "slack", kind: "reply", object: "#alerts", audience: "client", posts_as: "arete", state: "failed", rev: 1, version: 5, attempts: 3, error: "HTTP 401 token expired", created: "2026-11-28T14:00:00Z", updated: "2026-11-28T14:58:00Z" },
+            ];
+            outboxState.value = {
+              ...outboxState.value,
+              items,
+              loaded: true,
+              details: {
+                "OB-301": {
+                  item: items[0],
+                  revisions: [
+                    { rev: 1, base_rev: 0, by: "agent", at: "2026-11-28T14:50:00Z", body: "Initial AI reply text" },
+                    { rev: 2, base_rev: 1, by: "owner", at: "2026-11-28T14:55:00Z", body: "Initial edited reply text" },
+                  ],
+                  redactions: [{ rev: 2, n: 1, kind: "secret", start: 0, end: 12 }],
+                  attempts: [],
+                },
+                "OB-302": {
+                  item: items[1],
+                  revisions: [{ rev: 1, base_rev: 0, by: "agent", at: "2026-11-28T14:52:00Z", body: "Unedited AI draft body" }],
+                  redactions: [],
+                  attempts: [],
+                },
+                "OB-308": {
+                  item: items[5],
+                  revisions: [{ rev: 1, base_rev: 0, by: "agent", at: "2026-11-28T14:00:00Z", body: "Alert body" }],
+                  redactions: [],
+                  attempts: [{ n: 3, started: "2026-11-28T14:58:00Z", ended: "2026-11-28T14:58:01Z", outcome: "failed", http_status: 401, error: "HTTP 401 token expired" }],
+                },
+              },
+            };
+            outboxCount.value = 5;
+
+            const view = computeOutboxView(outboxState.value);
+            assert.deepEqual(view.groups.map((g) => g.id), ["draft", "edited", "approved", "sent", "failed"]);
+            assert.deepEqual(view.groups.find((g) => g.id === "approved").items.map((x) => x.id).sort(), ["OB-303", "OB-304"]);
+            assert.equal(resolveSelectedOutboxId({ path: [] }, outboxState.value, view), "OB-302");
+
+            const qText = textOf(new OutboxQueue().render({ route: { path: ["OB-301"] }, now }));
+            assert.match(qText, /held/);
+            assert.match(qText, /New draft/);
+
+            const uneditedText = textOf(OutboxDraftBlock({ item: items[1], detail: outboxState.value.details["OB-302"], now }));
+            assert.match(uneditedText, /AI draft, not edited yet/);
+            assert.match(uneditedText, /Approve and send/);
+
+            const editedText = textOf(OutboxDraftBlock({ item: items[0], detail: outboxState.value.details["OB-301"], now }));
+            assert.match(editedText, /Your edit against the AI draft/);
+            assert.match(editedText, /Text that will send/);
+
+            const approvedText = textOf(OutboxDraftBlock({ item: items[3], detail: null, now }));
+            assert.match(approvedText, /Send now/);
+
+            const sentText = textOf(OutboxDraftBlock({ item: items[4], detail: null, now }));
+            assert.match(sentText, /✓ Sent/);
+            assert.doesNotMatch(sentText, /Approve and send/);
+
+            const destTeam = textOf(OutboxDestinationBlock({ item: items[0], now }));
+            assert.match(destTeam, /Slack/);
+            assert.match(destTeam, /team/);
+            const redText = textOf(OutboxRedactionsBlock({ redactions: [{ rev: 2, n: 1, kind: "secret", start: 0, end: 10, leaked: "SUPER_SECRET_NEVER_SHOW" }], currentRev: 2 }));
+            assert.match(redText, /1 secret masked/);
+            assert.doesNotMatch(redText, /SUPER_SECRET_NEVER_SHOW/);
+            assert.equal(summarizeRedactions([{ rev: 1, kind: "secret" }, { rev: 1, kind: "secret" }], 1)[0].label, "2 secrets masked");
+
+            const revText = textOf(OutboxRevisionsBlock({ revisions: outboxState.value.details["OB-301"].revisions }));
+            assert.match(revText, /rev 2.*rev 1/);
+
+            const errText = textOf(OutboxErrorBlock({ item: items[5], attempts: outboxState.value.details["OB-308"].attempts }));
+            assert.match(errText, /attempt 3 of 8/);
+            assert.match(errText, /HTTP 401 token expired/);
+            assert.match(errText, /Retry/);
+            assert.equal(OutboxErrorBlock({ item: items[4], attempts: [] }), null);
+
+            triggerNewDraftNotice();
+            assert.equal(notice.value, NEW_DRAFT_NOTICE);
+
+            const calls = [];
+            globalThis.fetch = async (url, opts = {}) => {
+              const method = opts.method || "GET";
+              const body = opts.body ? JSON.parse(opts.body) : null;
+              calls.push({ url, method, body, key: opts.headers?.get?.("Idempotency-Key") ?? opts.headers?.["Idempotency-Key"] ?? null });
+              if (method === "PATCH" && url === "/api/v1/outbox/OB-301") {
+                return new Response(JSON.stringify({ code: "version_conflict", error: "stale base_rev" }), { status: 409, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "POST" && url === "/api/v1/outbox/OB-301/open") {
+                return new Response(JSON.stringify({ item: { ...items[0], opened_at: "2026-11-28T15:00:00Z", version: 4 } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "POST" && url === "/api/v1/outbox/OB-301/approve") {
+                return new Response(JSON.stringify({ item: { ...items[0], state: "approved", opened_at: "2026-11-28T15:00:00Z", send_at: "2026-11-28T15:01:00Z", version: 5 } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "POST" && url === "/api/v1/outbox/OB-302/approve") {
+                return new Response(JSON.stringify({ item: { ...items[1], state: "approved", version: 2 } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "GET" && url === "/api/v1/config/target/github") {
+                return new Response(JSON.stringify({ item: { version: 1, content: 'connector = "github"\\nkinds = ["comment"]\\naudience = "self"\\nposts_as = "gh"\\nsend_window = 60\\n' } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "PUT" && url === "/api/v1/config/target/github/draft") {
+                return new Response(JSON.stringify({ draft: { id: "CD-1" } }), { status: 201, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "POST" && url === "/api/v1/outbox/OB-308/retry") {
+                return new Response(JSON.stringify({ item: { ...items[5], state: "approved", error: null, version: 6 } }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              if (method === "GET" && url.startsWith("/api/v1/outbox/")) {
+                const id = url.split("/")[4];
+                const found = items.find((x) => x.id === id) || items[0];
+                return new Response(JSON.stringify({ item: found, revisions: [{ rev: found.rev, by: "agent", at: found.created, body: "body" }], redactions: [], attempts: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+              }
+              return new Response(JSON.stringify({ items }), { status: 200, headers: { "Content-Type": "application/json" } });
+            };
+
+            setDraftBuffer("OB-301", "unsent local edit");
+            const conflictEdit = await saveOutboxEdit(items[0]);
+            assert.equal(conflictEdit.ok, false);
+            assert.equal(outboxState.value.draftBuffers["OB-301"], "unsent local edit");
+            assert.match(staleWrite.value, /stale base_rev/);
+
+            delete outboxState.value.draftBuffers["OB-301"];
+            const appRes = await approveOutboxItem(items[0], { advance: true });
+            assert.equal(appRes.ok, true);
+            assert.equal(calls.some((c) => c.url === "/api/v1/outbox/OB-301/open" && c.key), true);
+            assert.equal(calls.some((c) => c.url === "/api/v1/outbox/OB-301/approve" && c.body?.rev === 2 && c.key), true);
+
+            const remRes = await approveAndRememberOutbox(items[1]);
+            assert.equal(remRes.ok, true);
+            assert.equal(calls.some((c) => c.method === "PUT" && c.url === "/api/v1/config/target/github/draft"), true);
+            assert.match(notice.value, /github-own/);
+
+            const selfUndo = await undoOutboxItem({ ...items[1], state: "approved" });
+            assert.equal(selfUndo.selfImmediate, true);
+            assert.match(notice.value, /self/i);
+
+            const discardSpec = discardOutboxContext(items[0]).request({}, "no longer needed");
+            assert.equal(discardSpec.url, "/api/v1/outbox/OB-301/discard");
+            assert.deepEqual(discardSpec.data, {});
+
+            const retryRes = await retryOutboxItem(items[5]);
+            assert.equal(retryRes.ok, true);
+            assert.equal(calls.some((c) => c.url === "/api/v1/outbox/OB-308/retry" && c.key), true);
+
+            const beforeCount = outboxCount.value;
+            applyOutboxStreamEvent({ kind: "outbox.sent", data: { id: "OB-304", state: "sent", version: 3 } });
+            assert.equal(outboxCount.value, beforeCount - 1);
+            assert.equal(outboxState.value.items.find((x) => x.id === "OB-304").state, "sent");
+            resetOutboxState();
+            """,
+            ],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+
+    def test_task_runs_and_outbox_tabs_sync_with_waitbox(self):
+        result = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """
+            import assert from "node:assert/strict";
+            import { taskRuns, taskOutbox } from "./arete/web/ui-data.js";
+            import { getTaskTab, taskScreenState, taskUiState } from "./arete/web/ui-task.js";
+            import { outboxState, resetOutboxState, NEW_DRAFT_NOTICE, triggerNewDraftNotice } from "./arete/web/ui-outbox.js";
+            import {
+              RUNS_POINTER_COPY,
+              TaskOutboxTab,
+              TaskRunsTab,
+              applyTaskTabsStreamEvent,
+              resetTaskTabsState,
+              taskTabsState,
+              toggleTaskRunFilter,
+            } from "./arete/web/ui-task-tabs.js";
+            import { notice } from "./arete/web/ui-notice.js";
+
+            function expand(node) {
+              if (node == null || typeof node !== "object") return node;
+              if (Array.isArray(node)) return node.map(expand);
+              if (typeof node.type === "function" && !node.type.prototype?.render) return expand(node.type(node.props || {}));
+              return node.props?.children !== undefined ? { ...node, props: { ...node.props, children: expand(node.props.children) } } : node;
+            }
+            function textOf(node) {
+              const cur = expand(node);
+              if (cur == null || typeof cur === "boolean") return "";
+              if (typeof cur === "string" || typeof cur === "number") return String(cur);
+              if (Array.isArray(cur)) return cur.map(textOf).join("");
+              return textOf(cur.props?.children);
+            }
+
+            assert.equal(taskRuns("T-142").list, "/api/v1/runs?task=T-142");
+            assert.equal(taskOutbox("T-142").list, "/api/v1/outbox?task=T-142");
+            assert.ok(getTaskTab("runs"));
+            assert.ok(getTaskTab("outbox"));
+
+            resetOutboxState();
+            resetTaskTabsState();
+            const now = Date.parse("2026-11-28T15:05:00Z");
+            const runs = [
+              { id: "pip-142-r1", status: "running", started: "2026-11-28T15:00:00Z", finished: null, cost_usd: 0.42, adw: "ship", device: "mini" },
+              { id: "pip-142-r2", status: "done", started: "2026-11-28T14:00:00Z", finished: "2026-11-28T14:10:00Z", cost_usd: 1.15, adw: "ship" },
+              { id: "pip-142-r3", status: "failed", started: "2026-11-28T13:00:00Z", finished: "2026-11-28T13:02:00Z", cost_usd: 0.18, adw: "ship" },
+            ];
+            const drafts = [
+              { id: "OB-501", target: "slack", kind: "reply", object: "#arete-dev", audience: "team", posts_as: "justin", state: "edited", rev: 2, version: 2, task_id: "T-142", created: "2026-11-28T15:00:00Z" },
+              { id: "OB-502", target: "github", kind: "comment", object: "org/repo#9", audience: "self", posts_as: "gh", state: "sent", rev: 1, version: 3, task_id: "T-142", sent_at: "2026-11-28T14:30:00Z", created: "2026-11-28T14:25:00Z" },
+            ];
+            taskScreenState.value = { ...taskScreenState.value, id: "T-142", runs, outbox: drafts, loaded: true };
+            taskTabsState.value = {
+              ...taskTabsState.value,
+              taskId: "T-142",
+              runs,
+              runsLoaded: true,
+              runSteps: {
+                "pip-142-r1": [{ node: "plan", status: "done" }, { node: "build", status: "running" }],
+              },
+              outbox: drafts,
+              outboxLoaded: true,
+            };
+            outboxState.value = {
+              ...outboxState.value,
+              items: drafts,
+              loaded: true,
+              details: {
+                "OB-501": {
+                  item: drafts[0],
+                  revisions: [
+                    { rev: 1, by: "agent", at: "2026-11-28T15:00:00Z", body: "Original AI draft" },
+                    { rev: 2, by: "owner", at: "2026-11-28T15:02:00Z", body: "Edited owner draft" },
+                  ],
+                  redactions: [],
+                  attempts: [],
+                },
+                "OB-502": {
+                  item: drafts[1],
+                  revisions: [{ rev: 1, by: "agent", at: "2026-11-28T14:25:00Z", body: "Already sent body" }],
+                  redactions: [],
+                  attempts: [],
+                },
+              },
+            };
+
+            const ctx = { id: "T-142", runs, outbox: drafts, now, refresh: () => {} };
+            assert.equal(getTaskTab("runs").count(ctx), 3);
+            assert.equal(getTaskTab("outbox").count(ctx), 2);
+
+            const runsHtml = textOf(new TaskRunsTab().render({ ctx }));
+            assert.match(runsHtml, /Running1/);
+            assert.match(runsHtml, /Done1/);
+            assert.match(runsHtml, /Failed1/);
+            assert.match(runsHtml, /\\$0\\.42/);
+            assert.match(runsHtml, /Turns and steer are on the Run screen/);
+
+            toggleTaskRunFilter("failed");
+            const failedOnly = textOf(new TaskRunsTab().render({ ctx }));
+            assert.match(failedOnly, /1 of 3/);
+            assert.match(failedOnly, /r3/);
+            assert.doesNotMatch(failedOnly, /r1/);
+            toggleTaskRunFilter("failed");
+
+            const outboxHtml = textOf(new TaskOutboxTab().render({ ctx }));
+            assert.match(outboxHtml, /New draft/);
+            assert.match(outboxHtml, /2 of 2/);
+            assert.match(outboxHtml, /Your edit against the AI draft/);
+            assert.match(outboxHtml, /Approve and send/);
+            assert.match(outboxHtml, /✓ Sent/);
+
+            triggerNewDraftNotice();
+            assert.equal(notice.value, NEW_DRAFT_NOTICE);
+
+            applyTaskTabsStreamEvent({ kind: "outbox.changed", data: { id: "OB-501", state: "approved", task_id: "T-142", version: 3 } });
+            assert.equal(taskTabsState.value.outbox.find((x) => x.id === "OB-501").state, "approved");
+            assert.equal(taskScreenState.value.outbox.find((x) => x.id === "OB-501").state, "approved");
+            resetTaskTabsState();
+            resetOutboxState();
+            """,
+            ],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+

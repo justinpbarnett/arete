@@ -5,7 +5,8 @@ import { screenKeys, activatePane } from "./ui-keys.js";
 import { KeyBar, KeySheet } from "./ui-keybar.js";
 import { List } from "./ui-list.js";
 import { Fault, Gate } from "./ui-states.js";
-import { InboxFocus, InboxQueue, RunQuestions, selectedInbox } from "./ui-inbox.js";
+import { RunQuestions } from "./ui-inbox.js";
+import { OutboxFocus, OutboxQueue, OutboxSubtitle, outboxCount } from "./ui-outbox.js";
 import { TriageAndon, TriageFocus, TriageQueue, TriageSubtitle, triageAndonCount } from "./ui-triage.js";
 import { FloorFocus, FloorQueue, floorSubtitle } from "./ui-floor.js";
 import { TaskFocus as TaskScreenFocus, TaskQueue as TaskScreenQueue } from "./ui-task.js";
@@ -67,7 +68,8 @@ export function Sidebar({ route, snapshot, now }) {
           : id === "board" ? (openTotal || null)
             : id === "my-work" ? (myWorkCount || null)
               : id === "intake" ? (intakeNewCount.value ? `${intakeNewCount.value} new` : null)
-                : null;
+                : id === "outbox" ? (outboxCount.value || null)
+                  : null;
       const selected = id === "my-work" ? myWorkOn
         : id === "board" ? (boardRootSelected || route.screen === "task")
           : route.active === id;
@@ -104,6 +106,7 @@ function runQueueBody({ view, route, retry }) {
 const runPage = () => ({ title: "Runs", subtitle: html`<${RunSubtitle} />`, queue: "Runs", focus: "Run" });
 const triagePage = () => ({ title: "Triage", subtitle: html`<${TriageSubtitle} />`, queue: "Queue", focus: "Focus" });
 const intakePage = (now) => ({ title: "Intake", subtitle: html`<${IntakeSubtitle} now=${now} />`, queue: "Intake", focus: "Focus" });
+const outboxPage = () => ({ ...data.outbox(), subtitle: html`<${OutboxSubtitle} />` });
 const promptsPage = (view) => ({ ...data.prompts(), subtitle: html`<${PromptSubtitle} view=${view} />` });
 const adwsPage = () => ({ ...data.adws(), subtitle: html`<${AdwSubtitle} />` });
 
@@ -113,8 +116,8 @@ function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
       html`<${FloorFocus} snapshot=${snapshot} now=${now} retry=${retry} />`];
     case "triage": return [html`<${TriageQueue} route=${route} now=${now} retry=${retry} />`,
       html`<${TriageFocus} route=${route} now=${now} retry=${retry} />`];
-    case "outbox": return [html`<${InboxQueue} snapshot=${snapshot} route=${route} retry=${retry} />`,
-      html`<${InboxFocus} snapshot=${snapshot} route=${route} retry=${retry} />`];
+    case "outbox": return [html`<${OutboxQueue} route=${route} now=${now} retry=${retry} />`,
+      html`<${OutboxFocus} route=${route} now=${now} retry=${retry} />`];
     case "board": return [html`<${BoardQueue} route=${route} now=${now} retry=${retry} />`,
       html`<${BoardFocus} route=${route} now=${now} />`];
     case "task": return [html`<${TaskScreenQueue} route=${route} now=${now} retry=${retry} />`,
@@ -151,14 +154,15 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
     : route.screen === "floor" ? { ...data.floor(route), subtitle: floorSubtitle(now) }
       : route.screen === "triage" ? triagePage()
         : route.screen === "intake" ? intakePage(now)
-          : route.screen === "prompts" ? promptsPage(prompts)
+          : route.screen === "outbox" ? outboxPage()
+            : route.screen === "prompts" ? promptsPage(prompts)
             : route.screen === "adws" ? adwsPage()
               : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
                 : data[route.screen](route);
   const [queue, focus, auxiliary] = panels({ route, snapshot, resources, now, retry, runs, prompts });
   const parent = route.screen === "triage" && route.path[0]
     ? ["#triage", "Back to triage"]
-    : selectedInbox(route) && route.screen === "outbox"
+    : route.screen === "outbox" && route.path[0]
       ? ["#outbox", "Back to Outbox"]
       : route.screen === "task" && route.path[0] ? ["#board", "Back to Board"] : null;
   return html`<div class="ui-app" data-screen=${route.screen} data-detail=${parent ? "" : undefined} data-console=${consoleOpen.value ? "" : undefined}>

@@ -896,9 +896,13 @@ export class TaskQueue extends Component {
       up: () => navigateBackToBoard(),
       hints: buildTaskHints(),
       submit: () => {
+        if (taskUiState.peek().tab === "outbox") {
+          document.querySelector('[data-list="task-outbox"]')?.uiContext?.()?.submit?.();
+          return;
+        }
         const s = taskScreenState.peek();
         const waiting = s.outbox.filter((o) => WAITING_OUTBOX_STATES.has(o.state));
-        if (waiting.length && taskUiState.peek().tab !== "outbox") {
+        if (waiting.length) {
           handleWaitboxApprove(waiting[0]);
         }
       },
@@ -1024,9 +1028,13 @@ export class TaskFocus extends Component {
       up: () => navigateBackToBoard(),
       hints: buildTaskHints(),
       submit: () => {
+        if (taskUiState.peek().tab === "outbox") {
+          document.querySelector('[data-list="task-outbox"]')?.uiContext?.()?.submit?.();
+          return;
+        }
         const s = taskScreenState.peek();
         const waiting = s.outbox.filter((o) => WAITING_OUTBOX_STATES.has(o.state));
-        if (waiting.length && taskUiState.peek().tab !== "outbox") {
+        if (waiting.length) {
           handleWaitboxApprove(waiting[0]);
         }
       },
