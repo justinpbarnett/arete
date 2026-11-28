@@ -37,6 +37,7 @@ _OUTBOX_UPDATABLE = frozenset((
     "error",
     "attempts",
     "reject_reason",
+    "hold_reason",
     "summary",
     "plain_summary",
     "review",
@@ -80,6 +81,7 @@ def decode(row, *, sending_since: str | None = None) -> dict | None:
         **d,
         "id": format_id(d["id"]),
         "sending_since": sending_since,
+        "hold_reason": d.get("hold_reason") or "",
     }
 
 
@@ -739,6 +741,38 @@ def inbox_stale_sending_items(c, cutoff_iso: str) -> list[dict]:
             (cutoff_iso,),
         ).fetchall()
     ]
+
+
+def hold_for_lapsed_lease(c, run_id: str, now_iso: str, reason: str = "lease lapsed") -> list[dict]:
+    if not run_id or not available(c):
+        return []
+    cols = {r[1] for r in c.execute("PRAGMA table_info(outbox)")}
+    has_hold_reason = "hold_reason" in cols
+    rows = c.execute(
+        "SELECT * FROM outbox WHERE run_id = ? AND state IN ('draft', 'edited', 'approved') ORDER BY id ASC",
+        (run_id,),
+    ).fetchall()
+    held: list[dict] = []
+    for raw in rows:
+        row = dict(raw)
+        fields: dict[str, object] = {"state": "held", "send_at": None, "updated": now_iso}
+        if has_hold_reason:
+            fields["hold_reason"] = reason
+        updated = cas_update(
+            c,
+            int(row["id"]),
+            expected_version=int(row["version"]),
+            expected_states=("draft", "edited", "approved"),
+            fields=fields,
+            event_extra={"reason": reason},
+        )
+        if updated is not None:
+            held.append(updated)
+    if held:
+        from .. import inbox
+
+        inbox.sync(c, "outbox")
+    return held
 
 
 def run_with_tx(c, fn):

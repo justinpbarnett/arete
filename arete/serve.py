@@ -152,10 +152,12 @@ def inherited_lock() -> TextIO | None:
 
 def take_serve_lock() -> TextIO:
     if (held := inherited_lock()) is not None:
+        foundation.mark_writer(True, serve=True)
         return held
     held = util.lock_file(SERVE_LOCK)
     try:
         if util.take_lock(held, wait=False):
+            foundation.mark_writer(True, serve=True)
             return held
         holder = (paths.LOCKS_DIR / f"{SERVE_LOCK}.lock").read_text().strip()
         print(f"arete serve {holder} already holds state folder {paths.STATE_DIR}", file=sys.stderr)
@@ -1687,6 +1689,9 @@ def run(with_dashboard: bool = True, *, worker_port: int | None = None) -> NoRet
                 if not paths.ISOLATED:
                     foundation.enable_wal()
                 cleanup_legacy()
+                from . import run_streams
+
+                run_streams.recover_on_start()
             except Exception as e:
                 print(str(e), file=sys.stderr)
                 report_rollbacks(paths.PACKAGE_DIR.parent, lambda line: print(line, file=sys.stderr))

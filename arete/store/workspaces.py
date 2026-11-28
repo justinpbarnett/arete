@@ -243,11 +243,21 @@ def _update(c, before, values: dict, fingerprints: dict[str, str] | None) -> dic
 
 
 def change(row: dict, **fields) -> dict | None:
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        adopted.note(workspace_op={"op": "change", "row_id": row["id"], "fields": fields})
+        return get(row["id"])
     return update(row["id"], base_version=row["version"], **fields)
 
 
 def _change_current(row: dict, **fields) -> dict | None:
     require_workspace_contract()
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        adopted.note(workspace_op={"op": "change", "row_id": row["id"], "fields": fields})
+        return get(row["id"])
     with writes.atomic():
         if current := get(row["id"]):
             return change(current, **fields)
@@ -255,9 +265,24 @@ def _change_current(row: dict, **fields) -> dict | None:
 
 
 def claim(ws: Path, repo: str, ticket: str, owner_run: str, *,
-          checkouts: list[workspace.Checkout] | None = None) -> int:
+          checkouts: list[workspace.Checkout] | None = None, lock: bool = True) -> int:
     require_workspace_contract()
-    with folder_lock(ws), writes.atomic():
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        payload: dict[str, object] = {
+            "op": "claim",
+            "path": str(ws),
+            "repo": repo,
+            "ticket": str(ticket),
+            "owner_run": owner_run,
+        }
+        if checkouts is not None:
+            payload["checkouts"] = [co.to_row() for co in checkouts]
+        adopted.note(workspace_op=payload)
+        row = open_for(ws.name)
+        return int(row["id"]) if row else 0
+    with (folder_lock(ws) if lock else nullcontext()), writes.atomic():
         row = open_for(ws.name)
         if row and row["kept_reason"] == SNAPSHOT_UNAVAILABLE:
             raise workspace.worktree_failure(SNAPSHOT_UNAVAILABLE, ws, "")
@@ -275,9 +300,14 @@ def owner_of(row: dict) -> workspace.WorkspaceOwner:
     return workspace.WorkspaceOwner(row["owner_run"], row["repo"], row["ticket"], checkouts)
 
 
-def keep(ws: Path, status: str) -> None:
+def keep(ws: Path, status: str, *, lock: bool = True) -> None:
     require_workspace_contract()
-    with folder_lock(ws):
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        adopted.note(workspace_op={"op": "keep", "path": str(ws), "reason": status})
+        return
+    with (folder_lock(ws) if lock else nullcontext()):
         if (row := open_for(ws.name)) and row["state"] == "live":
             _change_current(row, state="kept", kept_reason=status, bytes=workspace.tree_bytes(ws))
 
@@ -394,8 +424,20 @@ def _release_selection(checkouts: list[workspace.Checkout], excluded: Collection
 
 
 def release(ws: Path, checkouts: list[workspace.Checkout] | None = None, *,
-            excluded: Collection[Path] = ()) -> dict | None:
-    with folder_lock(ws):
+            excluded: Collection[Path] = (), lock: bool = True) -> dict | None:
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        payload: dict[str, object] = {
+            "op": "release",
+            "path": str(ws),
+            "excluded": [str(p) for p in excluded],
+        }
+        if checkouts is not None:
+            payload["checkouts"] = [co.to_row() for co in checkouts]
+        adopted.note(workspace_op=payload)
+        return open_for(ws.name)
+    with (folder_lock(ws) if lock else nullcontext()):
         row = open_for(ws.name)
         if row:
             if row["kept_reason"] == SNAPSHOT_UNAVAILABLE:
@@ -414,6 +456,19 @@ def release(ws: Path, checkouts: list[workspace.Checkout] | None = None, *,
 
 def save_snapshot(row: dict, made: dict, owner: workspace.WorkspaceOwner | None = None) -> None:
     require_workspace_contract()
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        payload: dict[str, object] = {"op": "save_snapshot", "row_id": row["id"], "snapshot": made}
+        if owner is not None:
+            payload["owner"] = {
+                "run": owner.run,
+                "repo": owner.repo,
+                "ticket": owner.ticket,
+                "checkouts": owner.checkout_rows(),
+            }
+        adopted.note(workspace_op=payload)
+        return
     fields = snapshot_fields(made)
     with writes.atomic():
         current = get(row["id"])
@@ -482,6 +537,19 @@ def blockers(ws: Path, names: list[str]) -> list[str]:
 
 def record_release(ws: Path, checkouts: list[workspace.Checkout], row: dict | None,
                    result: workspace.Release, *, excluded: Collection[Path]) -> None:
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        adopted.note(workspace_op={
+            "op": "record_release",
+            "path": str(ws),
+            "row_id": row["id"] if row else None,
+            "state": result.state,
+            "held_by": list(result.held_by or ()),
+            "excluded": [str(p) for p in excluded],
+            "checkouts": [co.to_row() for co in checkouts],
+        })
+        return
     size = workspace.tree_bytes(ws) if result.state == "held" or excluded else 0
     with writes.atomic():
         row = get(row["id"]) if row else None
@@ -612,22 +680,40 @@ def _sweep_row(ws: Path, row: dict, *, missing: bool = False) -> None:
         _change_current(row, bytes=workspace.tree_bytes(ws), last_sweep_error=util.first_line(str(e), 300))
 
 
+def _owner_is_live(row: dict) -> bool:
+    owner_run = row.get("owner_run")
+    if not owner_run:
+        return False
+    owner = runs.run_get(owner_run)
+    if not owner:
+        return False
+    if owner.get("status") == "queued":
+        return True
+    if owner.get("status") != "running":
+        return False
+    from .. import leases
+
+    return leases.is_live(owner)
+
+
 def _sweep_owned(ws: Path, row: dict) -> None:
     repo, ticket = row["repo"], row["ticket"]
     owner_task_id = _owner_task_id(row)
+    if _owner_is_live(row):
+        return
     with ticket_lock(repo, ticket, task_id=owner_task_id) as ticket_held:
         running = (
             runs.issue_running(owner_task_id)
             if owner_task_id is not None
             else runs.issue_running(repo, ticket)
         )
-        if not ticket_held or running:
+        if not ticket_held or running or _owner_is_live(row):
             return
         with folder_lock(ws, wait=False) as got:
             current = open_for(ws.name) if got else None
             if not current or current["id"] != row["id"] or (current["repo"], current["ticket"]) != (repo, ticket):
                 return
-            if current["state"] == "live" and _owner_status(current) == "running":
+            if current["state"] == "live" and (_owner_status(current) == "running" or _owner_is_live(current)):
                 return
             try:
                 try:
@@ -653,9 +739,21 @@ def _sweep_owned(ws: Path, row: dict) -> None:
 def _sweep_unowned(cfg: config.Config, ws: Path, cutoff: float) -> None:
     if open_for(ws.name) or not ws.is_dir() or ws.is_symlink():
         return
+    if ws.name.startswith("loop-"):
+        loop_run_id = ws.name.removeprefix("loop-")
+        loop_row = runs.run_get(loop_run_id)
+        if loop_row and loop_row.get("status") in ("running", "queued"):
+            from .. import leases
+
+            if loop_row.get("status") == "queued" or leases.is_live(loop_row):
+                return
     repo, ticket = _repo_for(cfg, ws)
+    if repo and ticket and runs.issue_running(repo, ticket):
+        return
     with ticket_lock(repo, ticket) as ticket_held, folder_lock(ws, wait=False) as got:
         if not ticket_held or not got or open_for(ws.name):
+            return
+        if repo and ticket and runs.issue_running(repo, ticket):
             return
         try:
             modified = ws.stat().st_mtime

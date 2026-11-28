@@ -2011,6 +2011,11 @@ def run_config_ask(
         )
 
     def tell(feed_kind: str, text: str) -> None:
+        from . import worker_lease
+
+        if (adopted := worker_lease.current()) is not None:
+            adopted.spool_line("log", {"line": f"{feed_kind}: {text}", "feed_kind": feed_kind, "feed_text": text})
+            return
         run_store.add_feed(run_id, feed_kind, text)
 
     with pins.use(pin_res), record.stoppable(), record.failed_on_crash(run_id):
@@ -2148,6 +2153,29 @@ def run_config_ask(
             msg = f"version_conflict: {kind}/{target_name} moved to version {live_ver}, expected {base_version}"
             record.settle(run_id, "failed", end_line=f"failed: {msg}", summary=msg[:500])
             return {"run": run_id, "status": "failed", "code": "version_conflict", "error": msg}
+
+        from . import worker_lease
+
+        if (adopted := worker_lease.current()) is not None:
+            noted = adopted.note(draft_op={
+                "op": "create_and_check",
+                "kind": kind,
+                "name": target_name,
+                "body": candidate_body,
+                "author": actor,
+                "path": rel,
+                "base_version": base_version,
+                "why": why_text,
+                "instruction": clean_instruction,
+                "model": used_model,
+                "level": level,
+                "run_check": True,
+            })
+            draft_pub = noted.get("draft") if isinstance(noted, dict) else {}
+            draft_id = draft_pub.get("id", "") if isinstance(draft_pub, dict) else ""
+            summary = f"drafted {draft_id} for {kind}/{target_name}"
+            record.settle(run_id, "done", end_line=f"done: {summary}", summary=summary)
+            return {"run": run_id, "status": "done", "draft": draft_pub}
 
         draft_row, _ = create_and_check(
             kind,

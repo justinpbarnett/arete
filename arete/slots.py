@@ -10,7 +10,7 @@ from typing import TextIO
 from urllib.parse import quote
 from uuid import uuid4
 
-from . import config, paths, record, refusals, util
+from . import config, paths, refusals, util
 from .store import chats as chats_store
 from .store import runs as run_store
 from .store import zte as zte_store
@@ -26,19 +26,18 @@ CHECK_SLOT_POLL_SECONDS = 0.25
 
 
 def _row_holds_lock(row: dict, lock_kind: str) -> bool:
-    if lock_kind in ("pipeline", "slot") and row.get("lease_id") is not None:
+    if lock_kind == "pipeline":
+        from . import leases
+
+        return leases.is_live(row)
+    if lock_kind == "slot":
         from . import leases
 
         if not leases.is_live(row):
             return False
-        if lock_kind == "pipeline":
-            return True
-        if util.lock_is_held(f"slot-run-{row['id']}"):
+        if row.get("id") and util.lock_is_held(f"slot-run-{row['id']}"):
             return True
     task_id = row.get("task_id")
-    if lock_kind == "pipeline" and row.get("kind") == "pipeline" and row.get("lock"):
-        if util.lock_is_held(row["lock"]):
-            return True
     if task_id is not None:
         if util.lock_is_held(run_store.run_lock(lock_kind, task=int(task_id))):
             return True
@@ -56,10 +55,10 @@ def holding(rows: list[dict], lock_kind: str, kinds: tuple[str, ...] = ("pipelin
 
 
 def chat_sessions_going(running: list[dict]) -> list[dict]:
+    from . import leases
+
     linked = {link["run_id"] for link in chats_store.chat_sessions()}
-    return [r for r in running if r["kind"] == "session" and r["id"] in linked
-            and ((util.now() - util.parse_iso(r["started"])).total_seconds() < record.SETTLE_GRACE_SECONDS
-                 or (r["lock"] and util.lock_is_held(r["lock"])))]
+    return [r for r in running if r["kind"] == "session" and r["id"] in linked and leases.is_live(r)]
 
 
 def runs_in_slots(running: list[dict] | None = None) -> list[dict]:

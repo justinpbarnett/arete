@@ -175,6 +175,7 @@ def finish_claim(
     *,
     count_attempt: bool = True,
     max_attempts: int | None = None,
+    restart_reason: str = "",
 ) -> None:
     payload = json_list(row.get("payload"))
     if how in ("release", "retry"):
@@ -184,10 +185,19 @@ def finish_claim(
             return
         limit = _loop_max_attempts().get(row["loop"], DEFAULT_MAX_ATTEMPTS) if max_attempts is None else max_attempts
         if int(row.get("attempts") or 0) + 1 < limit:
-            if c.execute(
-                "UPDATE OR IGNORE queue SET run_id = NULL, attempts = attempts + 1, last_run = ? WHERE id = ?",
-                (row["run_id"], row["id"]),
-            ).rowcount == 0:
+            queue_cols = {r[1] for r in c.execute("PRAGMA table_info(queue)")}
+            if "last_restart" in queue_cols:
+                changed = c.execute(
+                    "UPDATE OR IGNORE queue SET run_id = NULL, attempts = attempts + 1, "
+                    "last_run = ?, last_restart = ? WHERE id = ?",
+                    (row["run_id"], restart_reason or "interrupted", row["id"]),
+                ).rowcount
+            else:
+                changed = c.execute(
+                    "UPDATE OR IGNORE queue SET run_id = NULL, attempts = attempts + 1, last_run = ? WHERE id = ?",
+                    (row["run_id"], row["id"]),
+                ).rowcount
+            if changed == 0:
                 c.execute("DELETE FROM queue WHERE id = ?", (row["id"],))
             return
         how = "dead"
@@ -232,6 +242,9 @@ def release_settled_claims(c=None) -> int:
     ).fetchall()
     if not rows:
         return 0
+    has_leases = (
+        c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'leases'").fetchone() is not None
+    )
     limits: dict[str, int] | None = None
     for row in rows:
         row_dict = dict(row)
@@ -239,12 +252,21 @@ def release_settled_claims(c=None) -> int:
         if how == "release" and limits is None:
             limits = _loop_max_attempts()
         limit = limits.get(row_dict["loop"], DEFAULT_MAX_ATTEMPTS) if limits is not None else None
+        restart_reason = ""
+        if how == "release" and has_leases and row_dict.get("run_id"):
+            lease_exp = c.execute(
+                "SELECT 1 FROM leases WHERE run_id = ? AND outcome = 'expired' LIMIT 1",
+                (row_dict["run_id"],),
+            ).fetchone()
+            if lease_exp is not None:
+                restart_reason = "lease"
         finish_claim(
             c,
             row_dict,
             how,
             row_dict["summary"] or f"run {row_dict['run_id']} {row_dict['status'] or 'is missing'}",
             max_attempts=limit,
+            restart_reason=restart_reason,
         )
     return len(rows)
 

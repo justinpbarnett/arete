@@ -168,7 +168,7 @@ class ExperimentArmCheckTests(unittest.TestCase):
             with db.reader() as c:
                 uv = c.execute("PRAGMA user_version").fetchone()[0]
                 m63 = c.execute(
-                    "SELECT name FROM schema_migrations WHERE name = 'm0081_runs_arm.py'"
+                    "SELECT name FROM schema_migrations WHERE name = 'm0082_runs_arm.py'"
                 ).fetchone()
             assert uv == db.LATEST and m63 is not None, (uv, m63)
 

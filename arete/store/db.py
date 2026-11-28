@@ -228,7 +228,8 @@ INTAKE_EXPAND_SCHEMA = 77
 INTAKE_BACKFILL_SCHEMA = 78
 INTAKE_SEEN_CONTRACT_SCHEMA = 79
 MONEY_CONTRACT_SCHEMA = 80
-RUNS_ARM_SCHEMA = 81
+RUN_STREAMS_SCHEMA = 81
+RUNS_ARM_SCHEMA = 82
 TASK_ADMISSION_CAPABILITY = "task_admission_v1"
 ACTIVE_LINE_VALIDATOR_CAPABILITY = "active_line_validator_v1"
 MONEY_INTEGER_READERS_CAPABILITY = "money_integer_readers_v1"
@@ -261,12 +262,76 @@ NEEDED = max(m.n for m in _CHAIN if m.phase != "contract"
                              SOURCES_EXPAND_SCHEMA, SOURCES_BACKFILL_SCHEMA,
                              MONEY_EXPAND_SCHEMA, MONEY_BACKFILL_SCHEMA,
                              RUNS_FOREIGN_KEYS_SCHEMA, RUN_LEASES_SCHEMA,
-                             INTAKE_EXPAND_SCHEMA, INTAKE_BACKFILL_SCHEMA, RUNS_ARM_SCHEMA))
+                             INTAKE_EXPAND_SCHEMA, INTAKE_BACKFILL_SCHEMA, RUN_STREAMS_SCHEMA, RUNS_ARM_SCHEMA))
 MIGRATE_WAIT_SECONDS = 60
 _CHECKED = set()
 _OWNER = threading.local()
 _LEASE_FENCE_LOCK = threading.Lock()
 _LEASE_FENCE: tuple[int, int, str] | None = None
+_WRITER_PID: int | None = None
+_SERVE_WRITER_PID: int | None = None
+_NON_WRITER_PID: int | None = None
+
+
+class NotWriter(PermissionError):
+    pass
+
+
+def mark_writer(active: bool = True, *, serve: bool = False) -> None:
+    global _WRITER_PID, _SERVE_WRITER_PID, _NON_WRITER_PID
+    pid = os.getpid()
+    if active:
+        _WRITER_PID = pid
+        if serve:
+            _SERVE_WRITER_PID = pid
+        if _NON_WRITER_PID == pid:
+            _NON_WRITER_PID = None
+    else:
+        if _WRITER_PID == pid:
+            _WRITER_PID = None
+        if _SERVE_WRITER_PID == pid:
+            _SERVE_WRITER_PID = None
+
+
+def forbid_writes() -> None:
+    global _WRITER_PID, _SERVE_WRITER_PID, _NON_WRITER_PID
+    pid = os.getpid()
+    _NON_WRITER_PID = pid
+    if _WRITER_PID == pid:
+        _WRITER_PID = None
+    if _SERVE_WRITER_PID == pid:
+        _SERVE_WRITER_PID = None
+
+
+def _is_forbidden_worker(pid: int) -> bool:
+    if _NON_WRITER_PID == pid:
+        return True
+    worker = os.environ.get("ARETE_WORKER")
+    if not worker:
+        return False
+    return not (worker == "file-rule" and _WRITER_PID == pid)
+
+
+def is_writer() -> bool:
+    pid = os.getpid()
+    if _is_forbidden_worker(pid):
+        return False
+    if _WRITER_PID != pid:
+        return False
+    return not (_SERVE_WRITER_PID != pid and util.serve_lock_held_by_other())
+
+
+def require_writer(*, allow_isolated_bootstrap: bool = False) -> None:
+    pid = os.getpid()
+    if _is_forbidden_worker(pid):
+        raise NotWriter("worker processes must write through serve, not open arete.db for writing")
+    if _SERVE_WRITER_PID != pid and util.serve_lock_held_by_other():
+        raise NotWriter("arete serve holds serve.lock; only serve may open arete.db for writing")
+    if _WRITER_PID == pid:
+        return
+    if allow_isolated_bootstrap and paths.ISOLATED and not paths.DB_FILE.exists():
+        return
+    raise NotWriter("only arete serve may open arete.db for writing")
 
 
 class LeaseFenced(BaseException):
@@ -457,18 +522,32 @@ def _money_contract_process_blockers(beat: dict, n: int) -> list[str]:
     return blockers
 
 
+def _contract_row_live(row: dict) -> bool:
+    from .. import leases
+
+    if row.get("lease_id") is not None:
+        return leases.is_live(row)
+    sv = row.get("schema_version")
+    if sv is not None and int(sv) >= RUN_LEASES_SCHEMA:
+        return False
+    if row.get("lock"):
+        return util.lock_is_held(row["lock"])
+    return bool(row.get("pid") and util.pid_alive(row.get("pid")))
+
+
 def contract_blockers(conn, n):
-    from .. import control, launch_lease, record
+    from .. import control, launch_lease
 
     workspace_contract = n == WORKSPACE_CONTRACT_SCHEMA
     task_identity_contract = n == TASK_IDENTITY_CONTRACT_SCHEMA
     money_contract = n == MONEY_CONTRACT_SCHEMA
     blockers = [f"launch lease {name}" for name in launch_lease.held_launches()] if workspace_contract else []
+    run_cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+    lease_expr = "lease_id" if "lease_id" in run_cols else "NULL AS lease_id"
     if money_contract:
-        run_cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
         cap_expr = "capabilities" if "capabilities" in run_cols else "NULL AS capabilities"
         for row in conn.execute(
-            f"SELECT id, pid, lock, started, finished, status, schema_version, {cap_expr} "  # noqa: S608
+            f"SELECT id, pid, lock, started, finished, status, schema_version, {lease_expr}, {cap_expr} "  # noqa: S608
             "FROM runs WHERE status IN ('running', 'queued')"
         ):
             row = dict(row)
@@ -480,9 +559,8 @@ def contract_blockers(conn, n):
             if not incompatible:
                 continue
             if row["status"] == "running":
-                with record.dead(row) as gone:
-                    if not gone:
-                        blockers.append(f"run {row['id']} lacks {MONEY_INTEGER_READERS_CAPABILITY}")
+                if _contract_row_live(row):
+                    blockers.append(f"run {row['id']} lacks {MONEY_INTEGER_READERS_CAPABILITY}")
             else:
                 blockers.append(f"queued run {row['id']} lacks {MONEY_INTEGER_READERS_CAPABILITY}")
         beat, seen = util.read_json_snapshot(paths.DB_FILE.with_name(control.BEAT_FILE.name), {})
@@ -497,14 +575,13 @@ def contract_blockers(conn, n):
             blockers.extend(f"inherited child {pid}" for pid in sorted({pid for pid, _ in children}))
         return blockers
     if task_identity_contract:
-        run_cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
         has_caps = "capabilities" in run_cols
         has_task = "task_id" in run_cols
         cap_expr = "capabilities" if has_caps else "NULL AS capabilities"
         task_expr = "task_id" if has_task else "NULL AS task_id"
         for row in conn.execute(
-            f"SELECT id, pid, lock, started, finished, status, kind, schema_version, {cap_expr}, {task_expr} "  # noqa: S608
-            "FROM runs WHERE status IN ('running', 'queued')"
+            f"SELECT id, pid, lock, started, finished, status, kind, schema_version, {lease_expr}, "  # noqa: S608
+            f"{cap_expr}, {task_expr} FROM runs WHERE status IN ('running', 'queued')"
         ):
             row = dict(row)
             incompatible = (
@@ -516,9 +593,8 @@ def contract_blockers(conn, n):
             if not incompatible:
                 continue
             if row["status"] == "running":
-                with record.dead(row) as gone:
-                    if not gone:
-                        blockers.append(row["id"])
+                if _contract_row_live(row):
+                    blockers.append(row["id"])
             else:
                 blockers.append(row["id"])
         blockers.extend(_open_lease_blockers(conn, n))
@@ -528,13 +604,15 @@ def contract_blockers(conn, n):
         blockers.extend(_task_identity_process_blockers(beat, n))
         return blockers
     statuses = "(status = 'running' OR pid IS NOT NULL)" if workspace_contract else "status = 'running'"
-    for row in conn.execute(f"SELECT id, pid, lock, started, finished, status FROM runs WHERE {statuses} "  # noqa: S608
-                            "AND (schema_version IS NULL OR schema_version < ?)", (n,)):
+    for row in conn.execute(
+        f"SELECT id, pid, lock, started, finished, status, schema_version, {lease_expr} FROM runs WHERE {statuses} "  # noqa: S608
+        "AND (schema_version IS NULL OR schema_version < ?)",
+        (n,),
+    ):
         row = dict(row)
         if row["status"] == "running":
-            with record.dead(row) as gone:
-                if not gone:
-                    blockers.append(row["id"])
+            if _contract_row_live(row):
+                blockers.append(row["id"])
         elif workspace_contract and settled_run_process_alive(row):
             blockers.append(row["id"])
     blockers.extend(_open_lease_blockers(conn, n))
@@ -770,6 +848,12 @@ def workspace_store_is_new():
 def migrate(contracts=True, *, workspace_snapshots: Path | None = None, through: int | None = None):
     from .. import backup, config
 
+    pid = os.getpid()
+    if _is_forbidden_worker(pid):
+        raise NotWriter("worker processes may not migrate or open arete.db for writing")
+    if _SERVE_WRITER_PID != pid and util.serve_lock_held_by_other():
+        raise NotWriter("arete serve holds serve.lock; only serve may migrate arete.db")
+    mark_writer(True)
     chain = migrations.load()
     if through is not None:
         chain = [migration for migration in chain if migration.n <= through]
@@ -1035,6 +1119,8 @@ def owned(mode, timeout, before_commit=None, *, fenced=True):
         yield conn
         return
     timing = dbstats.Timing(paths.DB_FILE, mode)
+    if mode == "write":
+        require_writer(allow_isolated_bootstrap=True)
     connect = checked_connection if mode == "write" else read_connection
     def guarded_commit():
         if before_commit is not None:
@@ -1197,6 +1283,15 @@ def require_workspace_contract() -> None:
     if active and active[0] == os.getpid():
         if active[2].execute("PRAGMA user_version").fetchone()[0] < WORKSPACE_CONTRACT_SCHEMA:
             raise IncompatibleSchema(f"workspace access waits for schema {WORKSPACE_CONTRACT_SCHEMA}")
+    elif not is_writer():
+        pid = os.getpid()
+        if (not paths.DB_FILE.exists()
+                and not _is_forbidden_worker(pid) and not util.serve_lock_held_by_other()):
+            migrate_on_demand(WORKSPACE_CONTRACT_SCHEMA)
+            return
+        with reader() as c:
+            if c.execute("PRAGMA user_version").fetchone()[0] < WORKSPACE_CONTRACT_SCHEMA:
+                raise IncompatibleSchema(f"workspace access waits for schema {WORKSPACE_CONTRACT_SCHEMA}")
     else:
         migrate_on_demand(WORKSPACE_CONTRACT_SCHEMA)
 

@@ -158,7 +158,7 @@ def meta():
             "schema": {"version": int(data["schema_version"]),
                        "oldest_writer": int(data["oldest_writer"]) if data["oldest_writer"] is not None else None},
             "stream": stream,
-            "features": {"inbox": True, "outbox": True, "run_start_tx": True, "refs": True},
+            "features": {"inbox": True, "outbox": True, "run_start_tx": True, "refs": True, "stream_condition": True},
             "deprecated": deprecated,
             "push": {"vapid_public_key": _vapid_public_key()}}
 

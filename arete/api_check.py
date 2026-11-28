@@ -776,7 +776,9 @@ class Check:
                 key = {"Idempotency-Key": f"check-{name}"} if contract.keyed_write(op) else None
                 denied = {"token.issue": 426, "token.rotate": 426, "pairing.claim": 426, "session.end": 401,
                           "secret.set": 426, "secret.remove": 202, "webhook.rotate": 426, "push.subscribe": 202,
-                          "lease.claim": 403, "lease.heartbeat": 403, "lease.release": 403}
+                          "lease.claim": 403, "lease.heartbeat": 403, "lease.release": 403,
+                          "run.append": 403, "step.report": 403, "run.note": 403, "run.settle": 403,
+                          "run.ask_token": 403, "queue.claim": 403, "outbox.post": 403}
                 if name in denied:
                     self.request(method, path, values, headers=key, status=denied[name])
                     continue
@@ -932,11 +934,13 @@ def worker(lifeline):
                 control,
                 credential_files,
                 dashboard,
+                leases,
                 paths,
                 pipeline,
                 principals,
                 tailnet,
                 verify_faults,
+                worker_listener,
             )
             from .store import db, tokens
 
@@ -959,11 +963,40 @@ def worker(lifeline):
             tokens.init_owner()
             token = credential_files.read_client(db.schema_metadata()["instance_tag"])
             codebase.load()
+            with patch("socket.getfqdn", return_value=ADDRESS):
+                worker_server, worker_url = worker_listener.start(port=0)
+            cleanup.callback(worker_listener.stop, worker_server)
             children = []
 
             def spawn(repo, tid, force=False, *, run_id="", line=""):
+                claim_payload = ""
+                if run_id:
+                    with db.tx(fenced=False) as c:
+                        row = c.execute("SELECT lease_id, device, engine_sha, schema_version FROM runs WHERE id = ?", (run_id,)).fetchone()
+                        lease_id = row["lease_id"] if row else None
+                        if lease_id is None and row is not None:
+                            lease_id = leases.ensure_run_lease(
+                                c,
+                                run_id,
+                                device=str(row["device"] or "local"),
+                                engine_sha=str(row["engine_sha"] or ""),
+                                schema_version=row["schema_version"],
+                            )
+                            c.execute("UPDATE runs SET lease_id = ? WHERE id = ?", (lease_id, run_id))
+                        if lease_id is not None:
+                            claim_token = leases.issue_claim_token(c, run_id, int(lease_id))
+                            claim_payload = json.dumps({
+                                "claim_token": claim_token,
+                                "worker_url": worker_url,
+                                "run_id": run_id,
+                                "lease_id": int(lease_id),
+                            })
                 entry = "from arete.api_check import fixture_child; fixture_child(*sys.argv[1:])"
-                child = control.launch(child_command(SOURCE, entry, repo, str(tid), run_id), start_new_session=False)
+                child = control.launch(
+                    child_command(SOURCE, entry, repo, str(tid), run_id, claim_payload),
+                    start_new_session=False,
+                    run_id=run_id,
+                )
                 children.append(child)
                 cleanup.callback(reap, child)
                 return child
@@ -998,20 +1031,22 @@ def worker(lifeline):
     return 0
 
 
-def fixture_child(repo, ticket, run_id=""):
+def fixture_child(repo, ticket, run_id="", claim_payload=""):
     with offline():
-        from . import launch_lease, principals, record
+        from . import launch_lease, principals, record, worker_lease
         from .store import db as foundation
         from .store import tasks as task_store
 
         launch_lease.verify(repo, ticket)
-        if run_id:
-            record.claim(run_id)
-        else:
-            with foundation.tx() as c:
-                task_num, issue_key = task_store.TaskStore.task_for_ticket(c, repo, ticket, principals.current())
-                record.start("pipeline", repo=repo, issue=ticket, task_id=task_num, issue_key=issue_key)
-        threading.Event().wait()
+        envelope = json.loads(claim_payload) if claim_payload else None
+        with worker_lease.adopted_envelope(envelope):
+            if run_id:
+                record.claim(run_id)
+            else:
+                with foundation.tx() as c:
+                    task_num, issue_key = task_store.TaskStore.task_for_ticket(c, repo, ticket, principals.current())
+                    record.start("pipeline", repo=repo, issue=ticket, task_id=task_num, issue_key=issue_key)
+            threading.Event().wait()
 
 
 def reap(child):

@@ -8394,7 +8394,7 @@ class CliThroughServeCommandTests(_CliThroughServeCase):
             self.assertTrue(comments[0]["author"].startswith("u:"), comments[0]["author"])
             self.assertEqual(self.cli(f"task close {task}")[0], 0)
             self.problem(f"task close {task}", "invalid_state")
-            run = record.start("session", run_id="r1", pid=None)
+            run = record.start("session", run_id="r1", pid=None, take_lease=False)
             with mock.patch.dict(os.environ, {"ARETE_IDEMPOTENCY_KEY": "stop-replay"}):
                 first = self.cli(f"stop {run}")
                 self.assertEqual(first[0], 0, first)
@@ -8410,12 +8410,12 @@ class CliThroughServeCommandTests(_CliThroughServeCase):
 
         seen = []
         with self.serve_at(seen), mock.patch.dict(os.environ, {"ARETE_IDEMPOTENCY_KEY": "loop-stop"}):
-            record.start("loop", run_id="r1", loop="poll", pid=None)
+            record.start("loop", run_id="r1", loop="poll", pid=None, take_lease=False)
             first = self.cli("loop stop poll")
             self.assertEqual(first[0], 0, first)
             self.assertEqual(runs.run_get("r1")["status"], "stopped")
             self.assertEqual(self.cli("loop stop poll"), (0, ["not running"], ""))
-            record.start("loop", run_id="r2", loop="poll", pid=None)
+            record.start("loop", run_id="r2", loop="poll", pid=None, take_lease=False)
             next_run = self.cli("loop stop poll")
             self.assertEqual(next_run[0], 0, next_run)
             self.assertEqual(runs.run_get("r2")["status"], "stopped")
@@ -10839,7 +10839,7 @@ class CredentialSessionStopTests(_CredentialCase):
     @credential_test
     def test_legacy_stop_requires_a_session_run(self, _):
         runs = [support.start_pipeline(pid=None), record.start("loop", pid=None)]
-        session = record.start("session", pid=None)
+        session = record.start("session", pid=None, take_lease=False)
         with self.listen() as server:
             token = self.issue(server, self.pair(server), scopes=("session:write",))["text"]
             for run in (*runs, "missing"):
@@ -15552,7 +15552,7 @@ lines = run_lines.read(r1['id'])
 assert lines and all(ln.get('engine') == codebase.STAMP for ln in lines), lines
 
 # Reaper with patched codebase.STAMP = 'reaper' writes error and report lines with engine = 'reaper'
-dead_id = support.start_pipeline(repo='sample', issue=tid, pid=999999999)
+dead_id = support.start_pipeline(repo='sample', issue=tid, pid=999999999, take_lease=False)
 with db.tx() as c:
     c.execute("UPDATE runs SET started = '2020-01-01T00:00:00Z' WHERE id = ?", (dead_id,))
 with (mock.patch.object(codebase, 'STAMP', 'reaper'),
@@ -16471,7 +16471,10 @@ child_go = Path(os.environ["TMPDIR"]) / "child-go"
 child_code = (
     f"import sys, time\nsys.path.insert(0, {str(Path(leases.__file__).resolve().parent.parent)!r})\n"
     "from pathlib import Path\n"
-    "from arete import cli, devices, leases, loop_run, record\n"
+    "from arete import cli, control, devices, leases, loop_run, record\n"
+    "from arete.store import db as foundation\n"
+    "foundation.mark_writer(True)\n"
+    "control.require_worker = lambda *a, **k: None\n"
     f"def _carry(rid):\n"
     f"    with devices.lease('box', rid):\n"
     f"        leases.current().pause_renewer()\n"
@@ -16483,7 +16486,7 @@ child_code = (
     "loop_run.carry_opened = _carry\n"
     f"raise SystemExit(cli.main(['loop', 'exec', '--run-id', {run_id!r}]))\n"
 )
-child_env = {**{k: os.environ[k] for k in os.environ}, control.WORKER_ENV: "loop exec"}
+child_env = {k: os.environ[k] for k in os.environ if k != control.WORKER_ENV}
 child = subprocess.Popen(
     [sys.executable, "-I", "-B", "-c", child_code],
     env=child_env,
@@ -16764,6 +16767,7 @@ worker_script = (
     f"import json, os, sys, time; sys.path.insert(0, {str(Path(leases.__file__).resolve().parent.parent)!r}); "
     f"sys.path.insert(0, {str(tmp)!r}); "
     "from device_lease_helper import *\n"
+    "foundation.mark_writer(True)\n"
     "run_id = sys.argv[1]\n"
     f"host = FakeProxmoxHost(Path({str(tmp)!r}), nextid_barrier_dir=Path({str(barrier_dir)!r}))\n"
     f"ldir = Path({str(leased_dir)!r}); ldir.mkdir(parents=True, exist_ok=True)\n"
@@ -18862,6 +18866,8 @@ child_a_code = f'''
 import os, signal
 from unittest import mock
 from arete import config, record, replay, runner
+from arete.store import db as foundation
+foundation.mark_writer(True)
 cfg = config.load()
 repo = cfg.repo(replay.SAMPLE_REPO)
 orig_mark = record.mark
@@ -18881,6 +18887,8 @@ with principals.acting(owner):
 child_b_code = f'''
 import os
 from arete import config, record, replay, runner
+from arete.store import db as foundation
+foundation.mark_writer(True)
 record.note({rid_b!r}, pid=os.getpid())
 cfg = config.load()
 repo = cfg.repo(replay.SAMPLE_REPO)
@@ -18895,6 +18903,8 @@ while time.monotonic() < deadline:
     time.sleep(0.05)
 os.kill(p_b.pid, signal.SIGKILL)
 p_b.wait(timeout=5)
+with foundation.tx(fenced=False) as c:
+    c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (rid_b,))
 with mock.patch.object(record, "SETTLE_GRACE_SECONDS", 0):
     record.reap(tickets=False)
 step_b = run_store.steps(rid_b)[0]
@@ -18905,12 +18915,15 @@ with principals.acting(owner):
 child_c_code = f'''
 import os
 from arete import config, record, replay, runner
+from arete.store import db as foundation
+foundation.mark_writer(True)
 record.note({rid_c!r}, pid=os.getpid())
 cfg = config.load()
 repo = cfg.repo(replay.SAMPLE_REPO)
 runner.run("hi", repo.path, trace=({rid_c!r}, "holdkill"), cfg=cfg, repo=repo)
 '''
 p_c = subprocess.Popen([sys.executable, "-c", child_c_code], env=os.environ.copy(), start_new_session=True)
+control.register_spawned(rid_c, p_c)
 deadline = time.monotonic() + 10
 while time.monotonic() < deadline:
     st_c = run_store.steps(rid_c)
@@ -18956,7 +18969,7 @@ with foundation.tx() as c:
 tally = factory.tally(r2)
 with foundation.reader() as c:
     sql_sum_cost = c.execute("SELECT COALESCE(SUM(cost_nusd), 0) / 1000000000.0 FROM steps WHERE run_id = ? AND node = 'plan'", (r2,)).fetchone()[0]
-record.label_step(r2, "plan", r2_try, atom="atom-x", ab="exp-1", ab_side="treatment")
+run_store.label_step(r2, "plan", r2_try, atom="atom-x", ab="exp-1", ab_side="treatment")
 labeled = run_store.step_get(r2_steps[0]["id"])
 
 emit({
@@ -19020,6 +19033,8 @@ with principals.acting(owner):
 code_k = f'''
 import os
 from arete import config, record, replay, runner
+from arete.store import db as foundation
+foundation.mark_writer(True)
 record.note({rid_k!r}, pid=os.getpid())
 cfg = config.load()
 repo = cfg.repo(replay.SAMPLE_REPO)
@@ -19034,6 +19049,8 @@ while time.monotonic() < deadline:
     time.sleep(0.05)
 os.kill(proc.pid, signal.SIGKILL)
 proc.wait(timeout=5)
+with foundation.tx(fenced=False) as c:
+    c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (rid_k,))
 with mock.patch.object(record, "SETTLE_GRACE_SECONDS", 0):
     record.reap(tickets=True)
 step_k = run_store.steps(rid_k)[0]
@@ -20219,6 +20236,8 @@ killer_code = (
     "import os, signal\n"
     "from datetime import timedelta\n"
     "from arete import outbox, send_push, util\n"
+    "from arete.store import db\n"
+    "db.mark_writer(True)\n"
     "def kill_now(item, head):\n"
     "    os.kill(os.getpid(), signal.SIGKILL)\n"
     "send_push._after_push_hook = kill_now\n"
@@ -21740,7 +21759,7 @@ class ConfigAskAndPromoteTests(_PromptReplayCase):
     def test_config_ask_drafts_retries_conflict_and_promote_routes(self):
         result = self.run_prompt_child(r"""
 import http.client, threading, time
-from arete import dashboard, drafts, principals, tailnet
+from arete import dashboard, drafts, principals, tailnet, worker_listener
 from arete.store import outbox as outbox_store, tokens as token_store
 
 sample_dir, _ = setup_sample(adw=True)
@@ -21766,6 +21785,7 @@ node = tailnet.Node((address,), frozenset({address}), address)
 logins = tailnet.Logins(mock.Mock())
 with mock.patch.object(logins, 'of', return_value='owner@example.com'), \
      mock.patch('socket.getfqdn', return_value=address):
+    wl, _ = worker_listener.start(port=0)
     httpd = tailnet.Server(address, 0, node, logins, False, QuietHandler, dashboard.Redirect)
     httpd.daemon_threads = False
     thread = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': 0.01})
@@ -21859,6 +21879,7 @@ with mock.patch.object(logins, 'of', return_value='owner@example.com'), \
         httpd.shutdown()
         thread.join()
         httpd.server_close()
+        worker_listener.stop(wl)
 
 result = {'ok': True}
 """)

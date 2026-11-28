@@ -64,17 +64,18 @@ def config_command(args):
 
 
 def config_ask_run(args):
-    from .. import control, drafts
+    from .. import control, drafts, worker_lease
 
     control.require_worker("config ask-run")
-    res = drafts.run_config_ask(
-        args.kind,
-        args.name,
-        instruction=args.instruction,
-        base_version=args.base_version,
-        run_id=args.run_id,
-        level=args.level or None,
-    )
+    with worker_lease.adopted_if_present():
+        res = drafts.run_config_ask(
+            args.kind,
+            args.name,
+            instruction=args.instruction,
+            base_version=args.base_version,
+            run_id=args.run_id,
+            level=args.level or None,
+        )
     return 0 if res.get("status") == "done" else 1
 
 

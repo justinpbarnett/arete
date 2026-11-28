@@ -3447,6 +3447,10 @@ class FeedbackRevisionBudgetTests(FeedbackRevisionBudgetFixture):
         self.local.label(self.ticket, add=["pr"])
         interrupted = self.made_run(parent.id)
         record.note(interrupted.id, pid=None, adw="orchestrate")
+        from arete.store import db as foundation
+
+        with foundation.tx(fenced=False) as c:
+            c.execute("UPDATE leases SET expires = '2000-01-01T00:00:00Z' WHERE run_id = ?", (interrupted.id,))
         run_lines.write(interrupted.id, "execution", path="orchestrate")
         insights_store.take_feedback(insights_store.open_feedback([url]), interrupted.id)
         with patch.object(record, "SETTLE_GRACE_SECONDS", 0):
