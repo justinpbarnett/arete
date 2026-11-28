@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
-from . import adw, attention, bands, config, util
+from . import adw, attention, bands, config, insights, util
 from . import lines as lines_mod
 from .store import inbox as inbox_store
 from .store import projects as projects_store
@@ -397,6 +397,15 @@ def floor_screen(
             "eta_partial": eta_partial,
         })
 
+    shipped_series = insights.shipped_by_line(conn, days=14)
+    if project is not None:
+        raw_lines = shipped_series.get("lines")
+        if isinstance(raw_lines, dict):
+            shipped_series = {
+                **shipped_series,
+                "lines": {lid: val for lid, val in raw_lines.items() if lid in shown_line_ids},
+            }
+
     return {
         "now": util.iso(current),
         "andon": andon_data,
@@ -404,4 +413,5 @@ def floor_screen(
         "handledWithoutYouPct": pct,
         "lines": floor_lines,
         "live": live_rows,
+        "series": shipped_series,
     }

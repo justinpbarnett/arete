@@ -7,14 +7,16 @@ import re
 import sqlite3
 import statistics
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from datetime import UTC, datetime, time, timedelta
 
-from . import config, control, derived, jev_verdicts, prices, principals, run_lines, util
+from . import attention, config, control, derived, jev_verdicts, prices, principals, run_lines, util
 from . import derived_stores as _derived_stores  # noqa: F401
 from .store import db as foundation
 from .store import events as events_store
+from .store import inbox as inbox_store
 
-CHARTS = ("shipped", "flow", "needs-you", "cost", "grid", "burnup", "evals", "jev")
+CHARTS = ("shipped", "flow", "needs-you", "cost", "grid", "burnup", "evals", "jev", "cycle", "faults")
 DEFAULT_DAYS = 7.0
 COST_GROUPINGS = ("step", "kind", "model", "route", "day", "runner", "loop")
 SHIPPED_STATUSES = frozenset(("pr", "merged", "done"))
@@ -31,7 +33,13 @@ CHART_STORES: dict[str, tuple[str, ...]] = {
     "burnup": ("runs.cost_nusd",),
     "evals": ("runs.cost_nusd",),
     "jev": ("runs.cost_nusd",),
+    "cycle": ("runs.cost_nusd",),
+    "faults": ("runs.cost_nusd",),
 }
+
+
+class ValidationError(ValueError):
+    pass
 
 _SEQ_RE = re.compile(r"(?:^|\D)(\d+)$")
 
@@ -197,7 +205,7 @@ def _query_cost(
     step: str | None = None,
 ) -> dict[str, object]:
     if by is not None and by not in COST_GROUPINGS:
-        raise ValueError(f"cannot group costs by {by}; pick one of {', '.join(COST_GROUPINGS)}")
+        raise ValidationError(f"cannot group costs by {by}; pick one of {', '.join(COST_GROUPINGS)}")
     if since_override is not None:
         win_days = DEFAULT_DAYS if days is None else float(days)
         since = since_override
@@ -251,6 +259,7 @@ def _query_cost(
     grouped: dict[str, dict] = {}
     paid_groups: dict[str, dict[str, dict]] = {"model": {}, "runner": {}, "loop": {}, "day": {}}
     route_groups: dict[str, dict] = {}
+    model_days: dict[str, dict[str, dict[str, int]]] = {}
     total_cost_nusd = 0
     total_paid_nusd = 0
     total_sub_nusd = 0
@@ -386,6 +395,17 @@ def _query_cost(
         grow["minutes"] += float(r["seconds"] or 0) / 60
         grow["api_minutes"] += float(r.get("api_seconds") or 0) / 60
 
+        if group_by == "model":
+            mname = r["model"] or "no model"
+            mday = _local_day(str(r["ts"] or ""))
+            if mday:
+                cell = model_days.setdefault(mname, {}).setdefault(
+                    mday, {"tokens_in": 0, "tokens_out": 0, "cost_nusd": 0}
+                )
+                cell["tokens_in"] += int(r["tokens_in"] or 0)
+                cell["tokens_out"] += int(r["tokens_out"] or 0)
+                cell["cost_nusd"] += eff_cost_nusd
+
         # Accumulate paid breakdowns (model, runner, loop, day)
         if eff_paid_nusd:
             pkeys = {
@@ -469,6 +489,38 @@ def _query_cost(
         series["price_version"] = price_version
     if step_items or run_id or step:
         series["steps"] = step_items
+    if group_by == "model":
+        day_count = max(1, int(math.ceil(win_days)))
+        first_day = datetime.now().astimezone().date() - timedelta(days=day_count - 1)
+        base_days = {(first_day + timedelta(days=n)).isoformat() for n in range(day_count)}
+        seen_days = {day for per in model_days.values() for day in per}
+        ordered_days = sorted(base_days | seen_days)
+        models_out: list[dict[str, object]] = []
+        for mname, per in model_days.items():
+            m_tin = sum(c["tokens_in"] for c in per.values())
+            m_tout = sum(c["tokens_out"] for c in per.values())
+            m_nusd = sum(c["cost_nusd"] for c in per.values())
+            models_out.append({
+                "model": mname,
+                "tokens_in": m_tin,
+                "tokens_out": m_tout,
+                "cost_nusd": m_nusd,
+                "dollars": round(m_nusd / 1_000_000_000, 2),
+                "days": [
+                    {
+                        "day": day,
+                        "tokens_in": per.get(day, {}).get("tokens_in", 0),
+                        "tokens_out": per.get(day, {}).get("tokens_out", 0),
+                        "cost_nusd": per.get(day, {}).get("cost_nusd", 0),
+                        "dollars": round(per.get(day, {}).get("cost_nusd", 0) / 1_000_000_000, 2),
+                    }
+                    for day in ordered_days
+                ],
+            })
+        models_out.sort(key=lambda item: (-int(item["cost_nusd"]), str(item["model"])))
+        series["dates"] = ordered_days
+        series["dollars"] = round(total_cost_nusd / 1_000_000_000, 2)
+        series["models"] = models_out
     return series
 
 
@@ -843,6 +895,469 @@ def _query_jev(conn: sqlite3.Connection, *, days: float | None = None) -> dict[s
     }
 
 
+def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(float(sorted_vals[0]), 2)
+    pos = (len(sorted_vals) - 1) * pct
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = pos - lo
+    return round(float(sorted_vals[lo]) + (float(sorted_vals[hi]) - float(sorted_vals[lo])) * frac, 2)
+
+
+def _day_window(days: float | None, default: float = 14.0) -> tuple[float, list[str], str]:
+    win_days = default if days is None else float(days)
+    if not math.isfinite(win_days) or win_days < 0:
+        raise ValueError("days must be a finite nonnegative number")
+    day_count = max(1, int(math.ceil(win_days)))
+    first_day = datetime.now().astimezone().date() - timedelta(days=day_count - 1)
+    day_keys = [(first_day + timedelta(days=n)).isoformat() for n in range(day_count)]
+    since = util.iso(datetime.combine(first_day, time.min).astimezone().astimezone(UTC))
+    return win_days, day_keys, since
+
+
+def shipped_by_line(conn: sqlite3.Connection, *, days: float | None = 14.0) -> dict[str, object]:
+    win_days, day_keys, since = _day_window(days, default=14.0)
+    rows = conn.execute(
+        "WITH done_events AS ("
+        "  SELECT CASE "
+        "    WHEN e.subject LIKE 'task:T-%' THEN CAST(substr(e.subject, 8) AS INTEGER) "
+        "    WHEN e.subject LIKE 'task:%' THEN CAST(substr(e.subject, 6) AS INTEGER) "
+        "  END AS task_id, MIN(e.at) AS done_at "
+        "  FROM events_log e "
+        "  WHERE e.kind IN ('task.created', 'task.changed') "
+        "    AND e.subject LIKE 'task:%' "
+        "    AND COALESCE(json_extract(e.data, '$.fields.state.new'), json_extract(e.data, '$.state')) = 'done' "
+        "  GROUP BY 1"
+        "), task_done AS ("
+        "  SELECT COALESCE("
+        "    NULLIF(t.line, ''), "
+        "    (SELECT l2.id FROM lines l2 WHERE l2.repo = t.repo AND l2.kind = 'pipeline' AND l2.archived = 0 "
+        "     ORDER BY (l2.rank IS NULL), l2.rank, l2.id LIMIT 1), "
+        "    NULLIF(t.repo, ''), 'unassigned'"
+        "  ) AS line_id, "
+        "  COALESCE(de.done_at, CASE WHEN t.state = 'done' THEN t.updated END) AS done_at "
+        "  FROM tasks t LEFT JOIN done_events de ON de.task_id = t.id "
+        "  WHERE COALESCE(de.done_at, CASE WHEN t.state = 'done' THEN t.updated END) >= ?"
+        ") "
+        "SELECT l.id AS line_id, td.done_at "
+        "FROM lines l LEFT JOIN task_done td ON td.line_id = l.id "
+        "WHERE l.archived = 0 "
+        "UNION ALL "
+        "SELECT td.line_id, td.done_at "
+        "FROM task_done td "
+        "WHERE NOT EXISTS (SELECT 1 FROM lines l WHERE l.id = td.line_id AND l.archived = 0) "
+        "ORDER BY line_id, done_at",
+        (since,),
+    ).fetchall()
+
+    day_set = set(day_keys)
+    counts_by_line: dict[str, Counter[str]] = {}
+    for r in rows:
+        lid = str(r["line_id"] or "")
+        if not lid:
+            continue
+        bucket = counts_by_line.setdefault(lid, Counter())
+        done_at = r["done_at"]
+        if done_at:
+            day = _local_day(str(done_at))
+            if day in day_set:
+                bucket[day] += 1
+
+    lines_out: dict[str, dict[str, object]] = {}
+    for lid in sorted(counts_by_line):
+        counts = [counts_by_line[lid].get(d, 0) for d in day_keys]
+        ordered = sorted(counts)
+        lines_out[lid] = {
+            "counts": counts,
+            "band": {
+                "median": _percentile(ordered, 0.50),
+                "p10": _percentile(ordered, 0.10),
+                "p90": _percentile(ordered, 0.90),
+            },
+        }
+    return {
+        "days": win_days,
+        "since": since,
+        "by": "line",
+        "dates": day_keys,
+        "lines": lines_out,
+    }
+
+
+def _cycle_stats(
+    day_keys: list[str],
+    per_day: dict[str, list[float]],
+) -> tuple[list[float | None], list[float | None], dict[str, float | None]]:
+    medians: list[float | None] = []
+    p90s: list[float | None] = []
+    all_medians: list[float] = []
+    for d in day_keys:
+        vals = sorted(per_day.get(d, ()))
+        if not vals:
+            medians.append(None)
+            p90s.append(None)
+        else:
+            med = _percentile(vals, 0.50)
+            p90 = _percentile(vals, 0.90)
+            medians.append(med)
+            p90s.append(p90)
+            all_medians.append(med)
+    ordered = sorted(all_medians)
+    band: dict[str, float | None] = (
+        {
+            "median": _percentile(ordered, 0.50),
+            "p10": _percentile(ordered, 0.10),
+            "p90": _percentile(ordered, 0.90),
+        }
+        if ordered
+        else {"median": None, "p10": None, "p90": None}
+    )
+    return medians, p90s, band
+
+
+def _query_cycle(
+    conn: sqlite3.Connection,
+    *,
+    days: float | None = None,
+    by: str | None = None,
+) -> dict[str, object]:
+    if by not in (None, "line"):
+        raise ValidationError(f"cannot group cycle by {by}; pick line")
+    win_days, day_keys, since = _day_window(days, default=14.0)
+    rows = conn.execute(
+        "WITH state_events AS ("
+        "  SELECT CASE "
+        "    WHEN e.subject LIKE 'task:T-%' THEN CAST(substr(e.subject, 8) AS INTEGER) "
+        "    WHEN e.subject LIKE 'task:%' THEN CAST(substr(e.subject, 6) AS INTEGER) "
+        "  END AS task_id, e.at, "
+        "  COALESCE(json_extract(e.data, '$.fields.state.new'), json_extract(e.data, '$.state')) AS new_state "
+        "  FROM events_log e "
+        "  WHERE e.kind IN ('task.created', 'task.changed') "
+        "    AND e.subject LIKE 'task:%' "
+        "    AND COALESCE(json_extract(e.data, '$.fields.state.new'), json_extract(e.data, '$.state')) IN ('ready', 'done')"
+        "), task_spans AS ("
+        "  SELECT se.task_id, "
+        "    MIN(CASE WHEN se.new_state = 'ready' THEN se.at END) AS ready_at, "
+        "    MIN(CASE WHEN se.new_state = 'done' THEN se.at END) AS done_at "
+        "  FROM state_events se "
+        "  GROUP BY se.task_id "
+        "  HAVING ready_at IS NOT NULL AND done_at IS NOT NULL AND done_at >= ?"
+        ") "
+        "SELECT COALESCE("
+        "  NULLIF(t.line, ''), "
+        "  (SELECT l2.id FROM lines l2 WHERE l2.repo = t.repo AND l2.kind = 'pipeline' AND l2.archived = 0 "
+        "   ORDER BY (l2.rank IS NULL), l2.rank, l2.id LIMIT 1), "
+        "  NULLIF(t.repo, ''), 'unassigned'"
+        ") AS line_id, ts.ready_at, ts.done_at "
+        "FROM task_spans ts JOIN tasks t ON t.id = ts.task_id "
+        "UNION ALL "
+        "SELECT l.id AS line_id, NULL AS ready_at, NULL AS done_at "
+        "FROM lines l WHERE l.archived = 0 "
+        "ORDER BY line_id, done_at",
+        (since,),
+    ).fetchall()
+
+    day_set = set(day_keys)
+    overall: dict[str, list[float]] = defaultdict(list)
+    by_line: dict[str, dict[str, list[float]]] = {}
+    for r in rows:
+        lid = str(r["line_id"] or "")
+        if lid:
+            by_line.setdefault(lid, defaultdict(list))
+        ready_at = r["ready_at"]
+        done_at = r["done_at"]
+        if not ready_at or not done_at:
+            continue
+        try:
+            hours = (util.parse_iso(str(done_at)) - util.parse_iso(str(ready_at))).total_seconds() / 3600.0
+        except ValueError:
+            continue
+        if hours < 0:
+            continue
+        day = _local_day(str(done_at))
+        if day not in day_set:
+            continue
+        overall[day].append(hours)
+        if lid:
+            by_line[lid][day].append(hours)
+
+    medians, p90s, band = _cycle_stats(day_keys, overall)
+    result: dict[str, object] = {
+        "days": win_days,
+        "since": since,
+        "by": by,
+        "unit": "hours",
+        "dates": day_keys,
+        "median": medians,
+        "p90": p90s,
+        "band": band,
+    }
+    if by == "line":
+        lines_out: dict[str, dict[str, object]] = {}
+        for lid in sorted(by_line):
+            lmed, lp90, lband = _cycle_stats(day_keys, by_line[lid])
+            lines_out[lid] = {"median": lmed, "p90": lp90, "band": lband}
+        result["lines"] = lines_out
+    return result
+
+
+def _query_faults(
+    conn: sqlite3.Connection,
+    *,
+    days: float | None = None,
+    by: str | None = None,
+) -> dict[str, object]:
+    if by not in (None, "line"):
+        raise ValidationError(f"cannot group faults by {by}; pick line")
+    win_days, day_keys, since = _day_window(days, default=14.0)
+    rows = conn.execute(
+        "WITH fault_steps AS ("
+        "  SELECT COALESCE("
+        "    NULLIF(r.line, ''), "
+        "    NULLIF(t.line, ''), "
+        "    (SELECT l2.id FROM lines l2 WHERE l2.repo = r.repo AND l2.kind = 'pipeline' AND l2.archived = 0 "
+        "     ORDER BY (l2.rank IS NULL), l2.rank, l2.id LIMIT 1), "
+        "    NULLIF(r.repo, ''), 'unassigned'"
+        "  ) AS line_id, COALESCE(NULLIF(s.ts, ''), s.queued_at) AS at_ts "
+        "  FROM steps s "
+        "  LEFT JOIN runs r ON r.id = s.run_id "
+        "  LEFT JOIN tasks t ON t.id = r.task_id "
+        "  WHERE COALESCE(NULLIF(s.status, ''), CASE WHEN s.ok = 1 THEN 'done' ELSE 'fault' END) = 'fault' "
+        "    AND COALESCE(NULLIF(s.ts, ''), s.queued_at) >= ?"
+        ") "
+        "SELECT l.id AS line_id, fs.at_ts "
+        "FROM lines l LEFT JOIN fault_steps fs ON fs.line_id = l.id "
+        "WHERE l.archived = 0 "
+        "UNION ALL "
+        "SELECT fs.line_id, fs.at_ts "
+        "FROM fault_steps fs "
+        "WHERE NOT EXISTS (SELECT 1 FROM lines l WHERE l.id = fs.line_id AND l.archived = 0) "
+        "ORDER BY line_id, at_ts",
+        (since,),
+    ).fetchall()
+
+    day_set = set(day_keys)
+    total_by_day: Counter[str] = Counter()
+    line_counts: dict[str, Counter[str]] = {}
+    for r in rows:
+        lid = str(r["line_id"] or "")
+        if lid:
+            line_counts.setdefault(lid, Counter())
+        at_ts = r["at_ts"]
+        if at_ts:
+            day = _local_day(str(at_ts))
+            if day in day_set:
+                total_by_day[day] += 1
+                if lid:
+                    line_counts[lid][day] += 1
+
+    counts = [total_by_day.get(d, 0) for d in day_keys]
+    result: dict[str, object] = {
+        "days": win_days,
+        "since": since,
+        "by": by,
+        "dates": day_keys,
+        "counts": counts,
+        "total": sum(counts),
+    }
+    if by == "line":
+        lines_out: dict[str, dict[str, object]] = {}
+        for lid in sorted(line_counts):
+            lcounts = [line_counts[lid].get(d, 0) for d in day_keys]
+            lines_out[lid] = {"counts": lcounts, "total": sum(lcounts)}
+        result["lines"] = lines_out
+    return result
+
+
+def _query_step_grid(
+    conn: sqlite3.Connection,
+    *,
+    adw_name: str,
+    days: float | None = None,
+) -> dict[str, object]:
+    from . import floor as floor_mod
+
+    win_days = 30.0 if days is None else float(days)
+    if not math.isfinite(win_days) or win_days < 0:
+        raise ValueError("days must be a finite nonnegative number")
+    adw_rows = conn.execute(
+        "SELECT DISTINCT adw FROM runs WHERE COALESCE(adw, '') != '' AND kind = 'pipeline' ORDER BY adw"
+    ).fetchall()
+    adws = [str(r["adw"]) for r in adw_rows]
+    chosen = adw_name or (adws[0] if adws else "feature")
+    if chosen and chosen not in adws:
+        adws = [chosen, *adws]
+    run_rows = conn.execute(
+        "SELECT id, status, started, adw FROM runs "
+        "WHERE kind = 'pipeline' AND COALESCE(dry_run, 0) = 0 "
+        "  AND (? = '' OR adw = ? OR (COALESCE(adw, '') = '' AND ? = 'feature')) "
+        "ORDER BY started DESC, id DESC LIMIT 12",
+        (chosen, chosen, chosen),
+    ).fetchall()
+    run_list = list(reversed([dict(r) for r in run_rows]))
+    rids = [str(r["id"]) for r in run_list]
+    step_rows: list[dict[str, object]] = []
+    if rids:
+        marks = ",".join("?" for _ in rids)
+        step_rows = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT id, run_id, step, node, try, status, ok FROM steps WHERE run_id IN ({marks}) ORDER BY id ASC",  # noqa: S608
+                tuple(rids),
+            ).fetchall()
+        ]
+    steps_order = floor_mod.adw_station_names(chosen)
+    seen_steps = set(steps_order)
+    for s in step_rows:
+        node = str(s.get("node") or s.get("step") or "").strip()
+        if node and node not in seen_steps:
+            seen_steps.add(node)
+            steps_order.append(node)
+    by_run: dict[str, dict[str, str]] = {}
+    for s in step_rows:
+        rid = str(s["run_id"])
+        node = str(s.get("node") or s.get("step") or "").strip()
+        if not node:
+            continue
+        raw_status = str(s.get("status") or "")
+        if not raw_status:
+            raw_status = "done" if s.get("ok") else "fault"
+        cell = "fault" if raw_status == "fault" else ("needs-you" if raw_status == "waiting" else "ok")
+        by_run.setdefault(rid, {})[node] = cell
+    runs_out: list[dict[str, object]] = []
+    for r in run_list:
+        rid = str(r["id"])
+        rmap = by_run.get(rid, {})
+        cells = {step_name: rmap.get(step_name, "skipped") for step_name in steps_order}
+        runs_out.append({
+            "run": rid,
+            "status": str(r.get("status") or ""),
+            "started": str(r.get("started") or ""),
+            "cells": cells,
+        })
+    return {
+        "days": win_days,
+        "adw": chosen,
+        "adws": adws,
+        "steps": steps_order,
+        "runs": runs_out,
+    }
+
+
+def insights_screen(conn: sqlite3.Connection, *, days: float | None = 30.0) -> dict[str, object]:
+    cfg = config.load_or_problem()[0]
+    now_dt = util.now()
+    win_days, day_keys, _ = _day_window(days, default=30.0)
+    limits = attention._resolve_thresholds(cfg)
+    standing_limit = int(limits.get("standingLimit", 10))
+    standing_aim = int(limits.get("standingAim", 5))
+    budget_per_day = max(1, standing_aim + 1)
+
+    local_today = datetime.now().astimezone().date()
+    month_start_local = local_today.replace(day=1)
+    month_since = util.iso(datetime.combine(month_start_local, time.min).astimezone().astimezone(UTC))
+    if _has_money_contract(conn):
+        cost_expr = "COALESCE(cost_nusd, 0)"
+    elif _has_money_expand(conn):
+        cost_expr = "COALESCE(cost_nusd, CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER))"
+    else:
+        cost_expr = "CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER)"
+    mtd_nusd = int(
+        conn.execute(
+            f"SELECT COALESCE(SUM({cost_expr}), 0) FROM steps WHERE ts >= ?",  # noqa: S608
+            (month_since,),
+        ).fetchone()[0]
+    )
+    daily_budget = float(cfg.daily_budget_usd) if cfg.daily_budget_usd else 120.0
+    month_budget = round(daily_budget * 30.0, 2) if cfg.daily_budget_usd else 2400.0
+
+    raised_counts: Counter[str] = Counter()
+    standing_counts = dict.fromkeys(day_keys, 0)
+    if inbox_store.available(conn):
+        inbox_rows = conn.execute("SELECT raised, resolved, state FROM inbox").fetchall()
+        day_set = set(day_keys)
+        for row in inbox_rows:
+            rday = _local_day(str(row["raised"] or ""))
+            if not rday:
+                continue
+            if rday in day_set:
+                raised_counts[rday] += 1
+            res_day = _local_day(str(row["resolved"] or "")) if row["resolved"] else ""
+            for d in day_keys:
+                if rday <= d and (not res_day or res_day > d):
+                    standing_counts[d] += 1
+
+    raised_per_day = [raised_counts.get(d, 0) for d in day_keys]
+    standing_end_of_day = [standing_counts.get(d, 0) for d in day_keys]
+
+    _, _, since_14d = _day_window(14.0, default=14.0)
+    intake_n = int(conn.execute("SELECT COUNT(*) FROM tasks WHERE created >= ?", (since_14d,)).fetchone()[0])
+    task_n = int(
+        conn.execute("SELECT COUNT(*) FROM tasks WHERE created >= ? AND state != 'intake'", (since_14d,)).fetchone()[0]
+    )
+    run_n = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM runs WHERE kind = 'pipeline' AND COALESCE(dry_run, 0) = 0 AND started >= ?",
+            (since_14d,),
+        ).fetchone()[0]
+    )
+    pr_n = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM runs WHERE kind = 'pipeline' AND COALESCE(dry_run, 0) = 0 "
+            "AND started >= ? AND status IN ('pr', 'merged', 'done')",
+            (since_14d,),
+        ).fetchone()[0]
+    )
+    merged_n = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM runs WHERE kind = 'pipeline' AND COALESCE(dry_run, 0) = 0 "
+            "AND started >= ? AND status IN ('merged', 'done')",
+            (since_14d,),
+        ).fetchone()[0]
+    )
+
+    adw_rows = conn.execute(
+        "SELECT DISTINCT adw FROM runs WHERE COALESCE(adw, '') != '' AND kind = 'pipeline' ORDER BY adw"
+    ).fetchall()
+    adws = [str(r["adw"]) for r in adw_rows]
+    default_adw = adws[0] if adws else "feature"
+    if default_adw not in adws:
+        adws = [default_adw, *adws]
+
+    return {
+        "now": util.iso(now_dt),
+        "days": win_days,
+        "dates": day_keys,
+        "handledWithoutYouPct": attention.handled_without_you_pct(conn, now=now_dt),
+        "monthToDateNusd": mtd_nusd,
+        "monthToDateUsd": round(mtd_nusd / 1_000_000_000, 2),
+        "budgetDailyUsd": round(daily_budget, 2),
+        "budgetMonthUsd": round(month_budget, 2),
+        "needsYou": {
+            "budgetPerDay": budget_per_day,
+            "standingLimit": standing_limit,
+            "standingAim": standing_aim,
+            "raisedToday": raised_per_day[-1] if raised_per_day else 0,
+            "standingToday": standing_end_of_day[-1] if standing_end_of_day else 0,
+            "dates": day_keys,
+            "raisedPerDay": raised_per_day,
+            "standingEndOfDay": standing_end_of_day,
+        },
+        "flow": [
+            {"stage": "intake", "count": intake_n},
+            {"stage": "task", "count": task_n},
+            {"stage": "run", "count": run_n},
+            {"stage": "PR", "count": pr_n},
+            {"stage": "merged", "count": merged_n},
+        ],
+        "adws": adws,
+        "defaultAdw": default_adw,
+    }
+
+
 def query(
     chart: str,
     *,
@@ -852,6 +1367,7 @@ def query(
     price_version: str | None = None,
     run_id: str | None = None,
     step: str | None = None,
+    adw: str | None = None,
     since_override: str | None = None,
     conn: sqlite3.Connection | None = None,
 ) -> tuple[dict[str, object], str]:
@@ -867,6 +1383,7 @@ def query(
                 price_version=price_version,
                 run_id=run_id,
                 step=step,
+                adw=adw,
                 since_override=since_override,
                 conn=read_conn,
             )
@@ -882,18 +1399,39 @@ def query(
             step=step,
         )
     elif chart == "shipped":
-        series = _query_shipped(conn, days=days, since_override=since_override)
+        if by is None:
+            series = _query_shipped(conn, days=days, since_override=since_override)
+        elif by == "line":
+            series = shipped_by_line(conn, days=days)
+        else:
+            raise ValidationError(f"cannot group shipped by {by}; pick line")
+    elif chart == "cycle":
+        series = _query_cycle(conn, days=days, by=by)
+    elif chart == "faults":
+        series = _query_faults(conn, days=days, by=by)
+    elif chart == "grid":
+        if by is not None:
+            raise ValidationError(f"cannot group grid by {by}")
+        series = _query_step_grid(conn, adw_name=adw, days=days) if adw is not None else _query_grid(conn, days=days)
     elif chart == "flow":
+        if by is not None:
+            raise ValidationError(f"cannot group flow by {by}")
         series = _query_flow(conn, days=days)
     elif chart == "needs-you":
+        if by is not None:
+            raise ValidationError(f"cannot group needs-you by {by}")
         series = _query_needs_you(conn, days=days, since_override=since_override)
-    elif chart == "grid":
-        series = _query_grid(conn, days=days)
     elif chart == "burnup":
+        if by is not None:
+            raise ValidationError(f"cannot group burnup by {by}")
         series = _query_burnup(conn, days=days)
     elif chart == "evals":
+        if by is not None:
+            raise ValidationError(f"cannot group evals by {by}")
         series = _query_evals(conn, days=days, since_override=since_override)
     else:
+        if by is not None:
+            raise ValidationError(f"cannot group jev by {by}")
         series = _query_jev(conn, days=days)
 
     derived_seq, stale = _coverage_state(conn, chart, min_seq=min_seq)
@@ -903,7 +1441,9 @@ def query(
         "derived_seq": derived_seq,
         "stale": stale,
     }
-    validator = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    stable_series = {k: v for k, v in series.items() if k != "since"}
+    stable_payload = {**payload, "series": stable_series}
+    validator = "stable:" + hashlib.sha256(
+        json.dumps(stable_payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     ).hexdigest()
     return payload, validator
