@@ -8,7 +8,7 @@ const recoveryDelay = 60000;
 const leaseDuration = 40000;
 const kinds = new Set(["run.started", "run.changed", "run.ended", "step.started", "step.ended",
   "turn.appended", "principal.changed", "task.created", "task.changed",
-  "project.changed", "line.changed", "view.changed", "ref.changed",
+  "project.changed", "line.changed", "view.changed", "ref.changed", "credential.changed",
   "inbox.raised", "inbox.resolved", "inbox.snoozed", "inbox.shelved", "inbox.woken", "inbox.changed"]);
 
 function taskSubjectMatches(subject, id) {

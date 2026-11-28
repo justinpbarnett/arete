@@ -24,10 +24,15 @@ export function onInboxEvent(listener) {
 function notifyInbox(event) {
   for (const listener of inboxListeners) listener(event);
 }
-const eventListeners = new Set();
+const liveListeners = new Set();
 export function onLiveEvent(listener) {
-  eventListeners.add(listener);
-  return () => eventListeners.delete(listener);
+  liveListeners.add(listener);
+  return () => liveListeners.delete(listener);
+}
+function notifyLive(event) {
+  for (const listener of liveListeners) {
+    try { listener(event); } catch { continue; }
+  }
 }
 let active;
 let feed;
@@ -558,7 +563,7 @@ function update(event) {
     publishRuns();
     invalidate(run, all(run));
     notifyInbox(event);
-    for (const listener of eventListeners) listener(event);
+    notifyLive(event);
   } else if (event.kind === "transport") {
     transport = event.transport;
   } else if (event.kind === "serve.beat") {
@@ -567,17 +572,18 @@ function update(event) {
       snapshot.value = snapshotOf();
     }
     if (rs.detail?.run.status === "running") invalidate(run, ["transcript"]);
-  } else if (event.kind.startsWith("inbox.")) {
-    notifyInbox(event);
-    for (const listener of eventListeners) listener(event);
+  } else if (event.kind === "credential.changed" || event.kind.startsWith("inbox.")) {
+    invalidate(run, run.screen === "settings" ? ["shell", "health"] : ["shell"]);
+    if (event.kind.startsWith("inbox.")) notifyInbox(event);
+    notifyLive(event);
   } else if (event.kind.startsWith("run.") || event.kind.startsWith("step.")
       || run.screen === "board" && (event.kind.startsWith("task.") || event.kind === "principal.changed")) {
     run.duringRead?.push(event);
     batch(() => { applyEvent(run, event, !run.readingBoard); publishRuns(); });
-    for (const listener of eventListeners) listener(event);
+    notifyLive(event);
   } else if (event.kind.startsWith("task.") || event.kind.startsWith("inbox.")
       || ["project.changed", "line.changed", "view.changed", "ref.changed", "principal.changed"].includes(event.kind)) {
-    for (const listener of eventListeners) listener(event);
+    notifyLive(event);
   } else if (event.kind === "turn.appended" && event.data?.run === run.id) invalidate(run, ["transcript"]);
 }
 
