@@ -7,7 +7,8 @@ import { List } from "./ui-list.js";
 import { Fault, Gate } from "./ui-states.js";
 import { InboxFocus, InboxQueue, RunQuestions, selectedInbox } from "./ui-inbox.js";
 import { TriageAndon, TriageFocus, TriageQueue, TriageSubtitle, triageAndonCount } from "./ui-triage.js";
-import { FloorFocus, FloorQueue, TaskFocus, TaskQueue } from "./ui-work.js";
+import { FloorFocus, FloorQueue } from "./ui-work.js";
+import { TaskFocus as TaskScreenFocus, TaskQueue as TaskScreenQueue } from "./ui-task.js";
 import { BoardFocus, BoardHead, BoardQueue } from "./ui-board.js";
 import { SidebarGroups, activateMyWork, allBoardState, isHumanOwner, isMyWorkSelected, isOpenTask } from "./ui-board-projects.js";
 import { SettingsFocus, SettingsQueue } from "./ui-settings.js";
@@ -113,8 +114,8 @@ function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
       html`<${InboxFocus} snapshot=${snapshot} route=${route} retry=${retry} />`];
     case "board": return [html`<${BoardQueue} route=${route} now=${now} retry=${retry} />`,
       html`<${BoardFocus} route=${route} now=${now} />`];
-    case "task": return [html`<${TaskQueue} resource=${resources.tasks} route=${route} retry=${retry} recovering=${snapshot.live?.recovering_tasks} />`,
-      html`<${TaskFocus} resource=${resources.task} route=${route} retry=${retry} recovering=${snapshot.live?.recovering_tasks} />`];
+    case "task": return [html`<${TaskScreenQueue} route=${route} now=${now} retry=${retry} />`,
+      html`<${TaskScreenFocus} route=${route} now=${now} retry=${retry} />`];
     case "run": return [runQueueBody({ view: runs, route, retry }), html`
       ${runs.detail?.run?.status === "needs-info" ? html`<${RunQuestions} resource=${snapshot.questions} run=${runs.id} retry=${retry} />` : null}
       <${RunFocus} key=${runs.id} view=${runs} now=${now} retry=${retry} />`];
@@ -145,7 +146,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
     <${Sidebar} route=${route} snapshot=${snapshot} now=${now} />
     <main class="main">
       <${TopBar} route=${route} snapshot=${snapshot} now=${now} runs=${runs} page=${page} />
-      <header class="page-head">
+      ${route.screen === "task" ? null : html`<header class="page-head">
         ${route.screen === "prompts" ? html`<${PromptCrumbs} route=${route} view=${prompts} />` : null}
         ${route.screen === "board"
           ? html`<div class="head-row"><${BoardHead} route=${route} /><div class="head-tools"><factory-switch></factory-switch>
@@ -161,7 +162,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
             </div></div>
             <p class="subtitle">${page.subtitle}</p>`}
         ${counts ? html`<p class="subtitle">${counts.total} open · ${counts.needsYou} need you · ${counts.high} high · ${counts.med} med</p>` : null}
-      </header>
+      </header>`}
       ${clientNotice.value ? html`<p class="ui-state" role="status">${clientNotice.value}</p>` : null}
       ${staleWrite.value ? html`<p class="ui-state" data-state="stale" role="status">${staleWrite.value}</p>` : null}
       <div class=${`pane-grid${focus ? "" : " single"}`}>

@@ -235,6 +235,8 @@ function open() {
 }
 
 function up() {
+  const ctx = actionContext();
+  if (ctx?.up) { ctx.up(); return; }
   const list = focusedList();
   const scope = (list && cursorRow(list)) ?? paneElements(pane.value)[0];
   const marked = scope?.closest("[data-up]") ?? document.querySelector("[data-up]");
