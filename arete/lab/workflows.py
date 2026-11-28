@@ -216,7 +216,9 @@ def execute(cfg, run, layer, wt, task):
             "api_seconds", "turns", "error") if row.get(key) is not None})
         name = "executor-" + row["step"]
         record.step(run.id, name, value, row.get("seconds", 0), effort=row.get("effort", ""), try_no=row["try"])
-        record.label_step(run.id, name, row["try"], atom=row.get("atom", ""))
+        from ..store import runs as run_store
+
+        run_store.label_step(run.id, name, row["try"], atom=row.get("atom", ""))
         imported.append(row)
     dest = paths.record_dir(run.id)
     dest.mkdir(parents=True, exist_ok=True)

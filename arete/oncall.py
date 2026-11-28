@@ -115,7 +115,7 @@ class Event:
 
 def commit_scan(incident_rows: list[Sighting], cursor_rows: list[tuple[str, str, bool, str]],
                 aliases=(), marks=None) -> list[bool]:
-    with foundation.db() as c:
+    with foundation.tx() as c:
         for fingerprint, incident_id, note in aliases:
             incident_store.write_alias(c, fingerprint, incident_id, note)
         opened = []
@@ -236,10 +236,12 @@ def silent(rows: list[dict]) -> bool:
 
 
 def process_gone(row: dict) -> bool:
-    return not util.lock_is_held(row["lock"]) if row.get("lock") else not util.pid_alive(row.get("pid"))
+    from . import leases
+
+    return not leases.is_live(row)
 
 
-def cursor_value(name: str, connect=foundation.db):
+def cursor_value(name: str, connect=foundation.reader):
     row = source_store.cursor(name, connect)
     return row, (json.loads(row["value"]) if row and row["value"] else None)
 

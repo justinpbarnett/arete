@@ -21,7 +21,18 @@ COOKIE = "__Host-arete_session"
 PAIRING_START_ROUTE = "/api/v1/auth/pairings"
 PAIRING_CLAIM_ROUTE = "/api/v1/auth/pairings/claim"
 TLS_OPERATIONS = {"token.issue", "token.rotate", "pairing.claim", "secret.set", "webhook.rotate"}
-WORKER_ONLY_OPERATIONS = {"lease.claim", "lease.heartbeat", "lease.release"}
+WORKER_ONLY_OPERATIONS = {
+    "lease.claim",
+    "lease.heartbeat",
+    "lease.release",
+    "run.append",
+    "step.report",
+    "run.note",
+    "run.settle",
+    "run.ask_token",
+    "queue.claim",
+    "outbox.post",
+}
 PRESENCE = {"token.issue", "token.rotate", "secret.set", "secret.remove", "webhook.rotate", "push.subscribe"}
 WRITES = ("POST", "PATCH", "PUT", "DELETE")
 SCOPE = re.compile(r"read|[a-z_]+:(?:read|write)|inbox:(?:raise|resolve)|config:(?:draft|activate)|run:start")

@@ -47,7 +47,6 @@ from . import (
     pipeline,
     scrub,
     principals,
-    record,
     refusals,
     research,
     run_lines,
@@ -78,7 +77,7 @@ CODE_MARK = b'<meta name="arete-code" content="">'
 THEME_MARK = b'<meta name="theme-color" content="">'
 STEERING = ("dismiss", "retry", "cancel")
 EVENT_STREAM_PATHS = ("/api/events", "/api/v1/events")
-EVENTS_PATH = re.compile(r"/api/runs/([^/]+)/events")
+EVENTS_PATH = re.compile(r"/api(?:/v1)?/runs/([^/]+)/events")
 RUN_RESOURCE_PATH = re.compile(r"/api/(?:v1/)?runs/([^/]+)(?:/.*)?")
 RUN_READ_ALIAS_PATH = re.compile(r"/api/(?:log|feed)/([^/]+)")
 SESSION_RUN_PATH = re.compile(r"/api/sessions/([^/]+)/(?:send|stop)")
@@ -249,7 +248,11 @@ def canonical_path(path: str) -> bool:
 def canonical_methods(path: str) -> tuple[str, ...]:
     if path == mcp_protocol.PATH:
         return ("GET", "POST")
-    if path in ("/api/v1/events", "/api/v1/principals") or re.fullmatch(r"/api/v1/principals/[^/]+", path):
+    if (
+        path in ("/api/v1/events", "/api/v1/principals")
+        or re.fullmatch(r"/api/v1/principals/[^/]+", path)
+        or (canonical_path(path) and EVENTS_PATH.fullmatch(path))
+    ):
         return ("GET",)
     return tuple(method for method in ("GET", *credential_http.WRITES) if contract.match(method, path))
 
@@ -1059,16 +1062,16 @@ def event_line(line: dict) -> bytes:
 
 
 def run_ended(run_id: str) -> Callable[[], bool]:
+    from . import leases
+
     quiet_since = None
 
     def ended() -> bool:
         nonlocal quiet_since
         row = run_store.run_get(run_id, connect=foundation.reader) or {}
-        if row.get("status") == "running":
-            with record.dead(row) as run_is_dead:
-                if not run_is_dead:
-                    quiet_since = None
-                    return False
+        if row.get("status") == "running" and leases.is_live(row):
+            quiet_since = None
+            return False
         quiet_since = quiet_since or time.monotonic()
         return time.monotonic() - quiet_since >= END_GRACE_SECONDS
 

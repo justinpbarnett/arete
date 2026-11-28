@@ -213,6 +213,28 @@ def claim_worker_comments(repo: str, ticket: str, run_id: str) -> list[dict]:
     """Atomically claim queued/steered worker comments for a single-ticket run."""
     if not installed():
         return []
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        with reader() as c:
+            if not installed(c):
+                return []
+            rows = c.execute(
+                "SELECT 1 FROM ticket_comments WHERE repo = ? AND ticket = ? "
+                "AND authorized = 1 AND route = 'worker' "
+                "AND (status IN ('queued', 'steered') OR (status = 'taken' AND run_id = ?)) LIMIT 1",
+                (repo, str(ticket), run_id),
+            ).fetchone()
+        if not rows:
+            return []
+        adopted.note(feedback_op={"op": "claim_worker", "repo": repo, "ticket": str(ticket), "run_id": run_id})
+        with reader() as c:
+            claimed = c.execute(
+                "SELECT * FROM ticket_comments WHERE repo = ? AND ticket = ? "
+                "AND route = 'worker' AND status = 'taken' AND run_id = ? ORDER BY created, rowid",
+                (repo, str(ticket), run_id),
+            ).fetchall()
+            return [_decode(r) for r in claimed]
     with tx() as c:
         if not installed(c):
             return []
@@ -243,6 +265,20 @@ def claim_worker_comments(repo: str, ticket: str, run_id: str) -> list[dict]:
 def settle_worker_comments(run_id: str, status: str = "applied") -> int:
     if not installed():
         return 0
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        with reader() as c:
+            if not installed(c):
+                return 0
+            count = c.execute(
+                "SELECT COUNT(*) FROM ticket_comments WHERE run_id = ? AND route = 'worker' AND status IN ('taken', 'steered')",
+                (run_id,),
+            ).fetchone()[0]
+        if not count:
+            return 0
+        adopted.note(feedback_op={"op": "settle_worker", "run_id": run_id, "status": status})
+        return int(count)
     with tx() as c:
         if not installed(c):
             return 0
@@ -256,6 +292,20 @@ def release_worker_comments(run_id: str) -> int:
     """Return unapplied worker comments back to queued if a run fails or is interrupted."""
     if not installed():
         return 0
+    from .. import worker_lease
+
+    if (adopted := worker_lease.current()) is not None:
+        with reader() as c:
+            if not installed(c):
+                return 0
+            count = c.execute(
+                "SELECT COUNT(*) FROM ticket_comments WHERE run_id = ? AND route = 'worker' AND status = 'taken'",
+                (run_id,),
+            ).fetchone()[0]
+        if not count:
+            return 0
+        adopted.note(feedback_op={"op": "release_worker", "run_id": run_id})
+        return int(count)
     with tx() as c:
         if not installed(c):
             return 0

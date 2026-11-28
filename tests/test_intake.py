@@ -202,7 +202,8 @@ kill_child = subprocess.run(
             f"sys.path.insert(0, {str(Path(sources.__file__).resolve().parent.parent)!r})",
             "from unittest import mock",
             "from arete import config, sources",
-            "from arete.store import loops as ls",
+            "from arete.store import db, loops as ls",
+            "db.mark_writer(True)",
             "cfg = config.load()",
             "src = next(s for s in sources.load_all(cfg) if s.id == 'app-log')",
             "def boom(*a, **kw): os.kill(os.getpid(), signal.SIGKILL)",
@@ -234,6 +235,7 @@ commit_kill = subprocess.run(
         (
             f"import os, signal, sys; sys.path.insert(0, {str(Path(sources.__file__).resolve().parent.parent)!r}); "
             "from arete import config, sources; "
+            "from arete.store import db; db.mark_writer(True); "
             "cfg = config.load(); src = next(s for s in sources.load_all(cfg) if s.id == 'app-log'); "
             "sources.poll(src, cfg); os.kill(os.getpid(), signal.SIGKILL)"
         ),

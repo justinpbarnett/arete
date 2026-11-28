@@ -955,7 +955,7 @@ def file_rule(proposal_id: int | str) -> str:
     db.require_workspace_contract()
     with util.lock(RULE_LOCK, wait=True):
         if not drafts.available():
-            with db.db() as c:
+            with db.tx() as c:
                 row = c.execute("SELECT * FROM proposals WHERE id = ?", (int(proposal_id),)).fetchone()
                 if not row or row["status"] not in ("approve", "filing"):
                     raise LookupError(f"#{proposal_id} is not a rule waiting for approval")
@@ -966,10 +966,10 @@ def file_rule(proposal_id: int | str) -> str:
             try:
                 base = push_rule(cfg, repo, p)
             except Exception:
-                with db.db() as c:
+                with db.tx() as c:
                     c.execute("UPDATE proposals SET status = 'approve' WHERE id = ?", (int(proposal_id),))
                 raise
-            with db.db() as c:
+            with db.tx() as c:
                 c.execute("UPDATE proposals SET status = 'merged' WHERE id = ?", (int(proposal_id),))
             return catch_up(repo, base)
         row = drafts.get(proposal_id)

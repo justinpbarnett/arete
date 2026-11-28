@@ -562,6 +562,7 @@ from arete import outbox, util
 from arete.store import db, outbox as outbox_store
 from tests.test_outbox import FakeGitHubLedger
 
+db.mark_writer(True)
 ledger = FakeGitHubLedger(Path({str(ledger_file)!r}))
 child_start = util.now() + timedelta(seconds=2)
 with mock.patch.object(util, "sh", side_effect=ledger.handle):
@@ -599,6 +600,7 @@ from arete import outbox, util
 from arete.store import db
 from tests.test_outbox import FakeGitHubLedger
 
+db.mark_writer(True)
 with db.tx() as c:
     ob_id = outbox.draft(c, target="github", kind="comment", object="github:o/r#8",
                          body="Hello before kill", drafted_by="hand", slot="kill-before")
@@ -620,6 +622,7 @@ from arete import outbox, util
 from arete.store import db
 from tests.test_outbox import FakeGitHubLedger
 
+db.mark_writer(True)
 ledger = FakeGitHubLedger(Path({str(ledger_file_2)!r}))
 child_start = util.now() + timedelta(seconds=2)
 with mock.patch.object(util, "sh", side_effect=ledger.handle):

@@ -2252,6 +2252,9 @@ from arete.store import orchestration as ledger, runs as run_store, tasks as tas
     @staticmethod
     def run_ticket(root, source, case):
         from arete import environment_gaps
+        from arete.store import db as _db
+
+        _db.mark_writer(True)
 
         wt = root / "ticket"
         repo = config.Repo("fixture", source, parts=[config.Part("", "fixture/repo")])
@@ -7273,6 +7276,7 @@ class AutomergeLeaseTests(MovedBasePublicationFixture, unittest.TestCase):
         self.enterContext(mock.patch.object(slots.chats_store, "chat_sessions", return_value=[]))
         self.enterContext(mock.patch.object(slots.zte_store, "activation_pending", return_value=False))
         self.enterContext(mock.patch.object(slots, "live_max_parallel", return_value=2))
+        self.enterContext(mock.patch("arete.leases.is_live", return_value=True))
         self.sleep = mock.Mock(side_effect=AssertionError("unexpected wait for a run slot"))
         self.enterContext(mock.patch.object(slots, "time", SimpleNamespace(sleep=self.sleep)))
 
@@ -8983,8 +8987,10 @@ class ServeDeploymentFixture(unittest.TestCase):
         self.repo = config.Repo("arete", self.checkout, github="fixture/arete", layer=layer)
         self.cfg = config.Config(repos=[self.repo])
         self.enterContext(mock.patch.multiple(paths, PACKAGE_DIR=self.checkout / "arete", STATE_DIR=self.state,
-                                             LOCKS_DIR=self.state / "locks", RUNS_DIR=self.state / "runs",
-                                             LOG_DIR=root / "logs", WORKTREES_DIR=root / "worktrees"))
+                                             DB_FILE=self.state / "arete.db", LOCKS_DIR=self.state / "locks",
+                                             RUNS_DIR=self.state / "runs", LOG_DIR=root / "logs",
+                                             WORKTREES_DIR=root / "worktrees"))
+        support.seed_db(self.state)
         self.server = object.__new__(serve.Server)
         self.server.checkout_update = threading.Lock()
         self.server.deploy_refusals = set()
@@ -10640,6 +10646,7 @@ class ServeTicketCountsTests(unittest.TestCase):
               mock.patch.object(serve.codebase, "checkout_head", return_value="fixture"),
               mock.patch.object(serve.run_store, "runs_marked_running", return_value=rows) as running,
               mock.patch.object(util, "lock_is_held", return_value=True),
+              mock.patch("arete.leases.is_live", return_value=True),
               mock.patch.object(util, "write_json") as write):
             server.beat()
             running.assert_called_once_with()
@@ -11774,7 +11781,7 @@ class NamedClassCheckTests(unittest.TestCase):
         self.enterContext(mock.patch.object(pipeline.vault, "values", return_value=set()))
         self.enterContext(mock.patch.object(runner.run_store, "step_tries", return_value=0))
         self.enterContext(mock.patch.object(runner.devices_store, "clear_holds"))
-        self.enterContext(mock.patch.multiple(record, steps=mock.DEFAULT, label_step=mock.DEFAULT))
+        self.enterContext(mock.patch.object(record, "steps"))
         self.enterContext(mock.patch.object(runner.environment, "stored", return_value={}))
         self.enterContext(mock.patch.object(runner.jev, "ready", return_value=False))
         self.enterContext(mock.patch.object(runner, "pick", return_value=(picked, [])))

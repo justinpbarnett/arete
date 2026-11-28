@@ -1044,18 +1044,32 @@ class LocalTracker:
             raise TaskError(f"no task {tid}")
 
     def label(self, tid: str, add=(), remove=(), *, run_id: str = "") -> str:
+        from . import worker_lease
+
         if tasks_store.task_get(tid) is None:
             return f"no task {tid}"
+        adopted = worker_lease.current()
         if add:
             if add[0] not in config.ALL_TASK_STATES:
                 return f"'{add[0]}' is not a task state; use {', '.join(config.TASK_STATES)}"
             state, fault = config.canonical_task_state(add[0])
-            tasks_store.task_set_state(tid, state, fault)
+            if adopted is not None:
+                adopted.note(task_state={"task_id": tid, "state": state, "fault": fault})
+            else:
+                tasks_store.task_set_state(tid, state, fault)
         elif remove:
-            tasks_store.task_set_state(tid, "ready", 0, from_states=tuple(remove))
+            if adopted is not None:
+                adopted.note(task_state={"task_id": tid, "state": "ready", "fault": 0, "from_states": list(remove)})
+            else:
+                tasks_store.task_set_state(tid, "ready", 0, from_states=tuple(remove))
         return ""
 
     def comment(self, tid: str, body: str, *, run_id: str = "") -> str:
+        from . import worker_lease
+
+        if (adopted := worker_lease.current()) is not None:
+            adopted.note(task_comment={"task_id": tid, "author": "arete", "body": body})
+            return ""
         return "" if tasks_store.task_comment(tid, "arete", body) else f"no task {tid}"
 
     def move(self, tid: str, state: str) -> str:

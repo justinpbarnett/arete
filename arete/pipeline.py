@@ -368,8 +368,6 @@ class AgentRun:
                 return grant
 
             kw["on_launch"] = announce
-        if s and s.ab_name:
-            record.hold_ab(self.id, s.step, s.ab_name, s.ab_side, json.loads(s.ab_arm or "{}"))
         attempt_no = self.step_calls[step] = max(run_store.step_tries(self.id, step), self.step_calls.get(step, 0)) + 1
         kw["try_no"] = attempt_no
         self.log(f"{step}: starting")
@@ -421,25 +419,21 @@ class AgentRun:
     def through_drops(self, step: str, text: str, cwd: Path, kw: dict, lined: bool, s: steps.Settings | None,
                       attempt_no: int) -> Result:
         kw.setdefault("add_dirs", self.add_dirs)
-        try:
-            with run_lines.beating(self.id, step) if lined else nullcontext():
-                res = runner.run(text, cwd, trace=(self.id, step), **kw)
-                if res.connection_failed:
-                    self.log(f"{step}: lost the connection after {util.count(res.turns, 'turn')}, waiting for the network")
-                    if self.wait_for_network():
-                        self.log(f"{step}: the network is back, the dropped attempt cost {runner.cost_note(res)}")
-                        res = self.again(step, text, cwd, kw, res, CONTINUE_AFTER_DROP)
-                for n, wait in enumerate(BUSY_WAITS, 2):
-                    if not provider_busy(res) or self.time_for(wait) < wait:
-                        break
-                    self.log(f"{step}: {res.error.strip().splitlines()[0][:200]}; "
-                             f"try {n} of {len(BUSY_WAITS) + 1} in {wait}s")
-                    time.sleep(wait)
-                    res = self.again(step, text, cwd, kw, res, CONTINUE_AFTER_BUSY)
-            return res
-        finally:
-            if s:
-                record.label_step(self.id, step, attempt_no, atom=s.step, ab=s.ab_name, ab_side=s.ab_side)
+        with run_lines.beating(self.id, step) if lined else nullcontext():
+            res = runner.run(text, cwd, trace=(self.id, step), **kw)
+            if res.connection_failed:
+                self.log(f"{step}: lost the connection after {util.count(res.turns, 'turn')}, waiting for the network")
+                if self.wait_for_network():
+                    self.log(f"{step}: the network is back, the dropped attempt cost {runner.cost_note(res)}")
+                    res = self.again(step, text, cwd, kw, res, CONTINUE_AFTER_DROP)
+            for n, wait in enumerate(BUSY_WAITS, 2):
+                if not provider_busy(res) or self.time_for(wait) < wait:
+                    break
+                self.log(f"{step}: {res.error.strip().splitlines()[0][:200]}; "
+                         f"try {n} of {len(BUSY_WAITS) + 1} in {wait}s")
+                time.sleep(wait)
+                res = self.again(step, text, cwd, kw, res, CONTINUE_AFTER_BUSY)
+        return res
 
     def again(self, step: str, text: str, cwd: Path, kw: dict, failed: Result, carry_on: str) -> Result:
         if failed.session.id and failed.turns > 1 and kw.get("persist", True):
@@ -687,11 +681,10 @@ class Run(AgentRun):
         if due and res.ok:
             asks_store.asks_taken([a["id"] for a in due], self.id)
             self.answers_due = [a for a in self.answers_due if a not in due]
-        while res.record and (sent := owner_asks.found(record.events(paths.record_dir(self.id) / res.record))):
+        if open_asks := [a for a in asks_store.asks_of(self.id, "open") if a.get("step") == step or a.get("call") == step]:
             kept = res.session if kw.get("persist", True) else NO_SESSION
-            self.owner_ask(step, sent, kept)
-            res = super().agent(step, owner_asks.settled_message(sent), cwd, role, ask_owner=True,
-                                **{**kw, "resume": kept, "resume_only": True})
+            sent = [{"questions": a["questions"], "why": a.get("why") or "", "tried": a.get("tried") or ""} for a in open_asks]
+            raise owner_asks.Asked(sent, [a["id"] for a in open_asks], factory.inside(self.id).step, step, kept)
         return res
 
     def due_for(self, call: str) -> list[dict]:
@@ -818,6 +811,15 @@ class Run(AgentRun):
                 tnum = None
         if tnum is None:
             return
+        from . import worker_lease
+
+        if (adopted := worker_lease.current()) is not None and adopted.run_id == self.id:
+            if leaving:
+                adopted.note(task_state={"task_id": tnum, "state": "ready", "fault": 0, "from_states": [status]})
+            else:
+                canon, fault = sync_mod.map_legacy_state(status)
+                adopted.note(task_state={"task_id": tnum, "state": canon, "fault": fault})
+            return
         if leaving:
             task_store.task_set_state(tnum, "ready", 0, from_states=(status,))
         else:
@@ -829,7 +831,7 @@ class Run(AgentRun):
             return
         others = [s for s in self.tracker.states if s != status]
         if isinstance(self.tracker, tracker.GitHubTracker):
-            from . import outbox
+            from . import outbox, worker_lease
             from .store import db as foundation
             from .store import outbox as outbox_store
 
@@ -839,31 +841,50 @@ class Run(AgentRun):
                 "remove": [self.tracker.label_name(s) for s in others],
                 "family": "state",
             })
-            with foundation.tx() as c:
-                n = outbox_store.run_kind_count(c, self.id, "label") + 1
-                item_id = outbox.draft(
-                    c,
+            if (adopted := worker_lease.current()) is not None and adopted.run_id == self.id:
+                res = adopted.post_outbox(
                     target="github",
                     kind="label",
                     object=obj,
                     body=payload,
                     drafted_by=f"run:{self.id}",
-                    slot=outbox.agent_slot(self.id, "", "label", obj, f"state:{n}"),
-                    run_id=self.id,
+                    slot_prefix="state",
                     task_id=f"{self.repo.name}#{int(self.tid)}",
                     summary=f"label {self.tracker.repo.github}#{int(self.tid)} {self.tracker.label_name(status)}",
                 )
+                item_id = (res.get("item") or {}).get("id", "")
                 self._mirror_task_state(status)
+            else:
+                with foundation.tx() as c:
+                    n = outbox_store.run_kind_count(c, self.id, "label") + 1
+                    item_id = outbox.draft(
+                        c,
+                        target="github",
+                        kind="label",
+                        object=obj,
+                        body=payload,
+                        drafted_by=f"run:{self.id}",
+                        slot=outbox.agent_slot(self.id, "", "label", obj, f"state:{n}"),
+                        run_id=self.id,
+                        task_id=f"{self.repo.name}#{int(self.tid)}",
+                        summary=f"label {self.tracker.repo.github}#{int(self.tid)} {self.tracker.label_name(status)}",
+                    )
+                    self._mirror_task_state(status)
             self.log(f"drafted OB-{item_id}")
             if moved := self.tracker.move(self.tid, status):
                 self.log(f"tracker: {util.first_line(moved, 300)}")
             return
         if isinstance(self.tracker, tracker.JiraTracker):
+            from . import worker_lease
             from .store import db as foundation
 
-            with foundation.tx() as c:
-                labeled = self.tracker.label(self.tid, add=[status], remove=others, run_id=self.id, c=c)
+            if (adopted := worker_lease.current()) is not None and adopted.run_id == self.id:
+                labeled = self.tracker.label(self.tid, add=[status], remove=others, run_id=self.id)
                 self._mirror_task_state(status)
+            else:
+                with foundation.tx() as c:
+                    labeled = self.tracker.label(self.tid, add=[status], remove=others, run_id=self.id, c=c)
+                    self._mirror_task_state(status)
         else:
             labeled = self.tracker.label(self.tid, add=[status], remove=others, run_id=self.id)
             if not isinstance(self.tracker, tracker.LocalTracker):
@@ -887,7 +908,7 @@ class Run(AgentRun):
         if self.dry_run:
             return
         if isinstance(self.tracker, tracker.GitHubTracker):
-            from . import outbox
+            from . import outbox, worker_lease
             from .store import db as foundation
             from .store import outbox as outbox_store
 
@@ -897,30 +918,50 @@ class Run(AgentRun):
                 "remove": [self.tracker.label_name(status)],
                 "family": "state",
             })
-            with foundation.tx() as c:
-                n = outbox_store.run_kind_count(c, self.id, "label") + 1
-                item_id = outbox.draft(
-                    c,
+            if (adopted := worker_lease.current()) is not None and adopted.run_id == self.id:
+                res = adopted.post_outbox(
                     target="github",
                     kind="label",
                     object=obj,
                     body=payload,
                     drafted_by=f"run:{self.id}",
-                    slot=outbox.agent_slot(self.id, "", "label", obj, f"state:{n}"),
-                    run_id=self.id,
+                    slot_prefix="state",
                     task_id=f"{self.repo.name}#{int(self.tid)}",
                     summary=f"remove {self.tracker.label_name(status)} on {self.tracker.repo.github}#{int(self.tid)}",
                 )
+                item_id = (res.get("item") or {}).get("id", "")
                 self._mirror_task_state(status, leaving=True)
+            else:
+                with foundation.tx() as c:
+                    n = outbox_store.run_kind_count(c, self.id, "label") + 1
+                    item_id = outbox.draft(
+                        c,
+                        target="github",
+                        kind="label",
+                        object=obj,
+                        body=payload,
+                        drafted_by=f"run:{self.id}",
+                        slot=outbox.agent_slot(self.id, "", "label", obj, f"state:{n}"),
+                        run_id=self.id,
+                        task_id=f"{self.repo.name}#{int(self.tid)}",
+                        summary=f"remove {self.tracker.label_name(status)} on {self.tracker.repo.github}#{int(self.tid)}",
+                    )
+                    self._mirror_task_state(status, leaving=True)
             self.log(f"drafted OB-{item_id}")
             return
         if isinstance(self.tracker, tracker.JiraTracker):
+            from . import worker_lease
             from .store import db as foundation
 
-            with foundation.tx() as c:
-                if err := self.tracker.label(self.tid, remove=[status], run_id=self.id, c=c):
+            if (adopted := worker_lease.current()) is not None and adopted.run_id == self.id:
+                if err := self.tracker.label(self.tid, remove=[status], run_id=self.id):
                     self.log(f"tracker: {util.first_line(err, 300)}")
                 self._mirror_task_state(status, leaving=True)
+            else:
+                with foundation.tx() as c:
+                    if err := self.tracker.label(self.tid, remove=[status], run_id=self.id, c=c):
+                        self.log(f"tracker: {util.first_line(err, 300)}")
+                    self._mirror_task_state(status, leaving=True)
             return
         if err := self.tracker.label(self.tid, remove=[status], run_id=self.id):
             self.log(f"tracker: {util.first_line(err, 300)}")
@@ -934,25 +975,38 @@ class Run(AgentRun):
         if self.feedback and not on_ticket:
             return self.say_on_prs(body)
         if isinstance(self.tracker, tracker.GitHubTracker):
-            from . import outbox
+            from . import outbox, worker_lease
             from .store import db as foundation
             from .store import outbox as outbox_store
 
             obj = f"github:{self.tracker.repo.github}#{int(self.tid)}"
-            with foundation.tx() as c:
-                n = outbox_store.run_kind_count(c, self.id, "comment") + 1
-                item_id = outbox.draft(
-                    c,
+            if (adopted := worker_lease.current()) is not None and adopted.run_id == self.id:
+                res = adopted.post_outbox(
                     target="github",
                     kind="comment",
                     object=obj,
                     body=f"{tracker.ARETE_TAG} {body}",
                     drafted_by=f"run:{self.id}",
-                    slot=outbox.agent_slot(self.id, "", "comment", obj, f"say:{n}"),
-                    run_id=self.id,
+                    slot_prefix="say",
                     task_id=f"{self.repo.name}#{int(self.tid)}",
                     summary=f"comment on {self.tracker.repo.github}#{int(self.tid)}",
                 )
+                item_id = (res.get("item") or {}).get("id", "")
+            else:
+                with foundation.tx() as c:
+                    n = outbox_store.run_kind_count(c, self.id, "comment") + 1
+                    item_id = outbox.draft(
+                        c,
+                        target="github",
+                        kind="comment",
+                        object=obj,
+                        body=f"{tracker.ARETE_TAG} {body}",
+                        drafted_by=f"run:{self.id}",
+                        slot=outbox.agent_slot(self.id, "", "comment", obj, f"say:{n}"),
+                        run_id=self.id,
+                        task_id=f"{self.repo.name}#{int(self.tid)}",
+                        summary=f"comment on {self.tracker.repo.github}#{int(self.tid)}",
+                    )
             self.log(f"drafted OB-{item_id}")
             return ""
         err = self.tracker.comment(self.tid, f"{tracker.ARETE_TAG} {body}", run_id=self.id)
@@ -961,26 +1015,40 @@ class Run(AgentRun):
         return err
 
     def say_on_prs(self, body: str) -> str:
-        from . import outbox
+        from . import outbox, worker_lease
         from .store import db as foundation
         from .store import outbox as outbox_store
 
+        adopted = worker_lease.current()
         for url in self.feedback_prs:
             obj = f"github:{gh.pr_repo(url)}#{gh.pr_number(url)}"
-            with foundation.tx() as c:
-                n = outbox_store.run_kind_count(c, self.id, "comment") + 1
-                item_id = outbox.draft(
-                    c,
+            if adopted is not None and adopted.run_id == self.id:
+                res = adopted.post_outbox(
                     target="github",
                     kind="comment",
                     object=obj,
                     body=public_text(self, body),
                     drafted_by=f"run:{self.id}",
-                    slot=outbox.agent_slot(self.id, "", "comment", obj, f"say:{n}"),
-                    run_id=self.id,
+                    slot_prefix="say",
                     task_id=f"{self.repo.name}#{self.tid}",
                     summary=f"comment on {url}",
                 )
+                item_id = (res.get("item") or {}).get("id", "")
+            else:
+                with foundation.tx() as c:
+                    n = outbox_store.run_kind_count(c, self.id, "comment") + 1
+                    item_id = outbox.draft(
+                        c,
+                        target="github",
+                        kind="comment",
+                        object=obj,
+                        body=public_text(self, body),
+                        drafted_by=f"run:{self.id}",
+                        slot=outbox.agent_slot(self.id, "", "comment", obj, f"say:{n}"),
+                        run_id=self.id,
+                        task_id=f"{self.repo.name}#{self.tid}",
+                        summary=f"comment on {url}",
+                    )
             self.log(f"drafted OB-{item_id}")
         return ""
 
@@ -2942,12 +3010,20 @@ def run_issue(repo_name: str, tid: str | int, dry_run: bool = False, force: bool
                               f"{paths.short_path(paths.CONFIG_FILE)}.")
                     return 1
             if persist_run and task_num is None:
-                with db.tx() as c:
-                    if task_store.has_identity_expand(c):
-                        task_num, issue_key = task_store.TaskStore.task_for_ticket(
-                            c, repo, tid, principals.current(), cfg=cfg,
-                        )
-                        lock = run_store.run_lock("pipeline", task=int(task_num))
+                from . import worker_lease
+
+                if given_run_id and (existing_row := run_store.run_get(given_run_id)) is not None:
+                    if existing_row.get("task_id") is not None:
+                        task_num = int(existing_row["task_id"])
+                        issue_key = existing_row.get("issue_key") or existing_row.get("issue")
+                        lock = existing_row.get("lock") or run_store.run_lock("pipeline", task=int(task_num))
+                if task_num is None and worker_lease.current() is None and db.is_writer():
+                    with db.tx() as c:
+                        if task_store.has_identity_expand(c):
+                            task_num, issue_key = task_store.TaskStore.task_for_ticket(
+                                c, repo, tid, principals.current(), cfg=cfg,
+                            )
+                            lock = run_store.run_lock("pipeline", task=int(task_num))
                 if task_num is not None and not pin_stack.enter_context(
                     workspaces.ticket_lock(repo.name, tid, task_id=task_num)
                 ) and not (given_run_id and leases.owns_lock(given_run_id, lock)):
@@ -3130,6 +3206,8 @@ def run_issue(repo_name: str, tid: str | int, dry_run: bool = False, force: bool
                     print(f"{name}: {error}")
                     return 2
             elif ordinary_launch and not tracker.is_task_id(tid):
+                from . import worker_lease
+
                 try:
                     owned = spec_graph.queue_blocker(tk, tid, native=True)
                 except spec_graph.READ_ERRORS as error:
@@ -3140,10 +3218,16 @@ def run_issue(repo_name: str, tid: str | int, dry_run: bool = False, force: bool
                     slot.free()
                     print(f"{name}: {owned}")
                     return 2
-                with db.tx():
-                    owned = spec_graph.queue_blocker(tk, tid)
+                if worker_lease.current() is not None:
+                    with db.reader():
+                        owned = spec_graph.queue_blocker(tk, tid)
                     if not owned:
                         run_id = start()
+                else:
+                    with db.tx():
+                        owned = spec_graph.queue_blocker(tk, tid)
+                        if not owned:
+                            run_id = start()
                 if owned:
                     slot.free()
                     print(f"{name}: {owned}")
@@ -3186,8 +3270,13 @@ def run_issue(repo_name: str, tid: str | int, dry_run: bool = False, force: bool
                 return settle_zte_failure(repo.name, str(tid), slot, run_id, error, committed=True)
             if carried_ab:
                 run.ab_held = dict(carried_ab)
-                for role, (ab, side, arm) in run.ab_held.items():
-                    record.hold_ab(run_id, role, ab, side, arm)
+                from . import worker_lease
+
+                if (adopted := worker_lease.current()) is not None and adopted.run_id == run_id:
+                    adopted.note(ab_held={role: [ab, side, arm] for role, (ab, side, arm) in run.ab_held.items()})
+                else:
+                    for role, (ab, side, arm) in run.ab_held.items():
+                        run_store.hold_ab(run_id, role, ab, side, arm)
             elif pin_res.ab_held:
                 run.ab_held = dict(pin_res.ab_held)
             if mending:
@@ -3202,6 +3291,9 @@ def run_issue(repo_name: str, tid: str | int, dry_run: bool = False, force: bool
             write_report(done)
         try:
             with handoff_io():
+                from . import worker_lease
+
+                adopted_run = worker_lease.current()
                 if zte_grant:
                     with util.lock(zte.INTERLOCK) as got:
                         pilot.require(got, "ZTE startup accounting is interlocked")
@@ -3209,8 +3301,13 @@ def run_issue(repo_name: str, tid: str | int, dry_run: bool = False, force: bool
                         with db.tx():
                             passed_over = source_store.take_passed_over(repo.name, str(tid))
                     check_handoff()
+                elif dry_run or run.alone:
+                    passed_over = ""
+                elif adopted_run is not None and adopted_run.run_id == run_id:
+                    passed_over = ""
+                    adopted_run.note(take_passed_over=True)
                 else:
-                    passed_over = "" if dry_run or run.alone else source_store.take_passed_over(repo.name, str(tid))
+                    passed_over = source_store.take_passed_over(repo.name, str(tid))
                 opening_waits(run_id, run.answering, passed_over)
                 if zte_grant:
                     check_handoff()
