@@ -31,7 +31,9 @@ class PollCrashed(RuntimeError):
 class _PollStale(Exception):
     """Internal rollback signal when cursor version or source binding changed during fetch."""
 
-SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+NON_POLL_FEEDS = frozenset(("pipeline", "triage", "pr_comments", "miner"))
+_SUBCURSOR_PREFIXES = ("oncall:", "claude_transcripts/", "hook_events/")
 DEFAULT_EVERY = 300
 MAX_BACKOFF_S = 3600
 GITHUB_WATCH = ("ci_red", "issue", "advisory")
@@ -92,6 +94,31 @@ class Src:
 
 def loop_slug(loop_name: str) -> str:
     return re.sub(r"[^a-z0-9]", "-", loop_name.lower())
+
+
+def source_slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def pipeline_source_id(repo_name: str) -> str:
+    slug = source_slug(repo_name)
+    return f"pipeline-{slug}"[:64] if slug else "pipeline"
+
+
+def pr_comments_source_id(repo_name: str) -> str:
+    slug = source_slug(repo_name)
+    return f"pr-comments-{slug}"[:64] if slug else "pr-comments"
+
+
+def jira_project_source_id(project: str) -> str:
+    slug = source_slug(project)
+    return f"jira-{slug}"[:64] if slug else "jira"
+
+
+def triage_source_id(source: str, *, tracker: str = "") -> str:
+    from .store import triage as triage_store
+
+    return triage_store.triage_source_id(source, tracker=tracker)
 
 
 def is_file_ref(table: dict) -> bool:
@@ -170,6 +197,10 @@ def default_effective_binding(source_type: str, definition: dict, cfg: config.Co
 def effective_binding(source_type: str, definition: dict, cfg: config.Config) -> dict[str, object]:
     if _BINDING_RESOLVER is not None:
         return dict(_BINDING_RESOLVER(source_type, definition, cfg))
+    if str(definition.get("connector") or "").strip():
+        from . import connectors
+
+        return connectors.effective_source_binding(source_type, definition, cfg)
     return default_effective_binding(source_type, definition, cfg)
 
 
@@ -394,32 +425,108 @@ def load_all(
     by_id.update(inline_entries)
 
     if include_derived:
-        for project in sorted(poll_mod.jira_routes_by_project(cfg)):
-            slug = re.sub(r"[^a-z0-9]", "-", project.lower()).strip("-")
-            sid = f"jira-{slug}"
+        from . import triage as triage_mod
+
+        def _add_derived(sid: str, stype: str, defn: dict, *, feeds: str, repo: str = "") -> None:
             if not SOURCE_ID_RE.fullmatch(sid) or sid in by_id:
-                continue
-            defn = {
-                "type": "jira",
-                "jql": tracker.candidates_jql(project),
-                "feeds": "pipeline",
-                "project": project,
-            }
+                return
             by_id[sid] = Src(
                 id=sid,
                 definition=defn,
                 origin="derived",
                 loops=(),
                 version=inline_version(sid, defn),
-                scope_sha=compute_scope_sha("jira", defn, cfg),
+                scope_sha=compute_scope_sha(stype, defn, cfg, default_repo=repo),
                 dir=root,
-                repo="",
+                repo=repo,
                 enabled=True,
-                feeds="pipeline",
+                feeds=feeds,
                 line=None,
                 why=None,
                 loop_objects=(),
             )
+
+        for r in cfg.repos:
+            if not r.pipeline:
+                continue
+            if r.tracker == "github" and r.github:
+                _add_derived(
+                    pipeline_source_id(r.name),
+                    "github",
+                    {
+                        "type": "github",
+                        "repos": [r.github],
+                        "watch": ["issue"],
+                        "label": tracker.LABEL,
+                        "feeds": "pipeline",
+                        "repo": r.name,
+                    },
+                    feeds="pipeline",
+                    repo=r.name,
+                )
+            if r.github:
+                _add_derived(
+                    pr_comments_source_id(r.name),
+                    "github",
+                    {
+                        "type": "github",
+                        "repos": [r.github],
+                        "watch": ["issue"],
+                        "feeds": "pr_comments",
+                        "trust": "owner",
+                        "quarantine": False,
+                        "repo": r.name,
+                    },
+                    feeds="pr_comments",
+                    repo=r.name,
+                )
+
+        for project in sorted(poll_mod.jira_routes_by_project(cfg)):
+            sid = jira_project_source_id(project)
+            defn = {
+                "type": "jira",
+                "jql": tracker.candidates_jql(project),
+                "feeds": "pipeline",
+                "project": project,
+            }
+            _add_derived(sid, "jira", defn, feeds="pipeline")
+
+        for tsrc in triage_mod.raw_sources(cfg):
+            tsid = triage_source_id(tsrc.name, tracker=tsrc.tracker)
+            if tsrc.tracker == "github":
+                if not tsrc.key:
+                    continue
+                _add_derived(
+                    tsid,
+                    "github",
+                    {
+                        "type": "github",
+                        "repos": [tsrc.key],
+                        "watch": ["issue"],
+                        "feeds": "triage",
+                        "repo": tsrc.repos[0].name if len(tsrc.repos) == 1 else "",
+                    },
+                    feeds="triage",
+                    repo=tsrc.repos[0].name if len(tsrc.repos) == 1 else "",
+                )
+            else:
+                if not tsrc.key:
+                    continue
+                jql = (
+                    f'project = "{tsrc.key}" AND assignee = currentUser() AND statusCategory != Done '
+                    f'AND (labels is EMPTY OR labels not in ("{tracker.LABEL}"))'
+                )
+                _add_derived(
+                    tsid,
+                    "jira",
+                    {
+                        "type": "jira",
+                        "jql": jql,
+                        "feeds": "triage",
+                        "project": tsrc.key,
+                    },
+                    feeds="triage",
+                )
 
     return [by_id[k] for k in sorted(by_id)]
 
@@ -994,7 +1101,7 @@ def dry_run(src: Src, cfg: config.Config) -> dict:
 
     stype = str(src.definition["type"])
     kind = SOURCES[stype]
-    if stype == "jira" and src.feeds == "pipeline":
+    if stype == "jira" and src.feeds == "pipeline" and src.id.startswith("jira-"):
         project = str(src.definition.get("project") or "")
         routes = poll_mod.jira_routes_by_project(cfg)
         labels = routes.get(project, set())
@@ -1113,7 +1220,7 @@ def views(
             for r in c.execute("SELECT * FROM cursors ORDER BY source").fetchall()
         }
         all_ids = sorted(
-            set(loaded) | {sid for sid in cursor_rows if not sid.startswith("oncall:")}
+            set(loaded) | {sid for sid in cursor_rows if not sid.startswith(_SUBCURSOR_PREFIXES)}
         )
         return [
             source_view(loaded.get(sid), sid, cursor_rows.get(sid), c, poll_limit=poll_limit, since_24h=since_24h)
@@ -1129,7 +1236,7 @@ def view_for(
     connect=foundation.reader,
     poll_limit: int = 50,
 ) -> dict | None:
-    if sid.startswith("oncall:"):
+    if sid.startswith(_SUBCURSOR_PREFIXES):
         return None
     cfg = cfg or config.load_or_problem()[0]
     loaded = {s.id: s for s in load_all(cfg, loop_list)}
@@ -1399,6 +1506,13 @@ class Log(Source):
         return fresh, []
 
     def problems(self, source: dict, loop: Loop | None, cfg: config.Config) -> list[str]:
+        if source.get("feeds") == "miner" and source.get("connector") == "file":
+            problems: list[str] = []
+            try:
+                every(source)
+            except cron.BadSchedule as e:
+                problems.append(str(e))
+            return problems
         problems = super().problems(source, loop, cfg)
         try:
             re.compile(source.get("pattern") or LOG_PATTERN)
@@ -1502,6 +1616,14 @@ class Pipeline(Source):
         raise NotImplementedError("pipeline sources do not fetch directly")
 
 
+class Transcript(Source):
+    scope = ()
+
+    def fetch(self, src: Src, cfg: config.Config, cursor, *, sample: bool = False,
+              rate_box: dict | None = None):
+        return [], cursor
+
+
 SOURCES: dict[str, Source] = {
     "github": GitHub(),
     "jira": Jira(),
@@ -1509,4 +1631,5 @@ SOURCES: dict[str, Source] = {
     "command": Command(),
     "closed-specs": ClosedSpecs(),
     "pipeline": Pipeline(),
+    "transcript": Transcript(),
 }

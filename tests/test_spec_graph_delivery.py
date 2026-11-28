@@ -14,7 +14,6 @@ from arete import (
     control,
     flows,
     gh,
-    pipeline,
     record,
     release_proof,
     slots,
@@ -407,7 +406,6 @@ class SpecGraphParentStatusTests(unittest.TestCase):
         self.enterContext(mock.patch.object(board, "RECENT_RUNS", 0))
         self.enterContext(mock.patch.object(control, "BEAT_FILE", self.root / "serve-beat.json"))
         self.enterContext(mock.patch.object(slots, "holding", return_value=[]))
-        self.enterContext(mock.patch.object(pipeline, "SKIPPED_FILE", self.root / "skipped.json"))
         self.enterContext(mock.patch.object(util, "now", return_value=util.parse_iso("2026-11-27T12:00:00Z")))
 
     def test_parent_status_surfaces_per_child_wait_reasons_without_changing_legacy_live_shape(self):

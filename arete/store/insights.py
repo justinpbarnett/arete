@@ -161,7 +161,7 @@ def evals_since(since: str, connect=reader) -> list[dict]:
 
 
 FEEDBACK_COLUMNS = ("pr_url", "kind", "gh_id", "repo", "issue", "body", "path", "line", "hunk", "thread", "at_once",
-                    "created", "pr_state", "status", "asks", "recorded")
+                    "created", "pr_state", "status", "asks")
 
 
 def feedback_keys(pr_url: str) -> set[tuple[str, int]]:
@@ -173,11 +173,12 @@ def feedback_keys(pr_url: str) -> set[tuple[str, int]]:
 def add_feedback(rows: list[dict]) -> int:
     from . import tasks as task_store
 
+    if not rows:
+        return 0
     with db() as c:
         before = c.total_changes
         if task_store.has_identity_expand(c):
             cols = (*FEEDBACK_COLUMNS, "task_id")
-            now = util.iso()
             prepared = []
             for r in rows:
                 tnum = r.get("task_id")
@@ -187,7 +188,7 @@ def add_feedback(rows: list[dict]) -> int:
                         tnum = int(rrow["task_id"])
                 if tnum is None and r.get("repo") and r.get("issue"):
                     tnum = task_store.TaskStore.find_task_num(c, str(r["repo"]), str(r["issue"]))
-                prepared.append((*(r.get(k) for k in FEEDBACK_COLUMNS[:-1]), now, tnum))
+                prepared.append((*(r.get(k) for k in FEEDBACK_COLUMNS), tnum))
             c.executemany(
                 f"INSERT OR IGNORE INTO feedback ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",  # noqa: S608
                 prepared,
@@ -195,7 +196,7 @@ def add_feedback(rows: list[dict]) -> int:
         else:
             c.executemany(f"INSERT OR IGNORE INTO feedback ({', '.join(FEEDBACK_COLUMNS)}) "  # noqa: S608
                           f"VALUES ({', '.join('?' * len(FEEDBACK_COLUMNS))})",
-                          [(*(r.get(k) for k in FEEDBACK_COLUMNS[:-1]), util.iso()) for r in rows])
+                          [tuple(r.get(k) for k in FEEDBACK_COLUMNS) for r in rows])
         return c.total_changes - before
 
 
@@ -372,13 +373,6 @@ def ticket_feedback(repo: str, ref: str) -> list[dict]:
     with reader() as c:
         return [dict(r) for r in c.execute("SELECT * FROM feedback WHERE repo = ? AND issue = ? "
                                            "ORDER BY pr_url, created", (repo, ref))]
-
-
-def feedback_between(since: str, until: str) -> list[dict]:
-    with reader() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM feedback WHERE COALESCE(recorded, created) >= ? "
-                                           "AND COALESCE(recorded, created) < ? ORDER BY pr_url, created",
-                                           (since, until))]
 
 
 RESEARCH_COLUMNS = ("ref", "source", "title", "url", "updated", "status", "summary", "error", "run_id",

@@ -17,7 +17,7 @@ from urllib.parse import quote, unquote
 
 from . import (
     IMPORTED_NS, __version__, api_http, attention, bands, board, codebase, config, configcheck, configitems,
-    configkinds, configrepo, contract, control, credential_http, devices, drafts, events, floor, inbox,
+    configkinds, configrepo, contract, control, credential_http, devices, drafts, event_stream, events, floor, inbox,
     intake_service, leases, loop_run, loops, outbox, paths, pi, record, refusals, secretstore, settings, sources,
     stats, tasks, ticket_media, tool_events, triage, util, webhooks, webpush,
 )
@@ -436,6 +436,11 @@ def prepare(name, values):
     if name == "hook.ingest":
         for i, event in enumerate(values["events"]):
             event_timestamp(event["ts"], f"input.events[{i}].ts")
+    if name == "transcript.ingest" and "file" in values:
+        if "cursor" not in values or "items" not in values:
+            raise contract.Problem("invalid_input", "transcript.ingest with file requires cursor and items")
+        for i, item in enumerate(values["items"]):
+            event_timestamp(item["occurred"], f"input.items[{i}].occurred")
     if name == "batch.run":
         requests = values["requests"]
         if not 1 <= len(requests) <= 50:
@@ -572,6 +577,8 @@ def read_with_validator(name, values, handler, *, conn=None):
 
 
 def read(name, values, handler, *, conn=None):
+    if name == "event.page":
+        return event_stream.page(values, conn=conn)
     if name == "factory.get":
         from .store import factory
         return {"factory": factory.view()}
@@ -735,6 +742,26 @@ def read(name, values, handler, *, conn=None):
     if name == "account.list":
         with foundation.reader() as c:
             return {"accounts": credentials.account_rows(c)}
+    if name == "account.status":
+        from . import connectors
+
+        return {
+            "accounts": connectors.discover_accounts(
+                caller=_config_actor(handler),
+                service=values.get("service"),
+                connector_id=values.get("connector"),
+                endpoint=values.get("endpoint"),
+            )
+        }
+    if name == "connector.list":
+        from . import connectors
+
+        return {"connectors": connectors.list_connector_views(caller=_config_actor(handler))}
+    if name == "connector.get":
+        from . import connectors
+
+        found = connectors.get_connector_view(values["id"], caller=_config_actor(handler))
+        return {"connector": needed(found, values["id"])}
     if name == "token.list":
         return {"tokens": tokens.listing(handler.person)}
     if name == "token.get":
@@ -815,6 +842,14 @@ def read(name, values, handler, *, conn=None):
         return {"drafts": [drafts.public(r) for r in rows]}
     if name == "draft.get":
         return {"draft": drafts.public(needed(drafts.get(values["draft"]), values["draft"]))}
+    if name == "experiment.list":
+        from .lab import experiment
+
+        return {"experiments": experiment.experiment_views()}
+    if name == "experiment.get":
+        from .lab import experiment
+
+        return {"experiment": needed(experiment.experiment_view(values["experiment"]), values["experiment"])}
     if name == "health.get":
         return {"health": board.health_board(include_held=False)}
     if name == "hook_event.list":
@@ -1098,7 +1133,7 @@ def _resolve_activate_draft_id(values: dict) -> str:
 
 def _needs_config_presence(name: str, values: dict, handler=None) -> dict | None:
     """Return extra_detail dict if this config/settings write requires Gate C presence, else None."""
-    actor = _config_actor(handler)
+    actor = _config_actor(handler) if handler is not None else principals.current()
     root = paths.CONFIG_DIR.resolve()
     if name == "config.activate":
         draft_id = _resolve_activate_draft_id(values)
@@ -1311,12 +1346,13 @@ _NON_ATOMIC_COMMANDS = frozenset((
     "loop.start", "loop.try", "loop.draft", "chat.create", "chat.send", "chat.session_start",
     "triage.refresh", "triage.research", "health.check", "incident.scan",
     "config.draft", "config.check", "config.activate", "config.rollback", "config.delete", "config.try",
-    "config.ask", "config.promote", "draft.discard",
+    "config.ask", "config.promote", "draft.discard", "experiment.run",
     "project.create", "project.update", "project.restore",
     "line.create", "line.update", "line.restore", "line.delete",
     "view.create", "view.update", "view.restore",
     "derived.recompute",
     "intake.extract",
+    "transcript.ingest",
 ))
 
 
@@ -1424,6 +1460,8 @@ def mutation(name, values, handler):
             why=values.get("why", ""),
             instruction=values.get("instruction", ""),
             model=values.get("model", ""),
+            evidence=values.get("evidence"),
+            diff=values.get("diff"),
             level=values.get("level"),
             run_check=values.get("check", True),
         )
@@ -1514,6 +1552,41 @@ def mutation(name, values, handler):
         result = {"item": item}
     elif name == "draft.discard":
         result = {"draft": drafts.public(drafts.discard(values["draft"], reason=values.get("reason")))}
+    elif name == "experiment.run":
+        from .lab import experiment
+
+        wait_seconds = prefer_wait(handler, default=2.0, maximum=10.0)
+        try:
+            slug = experiment.experiment_slug(values["experiment"])
+            run_id, future = experiment.launch_async(
+                slug,
+                mode=values.get("mode", ""),
+                run_args=values.get("args"),
+                actor=_config_actor(handler),
+            )
+        except FileNotFoundError as error:
+            raise contract.Problem("not_found", str(error)) from None
+        except experiment.Refused as error:
+            raise contract.Problem("validation", str(error)) from None
+        try:
+            code = future.result(timeout=wait_seconds)
+        except concurrent.futures.TimeoutError:
+            if handler is not None:
+                handler.success_status = 202
+                handler.location = f"/api/v1/runs/{quote(run_id, safe='')}"
+            result = {
+                "accepted": True,
+                "run": run_object(runs.run_get(run_id)),
+                "experiment": f"experiment:{slug}",
+            }
+        except experiment.Refused as error:
+            raise contract.Problem("validation", str(error)) from None
+        else:
+            result = {
+                "experiment": needed(experiment.experiment_view(slug), slug),
+                "run": run_object(runs.run_get(run_id)),
+                "code": int(code),
+            }
     elif name in ("loop.enable", "loop.disable"):
         key = handler.headers.get("Idempotency-Key", "") if handler else ""
         control.switch(values["loop"], name == "loop.enable", idem=key)
@@ -1883,6 +1956,25 @@ def mutation(name, values, handler):
     elif name == "hook.ingest":
         result = {"received": tool_events.ingest(values["origin"], values.get("stream", ""),
                                                  values["offset"], values["events"])}
+    elif name == "transcript.ingest":
+        from . import intake_files
+
+        if "file" not in values:
+            result = {"data": intake_files.host_cursors(values["host"])}
+        else:
+            actor = (
+                handler.credential.actor
+                if handler is not None and handler.credential is not None
+                else (handler.actor if handler is not None else principals.current())
+            )
+            result = intake_files.ingest_transcript_batch(
+                values["host"],
+                values["file"],
+                values["cursor"],
+                values.get("base_version"),
+                values["items"],
+                actor=str(actor or ""),
+            )
     elif name == "inbox.raise":
         result = {"item": inbox.raise_manual(values, credential=handler.credential)}
     elif name == "inbox.snooze":
@@ -1948,8 +2040,11 @@ def mutation(name, values, handler):
             raise contract.Problem("not_found", f"No source {sid}")
         if not src.enabled:
             raise contract.Problem("invalid_state", f"source '{sid}' is disabled")
-        if not dry_run and src.feeds == "pipeline":
-            raise contract.Problem("invalid_state", f"source '{sid}' feeds the pipeline; poll pipeline or use dry_run")
+        if not dry_run and src.feeds in sources.NON_POLL_FEEDS:
+            raise contract.Problem(
+                "invalid_state",
+                f"source '{sid}' feeds {src.feeds}; use its owning loop or dry_run",
+            )
         key = (handler.headers.get("Idempotency-Key") if handler else None) or secrets.token_hex(12)
         wait_seconds = prefer_wait(handler, default=2.0, maximum=10.0)
         if src.definition.get("type") == "pipeline":

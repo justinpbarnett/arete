@@ -336,8 +336,8 @@ def owner_merge(github: str, number: int, head: str, ready_at: str = "") -> str:
 
 
 def healthy() -> str:
-    beat = util.read_json(paths.STATE_DIR / "serve.json", {})
-    server = util.read_json(paths.STATE_DIR / "server.json", {})
+    beat = util.read_json(paths.SERVE_BEAT_FILE, {})
+    server = util.read_json(paths.SERVER_FILE, {})
     require(beat.get("tick_ok") is True and beat.get("schema") and beat.get("at")
             and util.now().timestamp() - util.parse_iso(beat["at"]).timestamp() < 65
             and not any(beat.get(key) for key in ("broken", "failing", "poll_errors", "config_problem", "code_problem"))

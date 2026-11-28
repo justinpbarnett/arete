@@ -221,7 +221,7 @@ def record_alias(method, route):
     day = util.iso()[:10]
     with contract.USE_LOCK:
         contract.USES[key] += 1
-        path = paths.STATE_DIR / "api-aliases.json"
+        path = paths.state_path(paths.API_ALIASES_FILE)
         if ALIAS_DAYS.get((path, key)) == day:
             return
         with util.lock("api-aliases", wait=True):

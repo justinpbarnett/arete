@@ -4,9 +4,46 @@ import json
 import math
 import time
 
-from . import control, events, scrub
+from . import contract, control, events, scrub
 from .credential_http import problem
 from .store import db as foundation
+
+
+def read_page(conn, epoch, seq, selected):
+    now_epoch, top, rows, reason, meta = events.scan(conn, epoch, seq, selected)
+    if reason:
+        return now_epoch, top, meta, {
+            "events": [],
+            "next": f"{now_epoch}.{seq or 0}",
+            "reset": {"kind": "reset", "reason": reason},
+        }
+    return now_epoch, top, meta, {
+        "events": [events.envelope(conn, row, now_epoch) for row in rows],
+        "next": meta["head"],
+        "reset": None,
+    }
+
+
+def page(query, *, conn=None):
+    try:
+        epoch, seq = events.cursor(query.get("since"))
+        selected = events.filters(query)
+    except ValueError as e:
+        raise contract.Problem("invalid_input", str(e)) from None
+
+    def _run(c):
+        nonlocal epoch, seq
+        if seq is None and query.get("idem"):
+            meta = events.metadata(c)
+            epoch, _ = events.cursor(meta["head"])
+            seq = max(events.cursor(meta["trim"][cls])[1] for cls in selected[2])
+        _, _, _, data = read_page(c, epoch, seq, selected)
+        return data
+
+    if conn is not None:
+        return _run(conn)
+    with foundation.one_read() as c:
+        return _run(c)
 
 
 def _sse_line(value: object) -> str:
@@ -62,11 +99,9 @@ def stream(handler, query, code):
                 handler.verify_controls.poll()
             with foundation.one_read() as c:
                 instance = foundation.metadata(c)["instance_id"]
-                epoch, top, rows, reason, meta = events.scan(c, epoch, seq, selected)
-                if reason:
-                    data = {"events": [], "next": f"{epoch}.{seq or 0}", "reset": {"kind": "reset", "reason": reason}}
-                elif rows or time.monotonic() - started >= timeout:
-                    data = {"events": [events.envelope(c, row, epoch) for row in rows], "next": meta["head"], "reset": None}
+                epoch, top, meta, page_data = read_page(c, epoch, seq, selected)
+                if page_data["reset"] is not None or page_data["events"] or time.monotonic() - started >= timeout:
+                    data = page_data
                 else:
                     data = None
             if data is not None:

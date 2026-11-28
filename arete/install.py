@@ -134,6 +134,37 @@ WantedBy=default.target
 """
 
 
+def ship_plist() -> dict:
+    log = str(paths.LOG_DIR / "ship.log")
+    return {
+        "Label": label("ship"),
+        "ProgramArguments": paths.cli_command("ship"),
+        "EnvironmentVariables": {"PATH": build_path(), "HOME": str(paths.HOME), "LANG": "en_US.UTF-8"},
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+        "WorkingDirectory": str(paths.HOME),
+        "ProcessType": "Background",
+        "StartInterval": 600,
+    }
+
+
+def ship_unit() -> str:
+    command = " ".join(unit_arg(arg.replace("$", "$$")) for arg in paths.cli_command("ship"))
+    return f"""[Unit]
+Description=arete ship: upload local transcript signals to serve
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={command}
+Environment=PATH={build_path()}
+Environment=HOME={paths.HOME}
+Environment=LANG=en_US.UTF-8
+WorkingDirectory={paths.HOME}
+"""
+
+
 def _domain() -> str:
     return f"gui/{os.getuid()}"
 

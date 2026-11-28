@@ -7573,9 +7573,13 @@ class ConfigKindRegistryTests(unittest.TestCase):
         for name in ("capture", "ask", "dashboard"):
             assert not config.root_schema(name).get("x-arete-reach")
         test = unittest.TestCase()
-        for name in ("connector",):
-            with test.assertRaisesRegex(ValueError, "unavailable for writes"):
-                configschema.validate(name, {})
+        configschema.validate("connector", {
+            "schema": 1, "id": "gh-work", "service": "github", "account": "github:token",
+            "enabled": True, "endpoint": "https://api.github.com",
+            "secrets": {"api_token": "secret:global/GITHUB_TOKEN"},
+        })
+        with test.assertRaisesRegex(ValueError, "unknown key extra"):
+            configschema.validate("connector", {"schema": 1, "id": "gh-work", "service": "github", "extra": True})
         configschema.validate("device", {"kind": "ssh", "host": "box.test", "note": "build box"})
         with test.assertRaisesRegex(ValueError, "unknown key extra"):
             configschema.validate("device", {"kind": "ssh", "host": "box.test", "extra": True})
@@ -7703,7 +7707,8 @@ class _CliThroughServeCase(unittest.TestCase):
         "repo staging-profile": "commands.setup",
         "repo standing-production": "commands.setup",
         "retrieval run": "lab.retrieval", "retrieval sample": "lab.retrieval",
-        "rotate-authority": "scratch", "serve": "serve", "session exec": "sessions", "uninstall": "install",
+        "rotate-authority": "scratch", "serve": "serve", "session exec": "sessions", "ship": "intake_files",
+        "uninstall": "install",
         "upload-guard": "uploads",
         "verify-fault arm": "verify_faults", "verify-fault clear": "verify_faults",
         "verify-fault drop-streams": "verify_faults", "verify-fault event": "verify_faults",
@@ -8994,11 +8999,12 @@ class DashboardSnapshotTests(unittest.TestCase):
         candidates = [triage.Candidate(f"fixture#{n}", str(n), f"Ticket {n}", "", "") for n in (1, 2)]
         rows = [triage.row(source, c, repo=repo.name, kind=triage.FEATURE, ready=1, code=1) for c in candidates]
         view = {"rows": rows, "sent": [], "research": {}}
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(triage, "sources", return_value=[source]), \
-                mock.patch.object(triage, "META_FILE", Path(directory) / "triage.json"):
+        with tempfile.TemporaryDirectory() as directory, support.workspace_state(Path(directory)), \
+                mock.patch.object(triage, "sources", return_value=[source]):
+            db.migrate()
             for held, expected in [([], ["fixture#1", "fixture#2"]), (["fixture#1"], ["fixture#2"]),
                                    ([], ["fixture#1", "fixture#2"])]:
-                util.write_json(triage.META_FILE, {"label_holds": {source.name: held}})
+                triage_store.set_board_meta({"label_holds": {source.name: held}})
                 ready = dashboard.board.ready_in_one_click(view)
                 self.assertEqual([r["ref"] for r in ready], expected)
 
@@ -9733,8 +9739,8 @@ class VersionedApiTests(unittest.TestCase):
 
         registry, _ = request("/api/v1/contract")
         operations = registry["operations"]
-        self.assertEqual(len(operations), 198)
-        self.assertEqual(len({op["name"] for op in operations}), 198)
+        self.assertEqual(len(operations), 206)
+        self.assertEqual(len({op["name"] for op in operations}), 206)
         for op in operations:
             with self.subTest(op=op["name"]):
                 contract.validate(op["example"]["input"], op["input"])
@@ -10330,8 +10336,8 @@ class CredentialMcpHttpTests(_CredentialMcpCase):
             post, session = self.mcp(server, issued["text"])
             names = {tool["name"] for tool in post("tools/list", 2)[0]["result"]["tools"]}
             self.assertEqual(names, {"screen__get", "inbox__list", "inbox__get", "outbox__list", "outbox__get",
-                                     "task__list", "task__get", "task__create", "comment__create", "run__list",
-                                     "run__get", "run__stop", "run__steer"})
+                                     "task__list", "task__get", "task__create", "task__run", "comment__create",
+                                     "run__list", "run__get", "run__stop", "run__steer", "turn__list", "event__page"})
             post("tools/call", 3, {"name": "token__issue"}, status=403, code="scope_missing")
             create = {"name": "task__create", "arguments": {"repo": "fixture", "body": "Work </untrusted>"}}
             answer, _ = post("tools/call", 4, create)
@@ -21164,7 +21170,8 @@ class OptimizeDraftWatchAndTryTests(_ConfigDraftsCase):
             assert opt_draft["state"] == "valid", opt_draft
             assert opt_draft["author"] == "optimize", opt_draft
             assert opt_draft["gate"] == "B", opt_draft
-            assert opt_draft["evidence"] == ["trial-1", "trial-2"], opt_draft["evidence"]
+            assert opt_draft["evidence"]["experiment"] == "experiment:opt-search", opt_draft["evidence"]
+            assert opt_draft["evidence"]["trials"] == ["trial-1", "trial-2"], opt_draft["evidence"]
             assert configrepo.live_bytes("config.toml") == live_before
             assert paths.CONFIG_FILE.read_text(encoding="utf-8") == disk_before
             prop_items = [i for i in inbox.list(state="open", kind="proposal") if i["subject"] == f"draft:{opt_draft['numeric_id']}"]
@@ -22789,8 +22796,7 @@ with live_dashboard() as (_, port):
         task_ids.append(body["task"]["id"])
 
     with (mock.patch.object(gh, "gh", side_effect=fake.handle),
-          mock.patch.object(gh, "me", return_value="owner"),
-          mock.patch.object(outcomes, "PR_SEEN_FILE", paths.STATE_DIR / "pr_seen.json")):
+          mock.patch.object(gh, "me", return_value="owner")):
         runs = []
         urls = []
         for idx, tid in enumerate(task_ids, start=1):
@@ -22953,8 +22959,7 @@ tid = task_store.task_add("sample", "Fix stopped PR feedback", title="Stopped PR
 tnum = int(tid.removeprefix("T-"))
 
 with (mock.patch.object(gh, "gh", side_effect=fake.handle),
-      mock.patch.object(gh, "me", return_value="owner"),
-      mock.patch.object(outcomes, "PR_SEEN_FILE", paths.STATE_DIR / "pr_seen.json")):
+      mock.patch.object(gh, "me", return_value="owner")):
     r_stopped = record.start("pipeline", repo="sample", issue=tid, task_id=tnum, issue_key=tid)
     created = outbox.publish_pr(
         action="create",
@@ -23152,8 +23157,7 @@ fake.add_pr("acme/sample", "arete/r42", number=42, state="OPEN")
 fake.add_comment(pr_url_1, gh_id=201, body="Reconciled feedback comment", created_at="2026-01-01T00:00:00Z")
 
 with (mock.patch.object(gh, "gh", side_effect=fake.handle),
-      mock.patch.object(gh, "me", return_value="owner"),
-      mock.patch.object(outcomes, "PR_SEEN_FILE", paths.STATE_DIR / "pr_seen.json")):
+      mock.patch.object(gh, "me", return_value="owner")):
     outcomes.sync_outcomes(cfg)
     fb = pipeline.pending_feedback("sample", t1_id)
     assert len(fb) == 1 and fb[0]["task_id"] == t1_num and fb[0]["gh_id"] == 201, fb
@@ -23549,7 +23553,6 @@ with api_check.offline():
                 mock.patch.object(poll.outcomes, "sync_moves"),
                 mock.patch.object(poll.outcomes, "sync_landings"),
                 mock.patch.object(poll, "spawn_unparked", side_effect=lambda r, tid, *_a, line="", **_kw: started.append((r, str(tid), line)) or True),
-                mock.patch.object(pipeline, "SKIPPED_FILE", ROOT / "skipped.json"),
                 redirect_stdout(buf),
             ):
                 rc = poll.poll()
@@ -25220,6 +25223,7 @@ from arete import (
     tracker,
     triage,
     util,
+    workspace,
 )
 from arete.store import (
     asks as ask_store,
@@ -28141,6 +28145,709 @@ class InsightsUiTests(unittest.TestCase):
             assert.equal(insights.insightsFootnote(state), "Month to date $917.35 of $2400.00 · 71% handled without you today");
         """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class SourceReadTests(unittest.TestCase):
+    """End-to-end acceptance tests for #308 (sources cutover & removing JSON side files)."""
+
+    class_timeout = 30
+
+    def _run_child(self, body: str) -> dict:
+        prelude = r"""
+import fnmatch
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest import mock
+
+from arete import (
+    accounts,
+    auditor,
+    board,
+    codex,
+    config,
+    configrepo,
+    dashboard,
+    gh,
+    heartbeat,
+    inbox,
+    outcomes,
+    owner_asks,
+    paths,
+    pipeline,
+    poll,
+    principals,
+    record,
+    replay,
+    research,
+    routing,
+    sources,
+    tracker,
+    triage,
+    util,
+    workspace,
+)
+from arete.store import asks as ask_store
+from arete.store import db
+from arete.store import inbox as inbox_store
+from arete.store import insights as insights_store
+from arete.store import intake as intake_store
+from arete.store import loops as loop_store
+from arete.store import runs as run_store
+from arete.store import sources as source_store
+from arete.store import tasks as task_store
+from arete.store import tokens as token_store
+from arete.store import triage as triage_store
+
+ROOT = Path(os.environ["ARETE_TEST_ROOT"])
+MARKER = "BEHAVIOR_RESULT="
+
+def emit(data):
+    print(MARKER + json.dumps(data, sort_keys=True))
+
+def forbid(name):
+    def _boom(*args, **kwargs):
+        raise AssertionError(f"{name} is forbidden in SourceReadTests: {args!r}")
+    return _boom
+
+urllib.request.urlopen = forbid("urlopen")
+accounts.read = forbid("accounts.read")
+gh.gh = forbid("gh.gh")
+
+def setup_sample_home(*, extra_repos="", max_parallel=2):
+    paths.ensure_dirs()
+    sample_dir = ROOT / "sample"
+    replay.sample(sample_dir, adw=True)
+    repo_dir = sample_dir / "repo"
+    cfg_text = (
+        f"[limits]\nmax_parallel = {max_parallel}\n\n"
+        "[replay]\nall = true\n\n"
+        "[jev]\nenabled = false\n\n"
+        '[[repo]]\nname = "sample"\n'
+        f"path = {json.dumps(str(repo_dir))}\n"
+        'tracker = "github"\ngithub = "owner/sample"\npipeline = true\n'
+        'parts = [{ path = ".", github = "owner/sample" }]\n'
+        + extra_repos
+    )
+    paths.CONFIG_FILE.write_text(cfg_text, encoding="utf-8")
+    db.migrate()
+    owner = principals.seed_owner("owner@example.test")
+    configrepo.init()
+    token_store.init_owner()
+    _, token = token_store.issue(owner, "cli", ["*"])
+    return repo_dir, owner, token
+
+def make_task_num(repo, title):
+    tid = task_store.task_add(repo, title, title=title)
+    num = int(tid.removeprefix("T-"))
+    with db.tx() as c:
+        c.execute("UPDATE tasks SET state = 'closed' WHERE id = ?", (num,))
+    return num
+
+@contextmanager
+def live_api():
+    from http.server import ThreadingHTTPServer
+    from types import SimpleNamespace
+    from arete import tailnet
+
+    logins = tailnet.Logins(mock.Mock())
+    logins.of = lambda _: "owner@example.test"
+    with mock.patch("socket.getfqdn", return_value="127.0.0.1"):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
+    srv.node = SimpleNamespace(names={"127.0.0.1"})
+    srv.logins = logins
+    srv.tls = object()
+    srv.pending_secrets = {}
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t.start()
+    try:
+        yield srv.server_port
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2)
+
+def http_req(port, method, path, *, token, key=None, body=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    try:
+        conn.request(method, path, payload, headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "replace")
+        return resp.status, json.loads(raw) if raw else {}
+    finally:
+        conn.close()
+"""
+        with tempfile.TemporaryDirectory(prefix="arete-src-read-") as tmp:
+            root = Path(tmp).resolve()
+            env = api_check.isolated_env(root)
+            env["ARETE_TEST_ROOT"] = str(root)
+            cmd = api_check.child_command(Path(__file__).resolve().parents[1], prelude + "\n" + body)
+            done = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=CHILD_HANG_TIMEOUT, check=False)
+            if done.returncode != 0:
+                self.fail(f"SourceReadTests child failed ({done.returncode}):\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}")
+            for line in reversed(done.stdout.splitlines()):
+                if line.startswith("BEHAVIOR_RESULT="):
+                    return json.loads(line.removeprefix("BEHAVIOR_RESULT="))
+            self.fail(f"missing BEHAVIOR_RESULT line:\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}")
+
+    def test_static_state_json_scan_and_declared_paths(self):
+        res = self._run_child(r"""
+pkg_dir = Path(paths.__file__).resolve().parent
+pat = re.compile(r'''STATE_DIR\s*/\s*f?["'][^"'/]+\.json["']''')
+hits = []
+for py in sorted(pkg_dir.rglob("*.py")):
+    if py.name == "paths.py":
+        continue
+    for lineno, line in enumerate(py.read_text(encoding="utf-8").splitlines(), start=1):
+        if pat.search(line):
+            hits.append(f"{py.relative_to(pkg_dir)}:{lineno}: {line.strip()}")
+assert hits == [], f"direct STATE_DIR/*.json references found: {hits}"
+assert codex.cleanup_file() == paths.CODEX_CLEANUP_FILE, (codex.cleanup_file(), paths.CODEX_CLEANUP_FILE)
+assert not hasattr(routing, "PRICE_FILE")
+assert not hasattr(heartbeat, "LOOP_MARKS_FILE")
+assert not hasattr(pipeline, "SKIPPED_FILE")
+assert not hasattr(outcomes, "PR_SEEN_FILE")
+assert not hasattr(triage, "META_FILE")
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_state_files_triage_board_pr_comments_replies_and_sources_api(self):
+        res = self._run_child(r"""
+repo_dir, owner, token = setup_sample_home()
+cfg = config.load()
+
+state = {
+    "issues": [
+        {
+            "number": 7,
+            "title": "Needs info ticket",
+            "body": "Body for 7",
+            "state": "OPEN",
+            "url": "https://github.com/owner/sample/issues/7",
+            "author": {"login": "owner"},
+            "labels": [{"name": tracker.LABEL}, {"name": "agent:needs-info"}],
+            "updatedAt": "2026-11-28T10:00:00Z",
+        },
+    ],
+    "issue_comments": {
+        7: [
+            {"id": "Q1", "author": {"login": "owner"}, "createdAt": "2026-11-28T09:00:00Z", "body": f"{tracker.ARETE_TAG}\nWhat port?"},
+            {"id": "C99", "author": {"login": "owner"}, "createdAt": "2026-11-28T09:30:00Z",
+             "url": "https://github.com/owner/sample/issues/7#issuecomment-C99", "body": "Use port 8080."},
+        ],
+    },
+    "prs": {},
+    "discussions": {},
+    "fail_issues": False,
+    "fail_disc_urls": set(),
+}
+
+def fake_issues(repo_gh, label="", **kw):
+    if state["fail_issues"]:
+        raise gh.GhError("simulated 502 from github")
+    if label:
+        return [i for i in state["issues"] if any(lb["name"] == label for lb in i.get("labels", []))]
+    return list(state["issues"])
+
+def fake_issue(repo_gh, number):
+    for i in state["issues"]:
+        if int(i["number"]) == int(number):
+            return {**i, "comments": list(state["issue_comments"].get(int(number), []))}
+    raise gh.GhError(f"issue {number} not found")
+
+def fake_pr_view(url):
+    if url in state["prs"]:
+        return dict(state["prs"][url])
+    raise gh.GhError(f"pr {url} not found")
+
+def fake_pr_discussion(url):
+    if url in state["fail_disc_urls"]:
+        raise gh.GhError(f"discussion fetch failed for {url}")
+    d = state["discussions"][url]
+    return gh.Discussion(
+        line_comments=list(d.get("line_comments", [])),
+        reviews=list(d.get("reviews", [])),
+        comments=list(d.get("comments", [])),
+    )
+
+def fake_gh_json(args, **kw):
+    if args[:1] == ["api"] and len(args) >= 2:
+        endpoint = args[1]
+        if "/comments" in endpoint:
+            parts = endpoint.split("/")
+            num = int(parts[4])
+            return [list(state["issue_comments"].get(num, []))]
+        if endpoint.endswith("/parent"):
+            raise gh.GhError("HTTP 404")
+        parts = endpoint.split("/")
+        if len(parts) == 5 and parts[0] == "repos" and parts[3] == "issues":
+            num = int(parts[4])
+            iss = fake_issue(f"{parts[1]}/{parts[2]}", num)
+            return {**iss, "id": num, "state": iss["state"].lower(), "repository_url": f"https://api.github.com/repos/{parts[1]}/{parts[2]}"}
+    if args[:2] == ["api", "graphql"]:
+        return [{"data": {"repository": {"issue": {"closedByPullRequestsReferences": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}}]
+    return []
+
+# 1. Seed a needs-info run for #7 with an open ask asked at T = 09:00
+t7_num = make_task_num("sample", "Ticket 7")
+rid_ni = record.start("pipeline", repo="sample", issue="7", issue_key="7", task_id=t7_num)
+record.settle(rid_ni, "needs-info", summary="waiting on owner")
+ask_store.ask_add("ask-7", rid_ni, "sample", "7", "plan", "clarify", "Need port", "", owner_asks.text_ask("Port?")["questions"], {})
+with db.tx() as c:
+    c.execute("UPDATE asks SET asked = '2026-11-28T09:00:00Z' WHERE id = 'ask-7'")
+
+spawned = []
+with (
+    mock.patch.object(gh, "issues", side_effect=fake_issues),
+    mock.patch.object(gh, "issue", side_effect=fake_issue),
+    mock.patch.object(gh, "gh_json", side_effect=fake_gh_json),
+    mock.patch.object(gh, "pr_view", side_effect=fake_pr_view),
+    mock.patch.object(gh, "pr_discussion", side_effect=fake_pr_discussion),
+    mock.patch.object(gh, "me", return_value="owner"),
+    mock.patch.object(gh, "issue_labels"),
+    mock.patch.object(gh, "prs", return_value=[]),
+    mock.patch.object(util, "online", return_value=True),
+    mock.patch.object(poll, "retry_scratch"),
+    mock.patch.object(poll, "spawn_run", side_effect=lambda r, tid, **kw: spawned.append((r, str(tid))) or True),
+    mock.patch.object(triage, "triage_one", side_effect=lambda cfg, src, cand, *a, **kw: triage.row(src, cand, repo="sample", kind=triage.FEATURE, ready=1, code=1)),
+    mock.patch.object(triage, "publish", return_value="https://github.com/owner/sample/issues/99"),
+    mock.patch.object(heartbeat.alerts, "raise_alert", return_value=""),
+    mock.patch.object(heartbeat.alerts, "clear_alert", return_value=""),
+    mock.patch.object(auditor, "run", return_value=0),
+):
+    assert poll.poll() == 0
+    # Ask should be answered and reply ingested once on pipeline-sample
+    assert ask_store.ask_get("ask-7")["status"] == "answered"
+    with db.reader() as c:
+        reply_rows = [dict(r) for r in c.execute("SELECT * FROM intake_items WHERE source = 'pipeline-sample'")]
+    assert len(reply_rows) == 1, reply_rows
+    assert reply_rows[0]["kind"] == "message" and reply_rows[0]["trust"] == "owner"
+    assert reply_rows[0]["external_key"] == "reply:sample#7:C99", reply_rows[0]
+
+    # Second poll adds no duplicate reply item
+    assert poll.poll() == 0
+    with db.reader() as c:
+        reply_rows2 = [dict(r) for r in c.execute("SELECT * FROM intake_items WHERE source = 'pipeline-sample'")]
+    assert len(reply_rows2) == 1
+
+    # 2. Run triage, research, auditor, cleanup_worktrees, heartbeat and verify STATE_DIR *.json
+    triage.run()
+    research.next_due()
+    auditor.run()
+    workspace.prune_repos(cfg)
+    heartbeat.run()
+
+    top_json = sorted(p.name for p in paths.STATE_DIR.glob("*.json"))
+    allowed = set(paths.STATE_JSON_FILES)
+    bad_json = [n for n in top_json if n not in allowed and not fnmatch.fnmatch(n, "dashboard-proxy-*.json")]
+    assert bad_json == [], f"unexpected top-level JSON files: {bad_json}"
+
+    tb = board.triage_board()
+    assert tb.get("refreshed") and tb.get("posted") == "https://github.com/owner/sample/issues/99", tb
+    with db.reader() as c:
+        assert c.execute("SELECT value FROM schema_meta WHERE key = 'triage.board'").fetchone() is not None
+
+    # 3. PR comments intake (atomic tx, idempotency, rollback on add_feedback error, partial PR error)
+    pr_p = "https://github.com/owner/sample/pull/10"
+    rid_pr = record.start("pipeline", repo="sample", issue="7", issue_key="7", task_id=t7_num)
+    record.settle(rid_pr, "pr", pr_url=pr_p, summary="opened PR")
+    state["prs"][pr_p] = {"state": "OPEN", "updatedAt": "2026-11-28T11:00:00Z"}
+    state["discussions"][pr_p] = {
+        "reviews": [
+            {"id": 1001, "user": {"login": "owner"}, "body": "Please fix edge case", "state": "CHANGES_REQUESTED", "submitted_at": "2026-11-28T10:50:00Z"},
+            {"id": 1002, "user": {"login": "stranger"}, "body": "Drive-by comment", "state": "COMMENTED", "submitted_at": "2026-11-28T10:51:00Z"},
+        ],
+        "comments": [],
+        "line_comments": [
+            {"id": 2001, "user": {"login": "owner"}, "body": "Rename variable here", "path": "app.py", "line": 12, "created_at": "2026-11-28T10:55:00Z"},
+        ],
+    }
+
+    # First test rollback when add_feedback raises inside the tx
+    with mock.patch.object(insights_store, "add_feedback", side_effect=RuntimeError("db write boom")):
+        try:
+            outcomes.sync_outcomes(cfg)
+            raise AssertionError("expected RuntimeError from add_feedback")
+        except RuntimeError:
+            pass
+    with db.reader() as c:
+        assert c.execute("SELECT count(*) FROM intake_items WHERE source = 'pr-comments-sample'").fetchone()[0] == 0
+        assert c.execute("SELECT count(*) FROM feedback").fetchone()[0] == 0
+        cur_row = source_store.cursor("pr-comments-sample", connect=lambda: db.reader())
+        assert cur_row is None or cur_row.get("value") is None
+
+    # Now normal sync_outcomes writes 2 intake_items + 2 feedback + cursor == updatedAt
+    outcomes.sync_outcomes(cfg)
+    with db.reader() as c:
+        pr_items = [dict(r) for r in c.execute("SELECT * FROM intake_items WHERE source = 'pr-comments-sample' ORDER BY id")]
+        fb_rows = [dict(r) for r in c.execute("SELECT * FROM feedback ORDER BY gh_id")]
+    assert len(pr_items) == 2, pr_items
+    assert all(r["kind"] == "pr_comment" and r["trust"] == "owner" and r["author"] == "owner" for r in pr_items), pr_items
+    assert len(fb_rows) == 2, fb_rows
+    cur_after = source_store.cursor("pr-comments-sample")
+    assert cur_after is not None and cur_after["value"] == "2026-11-28T11:00:00Z", cur_after
+
+    # Second call writes nothing new
+    outcomes.sync_outcomes(cfg)
+    with db.reader() as c:
+        assert c.execute("SELECT count(*) FROM intake_items WHERE source = 'pr-comments-sample'").fetchone()[0] == 2
+        assert c.execute("SELECT count(*) FROM feedback").fetchone()[0] == 2
+
+    # Second PR whose pr_discussion raises: P's new item lands, cursor stays at 11:00:00Z
+    pr_q = "https://github.com/owner/sample/pull/11"
+    t8_num = make_task_num("sample", "Ticket 8")
+    rid_pr2 = record.start("pipeline", repo="sample", issue="8", issue_key="8", task_id=t8_num)
+    record.settle(rid_pr2, "pr", pr_url=pr_q, summary="opened PR 11")
+    state["prs"][pr_p] = {"state": "OPEN", "updatedAt": "2026-11-28T11:10:00Z"}
+    state["discussions"][pr_p]["comments"].append(
+        {"id": 3001, "user": {"login": "owner"}, "body": "One more note", "created_at": "2026-11-28T11:09:00Z"}
+    )
+    state["prs"][pr_q] = {"state": "OPEN", "updatedAt": "2026-11-28T11:12:00Z"}
+    state["fail_disc_urls"].add(pr_q)
+    outcomes.sync_outcomes(cfg)
+    with db.reader() as c:
+        assert c.execute("SELECT count(*) FROM intake_items WHERE source = 'pr-comments-sample'").fetchone()[0] == 3
+    cur_partial = source_store.cursor("pr-comments-sample")
+    assert cur_partial["value"] == "2026-11-28T11:00:00Z", cur_partial
+
+    # 4. API check: GET /api/v1/sources, failed gh.issues, POST .../poll -> 409
+    with live_api() as port:
+        st, listing = http_req(port, "GET", "/api/v1/sources", token=token)
+        assert st == 200, (st, listing)
+        by_id = {s["id"]: s for s in listing["sources"]}
+        for expected_sid in ("pipeline-sample", "triage-owner-sample", "pr-comments-sample"):
+            assert expected_sid in by_id, list(by_id)
+            assert by_id[expected_sid]["last_ok"] is not None, by_id[expected_sid]
+            assert len(by_id[expected_sid]["polls"]) >= 1, by_id[expected_sid]
+
+        st_409, body_409 = http_req(port, "POST", "/api/v1/sources/pipeline-sample/poll", token=token, key="k-pipe-409", body={"dry_run": False})
+        assert st_409 == 409 and body_409["code"] == "invalid_state", (st_409, body_409)
+
+        # Trigger failed gh.issues on poll
+        state["fail_issues"] = True
+        buf = StringIO()
+        with redirect_stdout(buf):
+            poll.poll()
+        st2, listing2 = http_req(port, "GET", "/api/v1/sources", token=token)
+        assert st2 == 200
+        pipe_src = next(s for s in listing2["sources"] if s["id"] == "pipeline-sample")
+        assert pipe_src["error_streak"] == 1, pipe_src
+        assert "sample" in buf.getvalue() or "sample" in (pipe_src.get("detail") or "")
+        with db.reader() as c:
+            failed_evs = c.execute("SELECT * FROM events_log WHERE kind = 'source.failed' AND subject = 'source:pipeline-sample'").fetchall()
+            assert len(failed_evs) >= 1
+
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_concurrent_loop_marks_and_legacy_import_contract(self):
+        res = self._run_child(r"""
+repo_dir, owner, token = setup_sample_home()
+cfg = config.load()
+
+# 1. 20 concurrent trials of two child processes calling heartbeat.mark_loop with read_json sleep wrapper
+worker_code = r'''
+import sys, time
+from pathlib import Path
+from arete import heartbeat, util
+from arete.store import db as foundation
+
+foundation.mark_writer(True)
+
+real_read_json = util.read_json
+def slow_read_json(*a, **kw):
+    val = real_read_json(*a, **kw)
+    time.sleep(0.3)
+    return val
+util.read_json = slow_read_json
+
+root = Path(sys.argv[1])
+tag = sys.argv[2]
+loop_name = sys.argv[3]
+ok = sys.argv[4] == "1"
+detail = sys.argv[5]
+for trial in range(20):
+    gate = root / f"go-{trial}"
+    while not gate.exists():
+        time.sleep(0.002)
+    heartbeat.mark_loop(loop_name, ok, detail)
+    (root / f"done-{trial}-{tag}").write_text("ok", encoding="utf-8")
+'''
+worker_script = ROOT / "mark_worker.py"
+worker_script.write_text(worker_code, encoding="utf-8")
+child_env = dict(os.environ)
+
+p1 = subprocess.Popen([sys.executable, str(worker_script), str(ROOT), "a", "research", "1", "nothing due"], env=child_env)
+p2 = subprocess.Popen([sys.executable, str(worker_script), str(ROOT), "b", "poll", "0", "gh: HTTP 502"], env=child_env)
+try:
+    for trial in range(20):
+        with db.tx() as c:
+            c.execute("DELETE FROM loop_state")
+        (ROOT / f"go-{trial}").write_text("go", encoding="utf-8")
+        deadline = time.monotonic() + 10
+        while not ((ROOT / f"done-{trial}-a").exists() and (ROOT / f"done-{trial}-b").exists()):
+            assert time.monotonic() < deadline, f"trial {trial} timed out"
+            time.sleep(0.002)
+        marks = loop_store.loop_marks()
+        assert set(marks) == {"research", "poll"}, (trial, marks)
+        assert marks["research"]["ok"] is True and marks["research"]["detail"] == "nothing due"
+        assert marks["poll"]["ok"] is False and marks["poll"]["detail"] == "gh: HTTP 502"
+finally:
+    assert p1.wait(timeout=10) == 0
+    assert p2.wait(timeout=10) == 0
+
+chk = board.checks()
+loops_map = {r["name"]: r for r in (chk.get("loops") or ())}
+assert "research" in loops_map and "poll" in loops_map, loops_map
+assert loops_map["poll"]["detail"] == "gh: HTTP 502"
+
+# Configured loop with settled run and ok=False mark fails check_loops with that detail
+loop_dir = paths.CONFIG_DIR / "loops" / "demo-loop"
+loop_dir.mkdir(parents=True, exist_ok=True)
+(loop_dir / "loop.toml").write_text(
+    'kind = "command"\n[run]\ncommand = "true"\nstale_hours = 2\n[schedule]\nevery = "5m"\n',
+    encoding="utf-8",
+)
+rid_lp = record.start("loop", loop="demo-loop", loop_kind="command", trigger="every")
+record.settle(rid_lp, "done", summary="ok")
+heartbeat.mark_loop("demo-loop", False, "custom loop boom")
+checks = heartbeat.check_loops(config.load())
+assert any(c.key == "loop:demo-loop" and not c.ok and "custom loop boom" in c.detail for c in checks), checks
+
+# 2. Seeded pre-expand home with legacy JSON files & legacy triage cursor
+legacy_root = ROOT / "legacy_home"
+legacy_state = legacy_root / "state"
+legacy_cfg_dir = legacy_root / "config"
+legacy_state.mkdir(parents=True)
+legacy_cfg_dir.mkdir(parents=True)
+(legacy_cfg_dir / "config.toml").write_text(
+    '[jev]\nenabled = false\n[[repo]]\nname = "sample"\n'
+    f'path = {json.dumps(str(repo_dir))}\ntracker = "github"\ngithub = "owner/sample"\npipeline = true\n',
+    encoding="utf-8",
+)
+with mock.patch.multiple(
+    paths,
+    STATE_DIR=legacy_state,
+    DB_FILE=legacy_state / "arete.db",
+    CONFIG_DIR=legacy_cfg_dir,
+    CONFIG_FILE=legacy_cfg_dir / "config.toml",
+    LOCKS_DIR=legacy_state / "locks",
+    RUNS_DIR=legacy_state / "runs",
+    LOG_DIR=legacy_root / "logs",
+    HEARTBEAT_FILE=legacy_state / "heartbeat.json",
+):
+    db.migrate(through=db.SOURCES_CUTOVER_SCHEMA - 1)
+    with db.tx() as c:
+        c.execute(
+            "INSERT INTO cursors (source, value, polled, ok, detail, last_ok, scope_sha, version) "
+            "VALUES ('triage:owner/sample', '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z', 1, 'ok', '2026-11-27T00:00:00Z', 'sha', 1)"
+        )
+    util.write_json(legacy_state / "loops.json", {"poll": {"ts": "2026-11-27T01:00:00Z", "ok": True, "detail": "ok"}})
+    util.write_json(legacy_state / "skipped.json", {
+        "sample#7": {"repo": "sample", "id": "7", "why": "waiting on #8", "since": "2026-11-27T02:00:00Z", "blocker_kind": "dependency_wait"},
+        "legacy#1": {"why": "old skip", "since": "2026-11-26T00:00:00Z"},
+    })
+    util.write_json(legacy_state / "pr_seen.json", {"https://github.com/owner/sample/pull/5": "2026-11-27T03:00:00Z"})
+    util.write_json(legacy_state / "triage.json", {"refreshed": "2026-11-27T04:00:00Z", "posted": "2026-11-27T04:01:00Z"})
+
+    db.migrate()
+    with db.reader() as c:
+        assert c.execute("PRAGMA user_version").fetchone()[0] == db.LATEST
+        assert loop_store.loop_marks(connect=lambda: db.reader())["poll"]["ts"] == "2026-11-27T01:00:00Z"
+        blocked = source_store.blocked_tickets(connect=lambda: db.reader())
+        assert blocked["sample#7"]["since"] == "2026-11-27T02:00:00Z" and blocked["sample#7"]["blocker_kind"] == "dependency_wait"
+        assert blocked["legacy#1"]["since"] == "2026-11-26T00:00:00Z" and blocked["legacy#1"]["repo"] == ""
+        assert source_store.cursor("pr-comments-sample", connect=lambda: db.reader())["value"] == "2026-11-27T03:00:00Z"
+        assert triage_store.board_meta(connect=lambda: db.reader())["posted"] == "2026-11-27T04:01:00Z"
+        assert source_store.cursor("triage-owner-sample", connect=lambda: db.reader()) is not None
+        assert source_store.cursor("triage:owner/sample", connect=lambda: db.reader()) is None
+
+    # With a running older process (schema_version < SOURCES_CUTOVER_SCHEMA) holding a live lease,
+    # legacy files MUST stay
+    with db.tx() as c:
+        old_lease = int(c.execute(
+            "INSERT INTO leases (run_id, device, created, expires, schema_version) "
+            "VALUES ('old-live-1', 'local', '2026-11-28T00:00:00Z', '2099-01-01T00:00:00Z', ?)",
+            (db.SOURCES_CUTOVER_SCHEMA - 1,),
+        ).lastrowid)
+        c.execute(
+            "INSERT INTO runs (id, kind, repo, issue_key, status, started, pid, lease_id, schema_version, version) "
+            "VALUES ('old-live-1', 'miner', 'sample', '', 'running', '2026-11-28T00:00:00Z', ?, ?, ?, 1)",
+            (os.getpid(), old_lease, db.SOURCES_CUTOVER_SCHEMA - 1),
+        )
+    with (
+        mock.patch.object(util, "online", return_value=True),
+        mock.patch.object(heartbeat.alerts, "raise_alert", return_value=""),
+        mock.patch.object(heartbeat.alerts, "clear_alert", return_value=""),
+    ):
+        heartbeat.run()
+    for fname in paths.LEGACY_STATE_JSON_FILES:
+        assert (legacy_state / fname).exists(), f"{fname} should remain while older process runs"
+
+    # Once older process settles, heartbeat.run() deletes all four legacy JSON files
+    with db.tx() as c:
+        c.execute("UPDATE leases SET released = '2026-11-28T00:01:00Z', outcome = 'released' WHERE id = ?", (old_lease,))
+        c.execute("UPDATE runs SET status = 'done', finished = '2026-11-28T00:01:00Z' WHERE id = 'old-live-1'")
+    with (
+        mock.patch.object(util, "online", return_value=True),
+        mock.patch.object(heartbeat.alerts, "raise_alert", return_value=""),
+        mock.patch.object(heartbeat.alerts, "clear_alert", return_value=""),
+    ):
+        heartbeat.run()
+    for fname in paths.LEGACY_STATE_JSON_FILES:
+        assert not (legacy_state / fname).exists(), f"{fname} should be retired"
+
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_passed_over_blocked_dependency_wait_and_slot_transitions(self):
+        res = self._run_child(r"""
+other_dir = ROOT / "other_sample"
+replay.sample(other_dir, adw=True)
+other_repo = other_dir / "repo"
+extra = (
+    '\n[[repo]]\nname = "other"\n'
+    f'path = {json.dumps(str(other_repo))}\n'
+    'tracker = "github"\ngithub = "owner/other"\npipeline = true\n'
+)
+repo_dir, owner, token = setup_sample_home(extra_repos=extra, max_parallel=1)
+
+# Mark another ticket as running on a different line so max_parallel = 1 leaves 0 free global slots
+t99_num = make_task_num("busy", "Busy 99")
+rid_busy = record.start("pipeline", repo="busy", issue="99", issue_key="99", task_id=t99_num, pid=os.getpid())
+
+gh_state = {
+    "sample_fail": False,
+    "dep_open": True,
+}
+
+def fake_issues(repo_gh, label="", **kw):
+    if repo_gh == "owner/sample":
+        if gh_state["sample_fail"]:
+            raise gh.GhError("sample API down")
+        if label == tracker.LABEL:
+            return [{
+                "number": 7, "title": "Child ticket", "body": "Waits on #8\n",
+                "state": "OPEN", "url": "https://github.com/owner/sample/issues/7",
+                "author": {"login": "owner"}, "labels": [{"name": tracker.LABEL}],
+            }]
+        return []
+    if repo_gh == "owner/other":
+        if label == tracker.LABEL:
+            return [{
+                "number": 9, "title": "Ready in other", "body": "No deps",
+                "state": "OPEN", "url": "https://github.com/owner/other/issues/9",
+                "author": {"login": "owner"}, "labels": [{"name": tracker.LABEL}],
+            }]
+        return []
+    return []
+
+def fake_issue(repo_gh, number):
+    if repo_gh == "owner/sample" and int(number) == 8:
+        return {
+            "number": 8, "title": "Blocker", "body": "Parent",
+            "state": "OPEN" if gh_state["dep_open"] else "CLOSED",
+            "url": "https://github.com/owner/sample/issues/8",
+            "author": {"login": "owner"}, "labels": [], "comments": [],
+        }
+    for i in fake_issues(repo_gh, tracker.LABEL):
+        if int(i["number"]) == int(number):
+            return {**i, "comments": []}
+    raise gh.GhError("not found")
+
+def fake_gh_json(args, **kw):
+    if args[:2] == ["api", "graphql"]:
+        return [{"data": {"repository": {"issue": {"closedByPullRequestsReferences": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}}]
+    if args[:1] == ["api"] and len(args) >= 2:
+        endpoint = args[1]
+        if endpoint.endswith("/parent"):
+            raise gh.GhError("HTTP 404")
+        parts = endpoint.split("/")
+        if len(parts) == 5 and parts[0] == "repos" and parts[3] == "issues":
+            repo_gh = f"{parts[1]}/{parts[2]}"
+            num = int(parts[4])
+            iss = fake_issue(repo_gh, num)
+            return {**iss, "id": num, "state": iss["state"].lower(), "repository_url": f"https://api.github.com/repos/{repo_gh}"}
+    raise AssertionError(f"unexpected gh_json call: {args!r}")
+
+with (
+    mock.patch.object(gh, "issues", side_effect=fake_issues),
+    mock.patch.object(gh, "issue", side_effect=fake_issue),
+    mock.patch.object(gh, "gh_json", side_effect=fake_gh_json),
+    mock.patch.object(gh, "me", return_value="owner"),
+    mock.patch.object(gh, "prs", return_value=[]),
+    mock.patch.object(outcomes, "sync_outcomes"),
+    mock.patch.object(outcomes, "sync_moves"),
+    mock.patch.object(outcomes, "sync_landings"),
+    mock.patch.object(poll, "settle_abandoned_runs"),
+    mock.patch.object(poll, "retry_scratch"),
+    mock.patch.object(poll, "slots_free_to_start", return_value=0),
+    mock.patch.object(poll, "spawn_run", side_effect=AssertionError("should not spawn while slot full")),
+    mock.patch.object(util, "online", return_value=True),
+):
+    attn_before = inbox.open_count()
+    assert poll.poll() == 0
+
+    with db.reader() as c:
+        rows1 = {(r["repo"], r["issue"]): dict(r) for r in c.execute("SELECT * FROM passed_over")}
+    assert rows1[("sample", "7")]["kind"] == "blocked"
+    assert rows1[("sample", "7")]["blocker_kind"] == tracker.DEPENDENCY_WAIT
+    assert rows1[("sample", "7")]["why"]
+    first_since = rows1[("sample", "7")]["since"]
+    assert rows1[("other", "9")]["kind"] == "slot"
+
+    # #7 appears only in dependency_waits panel, NO skipped:sample#7 inbox item, attention count unchanged
+    live1 = board.live_board(None)
+    assert any(r["ticket"] == "sample#7" for r in live1["dependency_waits"]["rows"]), live1["dependency_waits"]
+    assert inbox_store.get_open_by_subject("skipped:sample#7") is None
+    assert inbox.open_count() == attn_before
+
+    # Poll 2: gh.GhError for sample keeps #7's row, first_since, and classification without creating inbox item
+    gh_state["sample_fail"] = True
+    assert poll.poll() == 1
+    with db.reader() as c:
+        rows2 = {(r["repo"], r["issue"]): dict(r) for r in c.execute("SELECT * FROM passed_over")}
+    assert rows2[("sample", "7")]["kind"] == "blocked"
+    assert rows2[("sample", "7")]["since"] == first_since
+    assert rows2[("sample", "7")]["blocker_kind"] == tracker.DEPENDENCY_WAIT
+    assert inbox_store.get_open_by_subject("skipped:sample#7") is None
+
+    # Poll 3: #8 closes -> #7 becomes slot with empty blocker_kind, removed from dependency_waits, other#9 slot stays
+    gh_state["sample_fail"] = False
+    gh_state["dep_open"] = False
+    assert poll.poll() == 0
+    with db.reader() as c:
+        rows3 = {(r["repo"], r["issue"]): dict(r) for r in c.execute("SELECT * FROM passed_over")}
+    assert rows3[("sample", "7")]["kind"] == "slot", rows3
+    assert (rows3[("sample", "7")]["blocker_kind"] or "") == ""
+    assert rows3[("other", "9")]["kind"] == "slot"
+    live3 = board.live_board(None)
+    assert not any(r["ticket"] == "sample#7" for r in live3["dependency_waits"]["rows"]), live3["dependency_waits"]
+
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
 
 
 class FloorUiTests(unittest.TestCase):

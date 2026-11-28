@@ -44,6 +44,32 @@ def loop_marks(connect=reader) -> dict[str, dict]:
             for r in rows if r.get("mark_at")}
 
 
+def apply_marks_expand(conn) -> None:
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(loop_state)")}
+    for col, col_type in (("mark_ok", "INTEGER"), ("mark_detail", "TEXT"), ("mark_at", "TEXT")):
+        if col not in existing:
+            conn.execute(f"ALTER TABLE loop_state ADD COLUMN {col} {col_type}")  # noqa: S608
+
+
+def mark_loop(name: str, ok: bool, detail: str = "", *, at: str | None = None, c=None) -> None:
+    stamp = at or util.iso()
+    args = (name, int(bool(ok)), (detail or "")[:200], stamp, stamp)
+    sql = (
+        "INSERT INTO loop_state (loop, mark_ok, mark_detail, mark_at, updated) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT (loop) DO UPDATE SET "
+        "mark_ok = excluded.mark_ok, "
+        "mark_detail = excluded.mark_detail, "
+        "mark_at = excluded.mark_at, "
+        "updated = excluded.updated"
+    )
+    if c is not None:
+        c.execute(sql, args)
+        return
+    with db() as conn:
+        conn.execute(sql, args)
+
+
 def set_loop_state(name: str, **fields) -> None:
     validate_columns(fields, LOOP_STATE_UPDATABLE_FIELDS, "loop_state")
     if "data" in fields:

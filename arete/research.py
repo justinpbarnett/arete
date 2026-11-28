@@ -334,7 +334,7 @@ def tidy() -> None:
 
 
 def source_of(cfg: config.Config, r: dict) -> triage.TriageSource | None:
-    return next((s for s in triage.sources(cfg) if s.name == r["source"]), None)
+    return next((s for s in triage.sources(cfg) if r["source"] in (s.name, s.source_id)), None)
 
 
 def candidate(r: dict) -> triage.Candidate:

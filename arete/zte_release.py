@@ -226,8 +226,8 @@ def heartbeat_fresh(at: str) -> bool:
 def health(install: Installation, sha: str, *, after: str = "", old_pid: int = 0,
            until: datetime | None = None) -> dict:
     root = verify_runtime(install, sha, until=until)
-    beat = util.read_json(paths.STATE_DIR / "serve.json", {})
-    server = util.read_json(paths.STATE_DIR / "server.json", {})
+    beat = util.read_json(paths.SERVE_BEAT_FILE, {})
+    server = util.read_json(paths.SERVER_FILE, {})
     pid = beat.get("pid")
     pilot.require(beat.get("engine") == server.get("engine") == sha[:12] and pid == server.get("pid")
                   and pid != old_pid and util.pid_alive(pid) and beat.get("schema") == install.schema

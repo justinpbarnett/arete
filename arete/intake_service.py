@@ -59,7 +59,7 @@ def get_item(item_id: str, *, connect=foundation.reader) -> dict:
     row = intake_store.get_item(item_id, connect=connect)
     if row is None:
         raise contract.Problem("not_found", f"No intake item {item_id}")
-    candidates = intake_store.candidates_for(row["num"], connect=connect)
+    candidates = intake_store.candidates_for(row["num"], connect=connect, raw_body=intake_store.raw_text(row))
     return {"item": intake_store.public_item(row), "candidates": candidates}
 
 
@@ -331,7 +331,7 @@ def extract_item(item_id: str, actor: str, *, cfg: config.Config | None = None) 
         )
         updated_item = intake_store.get_item_conn(c, item["num"])
         assert updated_item is not None
-        saved_candidates = intake_store.candidates_for_conn(c, item["num"])
+        saved_candidates = intake_store.candidates_for_conn(c, item["num"], raw_body=raw_text)
         with principals.acting(actor):
             events.emit(
                 "intake.extracted",
@@ -655,7 +655,7 @@ def accept_item(item_id: str, values: dict, actor: str) -> dict:
         else:
             updated_item = item
 
-        updated_candidates = intake_store.candidates_for_conn(c, item["num"])
+        updated_candidates = intake_store.candidates_for_conn(c, item["num"], raw_body=raw_text)
         return {
             "item": intake_store.public_item(updated_item),
             "candidates": updated_candidates,
@@ -716,7 +716,9 @@ def dismiss_item(item_id: str, values: dict, actor: str) -> dict:
 
         updated_item = intake_store.get_item_conn(c, item["num"])
         assert updated_item is not None
-        updated_candidates = intake_store.candidates_for_conn(c, item["num"])
+        updated_candidates = intake_store.candidates_for_conn(
+            c, item["num"], raw_body=intake_store.raw_text(updated_item)
+        )
         with principals.acting(actor):
             events.emit(
                 "intake.changed",

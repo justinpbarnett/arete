@@ -229,6 +229,9 @@ INTAKE_BACKFILL_SCHEMA = 78
 INTAKE_SEEN_CONTRACT_SCHEMA = 79
 MONEY_CONTRACT_SCHEMA = 80
 RUN_STREAMS_SCHEMA = 81
+RUNS_ARM_SCHEMA = 82
+SOURCES_CUTOVER_SCHEMA = 83
+INTAKE_FILES_MINER_SCHEMA = 84
 TASK_ADMISSION_CAPABILITY = "task_admission_v1"
 ACTIVE_LINE_VALIDATOR_CAPABILITY = "active_line_validator_v1"
 MONEY_INTEGER_READERS_CAPABILITY = "money_integer_readers_v1"
@@ -261,7 +264,9 @@ NEEDED = max(m.n for m in _CHAIN if m.phase != "contract"
                              SOURCES_EXPAND_SCHEMA, SOURCES_BACKFILL_SCHEMA,
                              MONEY_EXPAND_SCHEMA, MONEY_BACKFILL_SCHEMA,
                              RUNS_FOREIGN_KEYS_SCHEMA, RUN_LEASES_SCHEMA,
-                             INTAKE_EXPAND_SCHEMA, INTAKE_BACKFILL_SCHEMA, RUN_STREAMS_SCHEMA))
+                             INTAKE_EXPAND_SCHEMA, INTAKE_BACKFILL_SCHEMA,
+                             RUN_STREAMS_SCHEMA, RUNS_ARM_SCHEMA,
+                             SOURCES_CUTOVER_SCHEMA, INTAKE_FILES_MINER_SCHEMA))
 MIGRATE_WAIT_SECONDS = 60
 _CHECKED = set()
 _OWNER = threading.local()
@@ -836,7 +841,9 @@ def workspace_store_is_new():
     from .. import install, serve_guard
 
     scaffolding = {paths.DB_FILE, paths.RUNS_DIR, paths.WORKTREES_DIR, paths.LOCKS_DIR, paths.LOG_DIR,
-                   paths.DB_FILE.with_name(paths.SERVE_BEAT_FILE.name), paths.SERVER_FILE, paths.backups_dir(),
+                   paths.DB_FILE.with_name(paths.SERVE_BEAT_FILE.name), paths.SERVER_FILE,
+                   paths.state_path(paths.HOST_ID_FILE),
+                   paths.backups_dir(),
                    paths.DB_FILE.parent / serve_guard.RECEIPT, install.serve_guard_file(),
                    *(paths.DB_FILE.with_name(paths.DB_FILE.name + suffix) for suffix in ("-wal", "-shm", "-journal"))}
     expected = {path.absolute() for path in scaffolding}
@@ -967,12 +974,12 @@ def migrate(contracts=True, *, workspace_snapshots: Path | None = None, through:
                     raise migrations.Refused(f"{migration.name}: {e}") from e
                 if migration.n == DEVICES_CONTRACT_SCHEMA:
                     with suppress(OSError):
-                        (paths.STATE_DIR / "devices.json").unlink()
+                        paths.state_path(paths.DEVICES_FILE).unlink()
                 elif migration.n == MONEY_CONTRACT_SCHEMA:
                     with suppress(OSError):
-                        (paths.STATE_DIR / "price-snapshot.json").unlink()
+                        paths.state_path(paths.PRICE_SNAPSHOT_FILE).unlink()
                     with suppress(OSError):
-                        paths.DB_FILE.with_name("price-snapshot.json").unlink()
+                        paths.DB_FILE.with_name(paths.PRICE_SNAPSHOT_FILE.name).unlink()
                 version = migration.n
                 print(f"applied {migration.name}", flush=True)
             backup.finish_restore()

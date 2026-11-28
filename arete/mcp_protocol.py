@@ -41,6 +41,15 @@ def marked(text):
     return f"<untrusted>{escape(text, quote=False)}</untrusted>"
 
 
+def _object_schema(schema):
+    if "properties" in schema or "anyOf" not in schema:
+        return schema
+    for branch in schema["anyOf"]:
+        if isinstance(branch, dict) and "properties" in branch:
+            return branch
+    return schema
+
+
 def untrusted(value, schema=None, field=None, *, selectors=True):
     schema = schema or {}
     if isinstance(value, str):
@@ -50,7 +59,7 @@ def untrusted(value, schema=None, field=None, *, selectors=True):
     if isinstance(value, (list, tuple)):
         return [untrusted(item, schema.get("items"), selectors=selectors) for item in value]
     if isinstance(value, dict):
-        fields = schema.get("properties", {})
+        fields = _object_schema(schema).get("properties", {})
         return {key if key in fields else marked(str(key)): untrusted(item, fields.get(key), key, selectors=selectors)
                 for key, item in value.items()}
     if value is None or isinstance(value, (bool, int, float)):
