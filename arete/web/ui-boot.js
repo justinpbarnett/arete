@@ -5,7 +5,7 @@ import { current, listen } from "./ui-router.js";
 import { visit } from "./ui-data.js";
 import { live, connectivity, readFault, runView, screenReads } from "./ui-live.js";
 import { applyQueue } from "./ui-run.js";
-import { promptsView, retryPrompts, syncPrompts } from "./ui-prompts.js";
+import { observePromptSignals, retryPrompts, syncPrompts } from "./ui-prompts.js";
 import { startKeys, marks, screenKeys, pending, sheet, mode, connection, readRetry, activatePane } from "./ui-keys.js";
 import { configurePalette, globalCommands } from "./ui-palette.js";
 import { actions, dispatch } from "./ui-actions.js";
@@ -62,7 +62,7 @@ effect(() => {
   const runs = runView.value;
   triageAndonCount.value;
   observeBoardSignals();
-  const prompts = promptsView.value;
+  const prompts = observePromptSignals();
   consoleOpen.value;
   const runFault = selected.screen === "run" && (runs.queueError || runs.detailError);
   const promptFault = selected.screen === "prompts" && Boolean(prompts.listError || prompts.detailError);

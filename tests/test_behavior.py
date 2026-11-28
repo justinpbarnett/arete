@@ -27300,9 +27300,11 @@ assert.match(focusText, /used by feature · implement/);
 assert.match(focusText, /41 runs in 7d/);
 assert.match(focusText, /pass 88%/);
 assert.doesNotMatch(focusText, /per run/);
-assert.match(focusJson, /"class":"pr-ln"/);
-assert.match(focusJson, /"class":"pr-code"/);
-assert.match(focusText, /A very long second line that wraps cleanly\\./);
+assert.match(focusJson, /"component":"PromptCodeEditor"/);
+assert.match(focusJson, /A very long second line that wraps cleanly\\./);
+assert.match(focusText, /Save as override/);
+assert.match(focusText, /Revert to default/);
+assert.match(focusText, /Against default/);
 assert.doesNotMatch(focusJson, /"type":"textarea"/);
 
 const crumbsText = textOf(expand(PromptCrumbs({ route, view })));
@@ -27310,6 +27312,7 @@ assert.match(crumbsText, /Arete.*Prompts.*build\\.md/);
 
 const shellJson = JSON.stringify(expand(Shell({ route, snapshot: {}, resources: {}, prompts: view })));
 assert.match(shellJson, /"class":"pr-crumbs"/);
+assert.match(shellJson, /"data-pane":"auxiliary"/);
 
 const loopRoute = parse("#prompts/loops/mine/loop.toml");
 assert.equal(parseLoopTarget(promptPath(loopRoute), view.loops).name, "mine");
@@ -27319,6 +27322,8 @@ const loopTree = expand(PromptFocus({ route: loopRoute, view: promptsView.value 
 const loopFocusJson = JSON.stringify(loopTree);
 const loopFocusText = textOf(loopTree);
 assert.match(loopFocusJson, /"data-readonly":"true"/);
+assert.match(loopFocusJson, /"class":"pr-ln"/);
+assert.match(loopFocusJson, /"class":"pr-code"/);
 assert.match(loopFocusText, /Mine lessons/);
 assert.match(loopFocusText, /Description/);
 assert.match(loopFocusText, /Used by/);
@@ -27330,6 +27335,401 @@ const beforeCalls = calls.length;
 notifyNewPrompt();
 assert.equal(notice.value, NEW_PROMPT_NOTICE);
 assert.equal(calls.length, beforeCalls);
+
+stopPrompts();
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            cwd=root,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class PromptEditorUiTests(unittest.TestCase):
+    def test_prompt_editor_assets_served_csp_and_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        vendor_path = root / "arete" / "web" / "vendor-codemirror.js"
+        editor_path = root / "arete" / "web" / "ui-prompt-editor.js"
+        licenses_path = root / "arete" / "web" / "vendor-LICENSES.md"
+        vendor_text = vendor_path.read_text(encoding="utf-8")
+        editor_text = editor_path.read_text(encoding="utf-8")
+        licenses_text = licenses_path.read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        self.assertIn("/vendor-codemirror.js", served)
+        self.assertIn("/ui-prompt-editor.js", served)
+        self.assertEqual(served["/vendor-codemirror.js"][0], vendor_text.encode("utf-8"))
+        self.assertEqual(served["/ui-prompt-editor.js"][0], editor_text.encode("utf-8"))
+        first_line = vendor_text.splitlines()[0]
+        for token in ("@codemirror/state 6.4.1", "@codemirror/view 6.26.3", "@codemirror/commands 6.5.0"):
+            self.assertIn(token, first_line)
+        self.assertNotIn('createElement("style")', vendor_text)
+        self.assertNotIn("createElement('style')", vendor_text)
+        self.assertIn("adoptedStyleSheets", vendor_text)
+        self.assertIn("vendor-codemirror.js", licenses_text)
+        for token in ("@codemirror/state", "@codemirror/view", "@codemirror/commands", "6.4.1", "6.26.3", "6.5.0", "MIT"):
+            self.assertIn(token, licenses_text)
+        for forbidden in ("style=", "innerHTML", "insertAdjacentHTML"):
+            self.assertNotIn(forbidden, editor_text, f"ui-prompt-editor.js must not contain {forbidden}")
+
+    def test_prompt_editor_save_diff_errors_and_revert_offline(self):
+        root = Path(__file__).resolve().parents[1]
+        script = """
+import assert from "node:assert/strict";
+import {
+  buildOverrideBody,
+  clearAllUnsaved,
+  computeLineDiff,
+  isPromptDirty,
+  parseCheckProblems,
+  revertPromptToDefault,
+  savePromptOverride,
+  setUnsavedText,
+  splitFrontMatter,
+  unsavedText,
+} from "./arete/web/ui-prompt-editor.js";
+import { confirmReason, reasonBox } from "./arete/web/ui-actions.js";
+import { notice, staleWrite } from "./arete/web/ui-notice.js";
+import { undo } from "./arete/web/ui-undo.js";
+
+const engineRaw = "---\\nschema: 1\\ninputs: [repo]\\n---\\nLine 1\\nLine 2\\nLine 3\\nLine 4\\nLine 5\\n";
+const overrideRaw = "---\\nschema: 1\\noverrides: arete/prompts/build.md\\nbase: sha256:abc\\ninputs: [repo]\\n---\\nLine 1\\nLine 2\\nLine 3\\nLine 4\\nLine 5\\n";
+assert.equal(splitFrontMatter(engineRaw).isOverride, false);
+assert.equal(splitFrontMatter(overrideRaw).isOverride, true);
+assert.equal(buildOverrideBody("Edited body\\n", engineRaw), "Edited body\\n");
+assert.ok(buildOverrideBody("Edited body\\n", overrideRaw).startsWith("---\\nschema: 1\\noverrides: arete/prompts/build.md"));
+
+const baseBody = "L1\\nL2\\nL3\\nL4\\nL5\\nL6\\n";
+const editedBody = "L1\\nL2\\nL3\\nADDED\\nL4\\nL5\\nL6\\n";
+assert.equal(computeLineDiff(baseBody, baseBody, 2).equal, true);
+const diff = computeLineDiff(baseBody, editedBody, 2);
+assert.equal(diff.equal, false);
+assert.deepEqual(
+  diff.lines.filter((l) => l.kind !== "hunk").map((l) => `${l.mark}${l.text}`),
+  [" L2", " L3", "+ADDED", " L4", " L5"],
+);
+
+setUnsavedText("prompts/build.md", editedBody, baseBody);
+assert.equal(isPromptDirty("prompts/build.md"), true);
+assert.equal(unsavedText("prompts/build.md"), editedBody);
+setUnsavedText("prompts/build.md", baseBody, baseBody);
+assert.equal(isPromptDirty("prompts/build.md"), false);
+
+const calls = [];
+let mode = "ok";
+globalThis.fetch = async (url, options = {}) => {
+  const target = String(url);
+  const method = options.method || "GET";
+  const body = options.body ? JSON.parse(options.body) : null;
+  calls.push({ url: target, method, body, key: options.headers?.get?.("Idempotency-Key") ?? options.headers?.["Idempotency-Key"] });
+  if (method === "PUT" && target === "/api/v1/config/prompt/build/draft") {
+    if (mode === "undeclared") {
+      return Response.json({
+        draft: { id: "CD-9", state: "invalid" },
+        report: { ok: false, gate: "A", stages: [{ name: "prompt", ok: false, problems: ["input_undeclared: prompts/build.md: undeclared input(s) secret_var"] }] },
+      }, { status: 201 });
+    }
+    return Response.json({ draft: { id: "CD-10", state: "valid" }, report: { ok: true, gate: "A", stages: [] } }, { status: 201 });
+  }
+  if (method === "POST" && target === "/api/v1/config/prompt/build/activate") {
+    if (mode === "conflict") {
+      return Response.json({ code: "version_conflict", error: "Version conflict", current: { version: 6 } }, { status: 409 });
+    }
+    return Response.json({ draft: { id: "CD-10", state: "active" }, commit: "abc1234", version: 6 }, { status: 200 });
+  }
+  if (method === "DELETE" && target === "/api/v1/config/prompt/build") {
+    return Response.json({ version: 7, previous_version: 6, previous_content_version: "prompt/build@deadbeef", tombstone: "prompt/build@deleted" }, { status: 200 });
+  }
+  if (method === "POST" && target === "/api/v1/config/prompt/build/rollback") {
+    return Response.json({ version: 8, commit: "def5678", draft: { id: "CD-11", state: "active" } }, { status: 200 });
+  }
+  return Response.json({ error: "unexpected" }, { status: 404 });
+};
+
+const detail = { kind: "prompt", name: "build", path: "prompts/build.md", level: "config", version: 5, content_version: "prompt/build@111111", overrides: "arete/prompts/build.md", content: overrideRaw };
+setUnsavedText(detail.path, editedBody, baseBody);
+let shownProblems = [];
+const resOk = await savePromptOverride({ detail, title: "build.md", editorText: editedBody, onProblems: (p) => { shownProblems = p; } });
+assert.equal(resOk.ok, true);
+assert.equal(calls.length, 2);
+assert.equal(calls[0].method, "PUT");
+assert.equal(calls[0].body.level, "config");
+assert.equal(calls[0].body.base_version, 5);
+assert.ok(calls[0].key);
+assert.equal(calls[1].method, "POST");
+assert.equal(calls[1].body.draft, "CD-10");
+assert.equal(calls[1].body.base_version, 5);
+assert.equal(notice.value, "Saved build.md as a local override · u to undo");
+assert.equal(isPromptDirty(detail.path), false);
+await undo();
+assert.equal(calls.at(-1).url, "/api/v1/config/prompt/build/rollback");
+assert.equal(calls.at(-1).body.to, "prompt/build@111111");
+assert.equal(calls.at(-1).body.base_version, 6);
+
+mode = "undeclared";
+const beforeBad = calls.length;
+setUnsavedText(detail.path, "Use $secret_var\\n", baseBody);
+const resBad = await savePromptOverride({ detail, title: "build.md", editorText: "Use $secret_var\\n", onProblems: (p) => { shownProblems = p; } });
+assert.equal(resBad.ok, false);
+assert.equal(calls.length, beforeBad + 1);
+assert.equal(shownProblems.length, 1);
+assert.equal(shownProblems[0].code, "input_undeclared");
+assert.equal(shownProblems[0].path, "prompts/build.md");
+assert.equal(isPromptDirty(detail.path), true);
+
+mode = "conflict";
+staleWrite.value = "";
+const resStale = await savePromptOverride({ detail, title: "build.md", editorText: "Use $repo\\n", onProblems: () => {} });
+assert.equal(resStale.conflict, true);
+assert.match(staleWrite.value, /item changed/);
+assert.equal(isPromptDirty(detail.path), true);
+staleWrite.value = "";
+
+mode = "ok";
+revertPromptToDefault({ detail: { ...detail, version: 6 }, title: "build.md" });
+assert.ok(reasonBox.value);
+reasonBox.value = { ...reasonBox.value, text: "back to default" };
+await confirmReason();
+assert.equal(reasonBox.value, null);
+assert.equal(calls.at(-1).method, "DELETE");
+assert.equal(calls.at(-1).url, "/api/v1/config/prompt/build");
+assert.equal(calls.at(-1).body.why, "back to default");
+assert.match(notice.value, /Reverted build\\.md to default · u to undo/);
+await undo();
+assert.equal(calls.at(-1).method, "POST");
+assert.equal(calls.at(-1).url, "/api/v1/config/prompt/build/rollback");
+assert.equal(calls.at(-1).body.to, "prompt/build@deadbeef");
+assert.equal(calls.at(-1).body.base_version, 7);
+
+const parsed = parseCheckProblems(null, "prompts/build.md", { status: 422, code: "validation", message: "input_undeclared: prompts/build.md: undeclared input(s) foo" });
+assert.equal(parsed[0].code, "input_undeclared");
+clearAllUnsaved();
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            cwd=root,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class PromptHistoryChatUiTests(unittest.TestCase):
+    def test_prompt_history_and_chat_assets_served_and_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        history_path = root / "arete" / "web" / "ui-prompt-history.js"
+        chat_path = root / "arete" / "web" / "ui-prompt-chat.js"
+        history_text = history_path.read_text(encoding="utf-8")
+        chat_text = chat_path.read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        self.assertIn("/ui-prompt-history.js", served)
+        self.assertIn("/ui-prompt-chat.js", served)
+        self.assertEqual(served["/ui-prompt-history.js"][0], history_text.encode("utf-8"))
+        self.assertEqual(served["/ui-prompt-chat.js"][0], chat_text.encode("utf-8"))
+        for endpoint in ("/ask", "/try", "/promote", "/activate", "/discard"):
+            self.assertIn(endpoint, chat_text, f"ui-prompt-chat.js must reference {endpoint}")
+        for label, content in (("ui-prompt-history.js", history_text), ("ui-prompt-chat.js", chat_text)):
+            for forbidden in ("style=", "innerHTML", "insertAdjacentHTML"):
+                self.assertNotIn(forbidden, content, f"{label} must not contain {forbidden}")
+
+    def test_prompt_history_compare_ask_accept_try_discard_promote_offline(self):
+        root = Path(__file__).resolve().parents[1]
+        script = """
+import assert from "node:assert/strict";
+import { parse } from "./arete/web/ui-router.js";
+import { PromptHistory, compareHeading, normalizeVersionEntries } from "./arete/web/ui-prompt-history.js";
+import {
+  PromptChat,
+  acceptProposal,
+  askPromptChange,
+  discardProposal,
+  extractTrialRuns,
+  extractTrySteps,
+  isVersionConflictRun,
+  promotePromptToDefault,
+  tryProposal,
+} from "./arete/web/ui-prompt-chat.js";
+import {
+  PromptAuxiliary,
+  PromptFocus,
+  promptsView,
+  selectVersionCompare,
+  stopPrompts,
+  syncPrompts,
+} from "./arete/web/ui-prompts.js";
+import { cancelReason, confirmReason, reasonBox } from "./arete/web/ui-actions.js";
+import { notice } from "./arete/web/ui-notice.js";
+import { undo } from "./arete/web/ui-undo.js";
+
+const expand = (node) => {
+  if (node == null || typeof node === "boolean") return null;
+  if (Array.isArray(node)) return node.map(expand);
+  if (typeof node !== "object") return node;
+  if (typeof node.type === "function") {
+    return node.type.prototype?.render ? { component: node.type.name, props: node.props } : expand(node.type(node.props));
+  }
+  return { type: node.type, props: { ...node.props, children: expand(node.props?.children) } };
+};
+const textOf = (node) => {
+  if (node == null || typeof node === "boolean") return "";
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  if (typeof node !== "object") return String(node);
+  return textOf(node.props?.children);
+};
+
+const entriesPayload = {
+  versions: ["aaa", "bbb"],
+  entries: [
+    { version: 5, content_version: "prompt/build@555", commit_sha: "aaa", origin: "config", author: "u:owner", source: "draft", note: "tighten verify rule", at: "2026-11-11T17:42:00Z", live: true },
+    { version: 4, content_version: "prompt/build@444", commit_sha: "bbb", origin: "engine", author: "main", source: "engine", note: "default engine build", at: "2026-11-10T12:00:00Z", live: false },
+  ],
+};
+const rows = normalizeVersionEntries(entriesPayload);
+assert.equal(rows.length, 2);
+assert.equal(rows[0].id, "v5");
+assert.equal(rows[0].label, "override");
+assert.equal(rows[0].live, true);
+assert.equal(rows[1].id, "v4");
+assert.equal(rows[1].label, "default");
+assert.equal(compareHeading(rows[1], rows[0]), "v4 against live v5");
+
+const histTree = expand(PromptHistory({ entries: rows, compareSelector: "", loading: false, error: null }));
+const histJson = JSON.stringify(histTree);
+assert.match(histJson, /pr-ver-live/);
+assert.match(textOf(histTree), /v5.*override · live.*v4.*default/);
+
+assert.deepEqual(extractTrySteps(["feature · implement", "repair · implement", "revise · revise"], "build"), ["implement", "revise"]);
+assert.deepEqual(extractTrialRuns({ trial_runs: ["r-try-1", "r-try-2"] }), ["r-try-1", "r-try-2"]);
+assert.equal(isVersionConflictRun({ status: "failed", summary: "version_conflict: prompt/build is at version 6" }), true);
+assert.equal(isVersionConflictRun({ status: "done", summary: "ok" }), false);
+
+const calls = [];
+let promoteStatus = 501;
+const proposal = {
+  id: "CD-7",
+  kind: "prompt",
+  name: "build",
+  path: "prompts/build.md",
+  base_version: "5",
+  author: "run:r-ask-1/config_ask",
+  instruction: "stop implement after two failed check runs",
+  why: "Adds a two-failure stop rule.",
+  diff: "--- a/prompts/build.md\\n+++ b/prompts/build.md\\n@@ -1,2 +1,3 @@\\n Line 1\\n+Stop after two failed checks.\\n Line 2\\n",
+  state: "valid",
+  check_report: { ok: true, gate: "A", stages: [] },
+  evidence: ["r-trial-1"],
+};
+
+globalThis.location = { hash: "#prompts/arete/prompts/build.md", host: "localhost", protocol: "http:", replace() {} };
+globalThis.fetch = async (url, options = {}) => {
+  const target = String(url);
+  const method = options.method || "GET";
+  const body = options.body ? JSON.parse(options.body) : null;
+  calls.push({ url: target, method, body });
+  if (method === "GET" && target === "/api/v1/config/prompt") {
+    return Response.json({ items: [{ kind: "prompt", name: "build", path: "prompts/build.md", level: "config", version: 5, content_version: "prompt/build@555", overrides: "arete/prompts/build.md" }] });
+  }
+  if (method === "GET" && target === "/api/v1/drafts") return Response.json({ drafts: [proposal] });
+  if (method === "GET" && target === "/api/v1/drafts/CD-7") return Response.json({ draft: proposal });
+  if (method === "GET" && target === "/api/v1/config/loop") return Response.json({ items: [] });
+  if (method === "GET" && target === "/api/v1/config/adw") return Response.json({ items: [{ name: "feature", content: '[[steps]]\\ndo = "implement"\\n' }] });
+  if (method === "GET" && target === "/api/v1/config/library/adw") return Response.json({ item: { content: { step: [{ id: "implement", prompt: "build.md" }] } } });
+  if (method === "GET" && target === "/api/v1/config/prompt/build/versions") return Response.json(entriesPayload);
+  if (method === "GET" && target === "/api/v1/config/prompt/build/diff?from=4&to=5") return Response.json({ diff: "@@ -1,1 +1,2 @@\\n Line 1\\n+Line 2\\n" });
+  if (method === "GET" && target.startsWith("/api/v1/config/prompt/build")) {
+    return Response.json({ item: { kind: "prompt", name: "build", path: "prompts/build.md", level: "config", version: 5, content_version: "prompt/build@555", overrides: "arete/prompts/build.md", content: "Line 1\\nLine 2\\n" } });
+  }
+  if (method === "POST" && target === "/api/v1/config/prompt/build/ask") return Response.json({ run: { id: "r-ask-2", kind: "draft", status: "queued" } }, { status: 202 });
+  if (method === "POST" && target === "/api/v1/config/prompt/build/try") return Response.json({ draft: proposal, ref: "refs/arete/drafts/CD-7", commit: "123", runs: ["r-trial-2"] }, { status: 201 });
+  if (method === "POST" && target === "/api/v1/config/prompt/build/activate") return Response.json({ draft: { ...proposal, state: "active" }, commit: "999", version: 6 }, { status: 200 });
+  if (method === "POST" && target === "/api/v1/config/prompt/build/rollback") return Response.json({ draft: { id: "CD-99", state: "active" }, commit: "888", version: 7 }, { status: 200 });
+  if (method === "POST" && target === "/api/v1/drafts/CD-7/discard") return Response.json({ draft: { ...proposal, state: "discarded" } }, { status: 200 });
+  if (method === "POST" && target === "/api/v1/config/prompt/build/promote") {
+    if (promoteStatus === 501) return Response.json({ code: "outbox_missing", error: "This instance has no outbox configured." }, { status: 501 });
+    return Response.json({ item: { id: 12, kind: "pr", audience: "public", state: "draft" } }, { status: 201 });
+  }
+  return Response.json({ error: "not found" }, { status: 404 });
+};
+
+const route = parse("#prompts/arete/prompts/build.md");
+syncPrompts(route);
+await new Promise((resolve) => setTimeout(resolve, 80));
+
+await selectVersionCompare(rows[1], rows[0]);
+assert.equal(promptsView.value.compare.heading, "v4 against live v5");
+assert.ok(calls.some((c) => c.url === "/api/v1/config/prompt/build/diff?from=4&to=5"));
+const cmpFocusText = textOf(expand(PromptFocus({ route, view: promptsView.value })));
+assert.match(cmpFocusText, /v4 against live v5/);
+await selectVersionCompare(rows[0], rows[0]);
+assert.equal(promptsView.value.compare, null);
+
+const auxTree = expand(PromptAuxiliary({ route, view: promptsView.value }));
+const auxText = textOf(auxTree);
+const auxJson = JSON.stringify(auxTree);
+assert.match(auxText, /Version history/);
+assert.match(auxText, /Ask an agent to change this/);
+assert.match(auxText, /◆ PENDING/);
+assert.match(auxText, /CD-7/);
+assert.match(auxText, /on v5/);
+assert.match(auxText, /stop implement after two failed check runs/);
+assert.match(auxText, /Adds a two-failure stop rule/);
+assert.match(auxJson, /#run\\/r-trial-1/);
+assert.match(auxText, /drafts with config_ask/);
+
+const emptyChatText = textOf(expand(PromptChat({ detail: promptsView.value.detail, title: "build.md", proposal: null })));
+assert.match(emptyChatText, /No pending change for build\\.md\\./);
+
+const failedChatJson = JSON.stringify(expand(PromptChat({
+  detail: promptsView.value.detail,
+  title: "build.md",
+  proposal: { ...proposal, state: "invalid", check_report: { ok: false, gate: "A", stages: [{ name: "prompt", ok: false, problems: ["input_undeclared: prompts/build.md: bad"] }] } },
+})));
+assert.match(failedChatJson, /"data-act":"accept-proposal","disabled":true/);
+
+const askRes = await askPromptChange({ detail: promptsView.value.detail, title: "build.md", instruction: "stop implement after two failed check runs" });
+assert.equal(askRes.ok, true);
+assert.equal(askRes.run.id, "r-ask-2");
+assert.equal(notice.value, "Asked for a change to build.md; nothing saves until you accept");
+
+const tryRes = await tryProposal({ detail: promptsView.value.detail, proposal, usedBy: ["feature · implement"] });
+assert.equal(tryRes.ok, true);
+assert.deepEqual(calls.at(-1).body, { draft: "CD-7", steps: ["implement"] });
+
+const accRes = await acceptProposal({ detail: promptsView.value.detail, title: "build.md", proposal });
+assert.equal(accRes.ok, true);
+assert.equal(notice.value, "Accepted CD-7 into build.md · u to undo");
+await undo();
+assert.equal(calls.at(-1).url, "/api/v1/config/prompt/build/rollback");
+
+discardProposal({ proposal });
+const beforeEmptyDiscard = calls.length;
+await confirmReason();
+assert.equal(calls.length, beforeEmptyDiscard);
+assert.ok(reasonBox.value);
+assert.equal(reasonBox.value.error, "Reason is required");
+reasonBox.value = { ...reasonBox.value, text: "Not needed" };
+await confirmReason();
+assert.equal(reasonBox.value, null);
+assert.equal(calls.at(-1).url, "/api/v1/drafts/CD-7/discard");
+assert.deepEqual(calls.at(-1).body, { reason: "Not needed" });
+cancelReason();
+
+const promOff = await promotePromptToDefault({ detail: promptsView.value.detail, title: "build.md" });
+assert.equal(promOff.outboxMissing, true);
+assert.match(notice.value, /outbox is not on yet/i);
+
+promoteStatus = 201;
+const promOn = await promotePromptToDefault({ detail: promptsView.value.detail, title: "build.md" });
+assert.equal(promOn.ok, true);
+assert.equal(promOn.outboxId, "OB-12");
+const promNoticeJson = JSON.stringify(expand(notice.value));
+assert.match(promNoticeJson, /OB-12/);
+assert.match(promNoticeJson, /#outbox/);
 
 stopPrompts();
 """

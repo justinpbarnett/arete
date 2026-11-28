@@ -133,14 +133,29 @@ export function task() { return { title: "Task", subtitle: "Work, activity and r
 export function intake() { return { title: "Intake", subtitle: "Incoming work", queue: "Intake", focus: "Focus" }; }
 export function outbox() { return { title: "Outbox", subtitle: "Drafts and deliveries waiting for review", queue: "Delivery queue", focus: "Review" }; }
 export function prompts() {
+  const promptBase = (name) => `/api/v1/config/prompt/${encodeURIComponent(name)}`;
   return {
     title: "Prompts",
     subtitle: "Prompt library",
     queue: "Prompts",
     focus: "Prompt",
-    extra: "Details",
+    extra: "History & Agent",
     list: "/api/v1/config/prompt",
-    item: (name, level = "") => `/api/v1/config/prompt/${encodeURIComponent(name)}${level ? `?${new URLSearchParams({ level })}` : ""}`,
+    item: (name, level = "") => `${promptBase(name)}${level ? `?${new URLSearchParams({ level })}` : ""}`,
+    draft: (name) => `${promptBase(name)}/draft`,
+    activate: (name) => `${promptBase(name)}/activate`,
+    rollback: (name) => `${promptBase(name)}/rollback`,
+    versions: (name) => `${promptBase(name)}/versions`,
+    diff: (name, from, to) => {
+      const params = new URLSearchParams();
+      if (from != null && from !== "") params.set("from", String(from));
+      if (to != null && to !== "") params.set("to", String(to));
+      const qs = params.toString();
+      return `${promptBase(name)}/diff${qs ? `?${qs}` : ""}`;
+    },
+    ask: (name) => `${promptBase(name)}/ask`,
+    tryDraft: (name) => `${promptBase(name)}/try`,
+    promote: (name) => `${promptBase(name)}/promote`,
     loops: "/api/v1/config/loop",
     loopFile: (name, file = "", level = "") => {
       const params = new URLSearchParams();
@@ -153,6 +168,8 @@ export function prompts() {
     adw: (name) => `/api/v1/config/adw/${encodeURIComponent(name)}`,
     library: "/api/v1/config/library/adw",
     drafts: "/api/v1/drafts",
+    draftItem: (id) => `/api/v1/drafts/${encodeURIComponent(id)}`,
+    draftDiscard: (id) => `/api/v1/drafts/${encodeURIComponent(id)}/discard`,
     hash: (path = "") => `#prompts${path ? `/${String(path).split("/").filter(Boolean).map(encodeURIComponent).join("/")}` : ""}`,
   };
 }
