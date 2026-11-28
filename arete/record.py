@@ -36,6 +36,8 @@ GZIP_MAGIC = b"\x1f\x8b\x08\x00"
 SETTLE_GRACE_SECONDS = 60
 INTERRUPTED = "stopped before it finished (the Mac restarted, lost power or the process was killed)"
 STOPPED = "stopped by request"
+FOREIGN_END_REASON = "other host"
+FOREIGN_SUMMARY = "interrupted: its serve runs on another host"
 ID_PREFIX = {"pipeline": "pip", "miner": "min", "eval": "eva", "experiment": "exp"}
 FAILS_WHEN_DEAD = ("miner", "eval")
 TICKET_KINDS = ("pipeline",)
@@ -138,6 +140,7 @@ def start(kind: str, *, run_id: str = "", tag: str = "", lock: str = "", resolut
         "restart": restart_val,
         "started_by": actor,
         "payer": payer_val,
+        "host": paths.host_id(),
         **fields,
     }
     blob_rows: tuple[tuple[str, str, int], ...] = ()
@@ -681,14 +684,88 @@ def dead_status(row: dict) -> str:
     return "failed" if row["kind"] in FAILS_WHEN_DEAD else "interrupted"
 
 
+def is_foreign(row: dict | None) -> bool:
+    if not row:
+        return False
+    host = row.get("host")
+    return bool(host) and str(host) != paths.host_id()
+
+
+def _bump_foreign_leases_in_tx(c, run_id: str, lease_id: int | None, now_iso: str) -> list[int]:
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'leases'").fetchone():
+        return []
+    from . import engine_copy, leases
+    from .store import devices as device_store
+
+    if lease_id is not None:
+        rows = c.execute(
+            "SELECT id FROM leases WHERE (id = ? OR run_id = ?) AND released IS NULL ORDER BY id",
+            (int(lease_id), run_id),
+        ).fetchall()
+    else:
+        rows = c.execute(
+            "SELECT id FROM leases WHERE run_id = ? AND released IS NULL ORDER BY id",
+            (run_id,),
+        ).fetchall()
+    woken: list[int] = []
+    for r in rows:
+        lid = int(r["id"])
+        c.execute(
+            "UPDATE leases SET epoch = epoch + 1, released = ?, outcome = 'expired', "
+            "token_hash = '', version = version + 1 WHERE id = ? AND released IS NULL",
+            (now_iso, lid),
+        )
+        device_store.kill_lease_tokens(c, lid, now_iso)
+        updated = dict(c.execute("SELECT * FROM leases WHERE id = ?", (lid,)).fetchone())
+        leases.emit_changed(c, updated)
+        woken.append(lid)
+    if woken and foundation.in_write():
+        for lid in woken:
+            foundation.after_commit(lambda lid=lid: leases.wake(lid))
+        foundation.after_commit(engine_copy.prune_unused)
+    return woken
+
+
+def settle_foreign(row: dict, *, base_version=None, conn=None) -> dict | None:
+    """Settle a running row created by another host's serve without tracker, git, or outbox writes."""
+    run_id = str(row["id"])
+    finished_at = util.iso()
+    fields = {
+        "status": "interrupted",
+        "finished": finished_at,
+        "summary": FOREIGN_SUMMARY,
+        "end_reason": FOREIGN_END_REASON,
+    }
+
+    def _apply(c) -> dict | None:
+        settled = run_store.settle(
+            run_id,
+            fields,
+            end_line=FOREIGN_SUMMARY,
+            base_version=base_version,
+            release_lease=False,
+        )
+        if settled is None:
+            return None
+        _bump_foreign_leases_in_tx(c, run_id, settled.get("lease_id"), finished_at)
+        return settled
+
+    if conn is not None:
+        return _apply(conn)
+    with foundation.tx(fenced=False) as c:
+        return _apply(c)
+
+
 @contextmanager
 def dead(row: dict):
     from . import leases
 
-    yield not leases.is_live(row)
+    yield True if is_foreign(row) else not leases.is_live(row)
 
 
 def interrupt(row: dict, notes: Sequence[str] = (), *, base_version=None) -> dict | None:
+    if is_foreign(row):
+        return settle_foreign(row, base_version=base_version)
     from .store import factory
 
     if factory.interrupted(row["id"]):
@@ -713,6 +790,11 @@ def reap(*, tickets: bool, then: Callable[[dict], None] = lambda row: None, rele
     now_iso = util.iso(now)
     for row in run_store.runs_marked_running():
         if (row["kind"] in TICKET_KINDS) != tickets:
+            continue
+        if is_foreign(row):
+            if done := settle_foreign(row):
+                then(done)
+                settled.append(done)
             continue
         lease_row = (
             device_store.lease_get(int(row["lease_id"]))

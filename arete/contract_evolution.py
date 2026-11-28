@@ -477,7 +477,7 @@ def compare(old, new):
         old.get("minor", 0) < 30 <= new.get("minor", 0)
         and "line.create" in new["operations"]
     )
-    retires_classic_ui_aliases = old.get("minor", 0) < 47 <= new.get("minor", 0)
+    retires_classic_ui_aliases = old.get("minor", 0) < 48 <= new.get("minor", 0)
     old_roles, new_roles = _roles_enum(old["operations"]), _roles_enum(new["operations"])
     additive_roles = bool(old_roles and new_roles and set(old_roles) <= set(new_roles))
     old_charts, new_charts = _insight_charts_enum(old["operations"]), _insight_charts_enum(new["operations"])

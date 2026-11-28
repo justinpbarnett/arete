@@ -17,6 +17,7 @@ from .db import (
     RUN_RETENTION_SCHEMA,
     RUNS_ADW_SCHEMA,
     RUNS_ARM_SCHEMA,
+    RUNS_HOST_FENCE_SCHEMA,
     RUNS_ISSUE_CONTRACT_SCHEMA,
     RUNS_LINEAGE_SCHEMA,
     RUNS_PINS_SCHEMA,
@@ -39,6 +40,7 @@ PINS_RUN_FIELDS = frozenset(("config_commit", "resolved_sha"))
 LINEAGE_RUN_FIELDS = frozenset(("continues", "chain", "restart", "started_by", "payer", "seq"))
 ADW_RUN_FIELDS = frozenset(("adw", "adw_version", "adw_rule"))
 ARM_RUN_FIELDS = frozenset(("arm",))
+HOST_RUN_FIELDS = frozenset(("host", "end_reason"))
 TASK_IDENTITY_RUN_FIELDS = frozenset(("task_id", "issue_key", "capabilities"))
 _CHAT_STEP_RE = re.compile(r"^chat (\d+)(?: (.+))?$")
 
@@ -49,6 +51,12 @@ def has_pins(c) -> bool:
 
 def has_arm(c) -> bool:
     return migration_applied(RUNS_ARM_SCHEMA, c)
+
+
+def has_host(c) -> bool:
+    return migration_applied(RUNS_HOST_FENCE_SCHEMA, c) or (
+        "host" in {r[1] for r in c.execute("PRAGMA table_info(runs)")}
+    )
 
 
 def has_prompt_binding(c) -> bool:
@@ -178,6 +186,8 @@ def filter_run_fields(c, fields: dict) -> dict:
         drop |= ADW_RUN_FIELDS
     if not has_arm(c):
         drop |= ARM_RUN_FIELDS
+    if not has_host(c):
+        drop |= HOST_RUN_FIELDS
     if not has_task_identity(c):
         drop |= TASK_IDENTITY_RUN_FIELDS
     if not drop:
@@ -1126,10 +1136,11 @@ def later_run(repo: str | int, issue: int | str | None, run_id: str | None = Non
 def interrupted_tickets(repo: str) -> list[str]:
     with reader() as c:
         k = seq_col(c)
+        reason_expr = "end_reason" if has_host(c) else "NULL AS end_reason"
         if has_task_identity(c):
             ticket_expr = "issue_key" if not has_issue_column(c) else "COALESCE(issue_key, CAST(issue AS TEXT))"
             rows = c.execute(
-                f"SELECT {ticket_expr} AS ticket, status FROM runs "  # noqa: S608
+                f"SELECT {ticket_expr} AS ticket, status, {reason_expr} FROM runs "  # noqa: S608
                 f"WHERE kind = 'pipeline' AND repo = ? AND task_id IS NOT NULL AND {WHOLE_RUN} "
                 f"AND {k} = (SELECT r2.{k} FROM runs r2 WHERE r2.kind = 'pipeline' "
                 f"AND r2.task_id = runs.task_id AND {WHOLE_RUN} AND {LIVE_RUN} "
@@ -1138,15 +1149,15 @@ def interrupted_tickets(repo: str) -> list[str]:
                 f"ORDER BY started, {k}",
                 (repo,),
             ).fetchall()
-            return [str(r["ticket"]) for r in rows if r["status"] == "interrupted"]
+            return [str(r["ticket"]) for r in rows if r["status"] == "interrupted" and r["end_reason"] != "other host"]
         ic = issue_col(c)
-        rows = c.execute(f"SELECT {ic} AS issue, status FROM runs WHERE kind = 'pipeline' AND repo = ? AND {WHOLE_RUN} "  # noqa: S608
+        rows = c.execute(f"SELECT {ic} AS issue, status, {reason_expr} FROM runs WHERE kind = 'pipeline' AND repo = ? AND {WHOLE_RUN} "  # noqa: S608
                          f"AND {k} = (SELECT r2.{k} FROM runs r2 WHERE r2.kind = 'pipeline' "
                          f"AND r2.repo = runs.repo AND r2.{ic} = runs.{ic} AND {WHOLE_RUN} AND {LIVE_RUN} "
                          f"AND r2.status != 'queued' "
                          f"ORDER BY r2.started DESC, r2.{k} DESC LIMIT 1) "
                          f"ORDER BY started, {k}", (repo,))
-        return [str(r["issue"]) for r in rows if r["status"] == "interrupted"]
+        return [str(r["issue"]) for r in rows if r["status"] == "interrupted" and r["end_reason"] != "other host"]
 
 
 def last_pipeline_starts() -> dict[str, str]:
@@ -1912,7 +1923,8 @@ def settle(run_id: str, fields: dict, end_line: str = "", base_version=None, *, 
                 writes.check_run(run_id, base_version)
             return None
         increments = _close_open_steps_in_tx(c, run_id)
-        settled = writes.update("runs", run_id, fields, expect=("running", "queued"), kind="run.ended",
+        prepared = filter_run_fields(c, fields)
+        settled = writes.update("runs", run_id, prepared, expect=("running", "queued"), kind="run.ended",
                                 base_version=base_version, increments=increments or None)
         if not settled:
             return None

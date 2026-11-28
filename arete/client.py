@@ -721,14 +721,15 @@ def read_response(resp, deadline):
 
 
 def call(method: str, path: str, body: dict | None = None, key: str | None = None,
-         *, deadline: float | None = None, extra_headers: dict[str, str] | None = None) -> dict:
+         *, deadline: float | None = None, extra_headers: dict[str, str] | None = None,
+         where: Server | None = None) -> dict:
     if method != "GET":
         upload_hooks_before_write()
         if key is None:
             key = write_key()
-    if key is not None and method == "POST" and path == "/api/tasks":
+    if key is not None and method == "POST" and path == "/api/tasks" and where is None:
         return keyed_call(body, key, deadline=deadline)
-    where = server(deadline)
+    where = server(deadline, where=where)
     try:
         response = request(method, path, body, key=key, where=where, buffered=True, deadline=deadline,
                            extra_headers=extra_headers)

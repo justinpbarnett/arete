@@ -42,7 +42,38 @@ def latest_run(name_or_run: str) -> str:
 def cmd_serve(args) -> int:
     from .. import serve
 
-    serve.run(with_dashboard=not args.no_dashboard)
+    serve.run(with_dashboard=not args.no_dashboard, adopt=bool(getattr(args, "adopt", False)))
+
+
+def _drain_item_label(row: dict) -> str:
+    rid = str(row.get("id") or "")
+    parts = [p for p in (row.get("repo"), row.get("issue"), row.get("loop")) if p]
+    return f"{rid} ({' '.join(str(p) for p in parts)})" if parts else rid
+
+
+def cmd_drain(args) -> int:
+    if args.off:
+        client.call("DELETE", "/api/v1/serve/drain")
+        print("drain cleared; parked runs stay parked")
+        return 0
+    last_printed: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+    while True:
+        reply = client.call("POST", "/api/v1/serve/drain", {}, extra_headers={"Prefer": "wait=10"})
+        running = reply.get("running") or []
+        sending = reply.get("sending") or []
+        if reply.get("accepted"):
+            key = (tuple(str(r.get("id") or "") for r in running), tuple(str(s.get("id") or "") for s in sending))
+            if key != last_printed:
+                for r in running:
+                    print(f"waiting on {_drain_item_label(r)}", flush=True)
+                for s in sending:
+                    print(f"waiting on outbox {s.get('id')} ({s.get('kind')})", flush=True)
+                last_printed = key
+            continue
+        for r in reply.get("parked") or []:
+            print(f"parked {_drain_item_label(r)}")
+        print("instance drained")
+        return 0
 
 
 def loop_requeue(args) -> int:
@@ -340,7 +371,13 @@ def register(sub) -> None:
 
     p = sub.add_parser("serve", help="the daemon: fire loops on their triggers, run the queues, serve the dashboard")
     p.add_argument("--no-dashboard", action="store_true")
+    p.add_argument("--adopt", action="store_true",
+                   help="claim this state folder for this host, clear move fence, and settle foreign running runs")
     p.set_defaults(fn=cmd_serve)
+
+    p = sub.add_parser("drain", help="refuse new launches, park running pipeline runs, and wait until idle")
+    p.add_argument("--off", action="store_true", help="clear the drain fence; parked runs stay parked")
+    p.set_defaults(fn=cmd_drain)
 
     p = sub.add_parser("devices", help="the devices loops and sessions run on, with their last probe")
     p.add_argument("--probe", metavar="NAME", default="", help="probe one device through serve and print what it found")

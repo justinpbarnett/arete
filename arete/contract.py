@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 47
+MINOR = 48
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -505,7 +505,7 @@ for _error in ERRORS:
     _details = {"unknown_field": {"fields": array(STRING)}, "client_too_old": {"required_version": STRING},
                 "factory_version_conflict": {"current": FACTORY_STATE}, "version_conflict": {"current": RUN},
                 "task_version_conflict": {"current": TASK}, "already_resolved": {"current": INBOX_ITEM},
-                "invalid_state": {"current": JSON, "findings": array(GRAPH_FINDING)},
+                "invalid_state": {"current": JSON, "findings": array(GRAPH_FINDING), "state": STRING},
                 "already_open": {"item": STRING}, "referenced": {"references": array(STRING)},
                 "rate_limited": {"retry_after": INTEGER}, "auth_blocked": {"retry_after": INTEGER},
                 "lease_fenced": {"epoch": INTEGER}, "lease_expired": {"epoch": INTEGER},
@@ -530,15 +530,19 @@ for _error in ERRORS:
     elif _code == "invalid_state":
         _error["schema"]["required"].remove("current")
         _error["schema"]["required"].remove("findings")
+        _error["schema"]["required"].remove("state")
     _error["example"] = {**sample(_error["schema"]), "type": f"urn:arete:problem:{_code}", "status": _status,
                          "detail": _description, "error": _description}
 
 
 META = envelope({"api": obj({"version": STRING, "minor": INTEGER, "contract_sha": STRING}),
                  "server": obj({"engine_sha": STRING, "version": STRING, "started": STRING,
-                                "python": STRING, "state_dir": STRING, "config_file": STRING}, ["engine_sha"]),
+                                "python": STRING, "state_dir": STRING, "config_file": STRING,
+                                "draining": BOOLEAN}, ["engine_sha"]),
                  "oldest_client": obj(dict.fromkeys(OLDEST_CLIENT, STRING)),
-                 "instance": obj(dict.fromkeys(("id", "tag", "name", "created"), STRING)),
+                 "instance": obj({**dict.fromkeys(("id", "tag", "name", "created"), STRING),
+                                  "draining": NULL_TEXT, "moved_to": NULL_TEXT},
+                                 ["id", "tag", "name", "created"]),
                  "schema": obj({"version": INTEGER, "oldest_writer": {"type": ["integer", "null"]}}),
                  "stream": obj({"complete": BOOLEAN, "head": STRING, "trim": mapping(STRING)}),
                  "features": obj({"inbox": BOOLEAN, "outbox": BOOLEAN, "run_start_tx": BOOLEAN, "refs": BOOLEAN,
@@ -2173,6 +2177,39 @@ EXPORT = obj({
 })
 EXPORT_CREATE = obj({"label": STRING, "runs_since": NULL_TEXT, "moved_to": NULL_TEXT}, [])
 
+DRAIN_RUN = obj({
+    "id": STRING,
+    "kind": STRING,
+    "repo": NULL_TEXT,
+    "issue": NULL_TEXT,
+    "loop": NULL_TEXT,
+    "status": STRING,
+    "summary": NULL_TEXT,
+}, ["id", "kind"])
+DRAIN_SENDING = obj({
+    "id": STRING,
+    "kind": STRING,
+    "target": STRING,
+    "object": STRING,
+}, ["id", "kind"])
+DRAIN_IDLE = envelope({
+    "draining": BOOLEAN,
+    "since": NULL_TEXT,
+    "running": array(DRAIN_RUN),
+    "sending": array(DRAIN_SENDING),
+    "parked": array(DRAIN_RUN),
+}, ["seq", "draining", "running", "sending"])
+DRAIN_ACCEPTED = envelope({
+    "accepted": BOOLEAN,
+    "watch": STRING,
+    "draining": BOOLEAN,
+    "since": NULL_TEXT,
+    "running": array(DRAIN_RUN),
+    "sending": array(DRAIN_SENDING),
+    "parked": array(DRAIN_RUN),
+}, ["seq", "accepted", "watch", "draining", "running", "sending"])
+SERVE_DRAIN_RESULT = {"anyOf": [DRAIN_IDLE, DRAIN_ACCEPTED]}
+
 OPERATIONS += [
     {**operation("export.create", "exports", envelope({"export": EXPORT}),
                  EXPORT_CREATE, {"label": "backup"}, "POST",
@@ -2181,6 +2218,10 @@ OPERATIONS += [
      "scope": "*"},
     {**operation("export.get", "exports/{export}", envelope({"export": EXPORT}),
                  obj({"export": STRING}), {"export": "EX-1"}),
+     "scope": "*"},
+    {**operation("serve.drain", "serve/drain", SERVE_DRAIN_RESULT, method="POST"),
+     "scope": "*"},
+    {**operation("serve.undrain", "serve/drain", envelope({"draining": BOOLEAN}), method="DELETE"),
      "scope": "*"},
 ]
 

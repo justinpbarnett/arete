@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -106,6 +107,7 @@ CONFIG_CHECK = (
 RESTARTED_FOR_NEW_CODE = foundation.INHERITED_SERVE_CHILDREN
 SERVE_LOCK = "serve"
 SERVE_LOCK_FD = serve_guard.LOCK_FD
+EXIT_NOT_THIS_HOST = 3
 ALERT_TICKS = 9
 ALERT_KEY = "serve:tick"
 ALERT_STAGES = ("tick", "tick:load", "stage:dispatch")
@@ -564,17 +566,19 @@ class Server:
         return rebuilt
 
     def _check_move_fence(self) -> bool:
-        fence = foundation.read_move_fence()
+        serve_host, serve_host_name, moving, moved_to = foundation.read_host_fence()
+        if moved_to or (serve_host and serve_host != paths.host_id()):
+            running_rows = _read_running_rows_readonly()
+            print(_format_host_refusal(serve_host_name, moved_to, running_rows), file=sys.stderr, flush=True)
+            raise SystemExit(EXIT_NOT_THIS_HOST)
+        fence = (moving, moved_to)
         if fence != self.move_fence:
-            moving, moved_to = fence
-            if moved_to:
-                self.say(f"instance moved to {moved_to}; scheduling paused")
-            elif moving:
+            if moving:
                 self.say(f"export {moving} in progress; scheduling paused")
             else:
                 self.say("move fence cleared; scheduling resumed")
             self.move_fence = fence
-        return bool(fence[0] or fence[1])
+        return bool(moving)
 
     def tick(self) -> bool:
         if self._check_move_fence():
@@ -717,6 +721,8 @@ class Server:
         self.schedule(loop, st, now)
 
     def zte_when_due(self) -> None:
+        if foundation.is_draining():
+            return
         from . import zte, zte_delivery
 
         if self.zte_work is not None:
@@ -729,6 +735,8 @@ class Server:
             self.zte_work = self.pool.submit(zte_delivery.tick, self.cfg)
 
     def unblock_when_due(self) -> None:
+        if foundation.is_draining():
+            return
         from . import unblock, unblock_watch
 
         if self.unblock_work is not None:
@@ -1384,6 +1392,8 @@ class Server:
         return ""
 
     def start_approval_jobs(self) -> None:
+        if foundation.is_draining():
+            return
         retry_from = util.iso(util.now() - timedelta(seconds=APPROVAL_RETRY_SECONDS))
         decidable = approvals_store.approvals()
         self.settle("approval:", {str(a["id"]) for a in decidable})
@@ -1659,6 +1669,8 @@ def startup_beat() -> foundation.ServeChildren:
 
 
 def recover_queued(say: Callable[[str], None] = lambda text: None, *, min_age: float | None = None) -> list[dict]:
+    if foundation.is_draining():
+        return []
     from . import pipeline
     from .store import devices as device_store
 
@@ -1716,23 +1728,112 @@ def recover_queued(say: Callable[[str], None] = lambda text: None, *, min_age: f
     return handled
 
 
-def run(with_dashboard: bool = True, *, worker_port: int | None = None) -> NoReturn:
-    if moved := foundation.read_moved_to():
-        print(f"this instance moved to {moved}", file=sys.stderr)
-        raise SystemExit(1)
+def _read_running_rows_readonly(db_path: Path | None = None) -> list[dict]:
+    return foundation.read_running_rows_readonly(db_path)
+
+
+def _format_run_label(row: dict) -> str:
+    rid = str(row.get("id") or "")
+    repo = str(row.get("repo") or "")
+    ticket = str(row.get("issue_key") or row.get("issue") or row.get("loop") or "")
+    parts = [p for p in (repo, ticket) if p]
+    return f"{rid} ({' '.join(parts)})" if parts else rid
+
+
+def _format_host_refusal(host_name: str | None, moved_to: str | None, running_rows: list[dict]) -> str:
+    lines: list[str] = []
+    if moved_to:
+        lines.append(f"this instance moved to {moved_to}")
+    if host_name:
+        lines.append(f"this state folder belongs to host {host_name}")
+    elif not moved_to:
+        lines.append("this state folder belongs to another host")
+    for row in running_rows:
+        lines.append(f"  running: {_format_run_label(row)}")
+    lines.append("run `arete serve --adopt` to claim this state folder on this host")
+    return "\n".join(lines)
+
+
+def _check_host_fence_readonly() -> None:
+    serve_host, serve_host_name, _moving, moved_to = foundation.read_host_fence()
+    if moved_to or (serve_host and serve_host != paths.host_id()):
+        running_rows = _read_running_rows_readonly()
+        print(_format_host_refusal(serve_host_name, moved_to, running_rows), file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_NOT_THIS_HOST)
+
+
+def claim_instance(*, adopt: bool = False) -> list[dict]:
+    """Claim this state folder for this host, or adopt and settle foreign running rows."""
+    this_host = paths.host_id()
+    this_name = socket.gethostname()
+    if not adopt:
+        _check_host_fence_readonly()
+        with foundation.tx(fenced=False) as c:
+            meta = foundation.metadata(c)
+            serve_host = meta.get("serve_host") or None
+            serve_host_name = meta.get("serve_host_name") or None
+            moved_to = meta.get("moved_to") or None
+            if moved_to or (serve_host and serve_host != this_host):
+                running_rows = [
+                    run_store.run_row(r)
+                    for r in c.execute("SELECT * FROM runs WHERE status = 'running' ORDER BY started, id")
+                ]
+                print(_format_host_refusal(serve_host_name, moved_to, running_rows), file=sys.stderr, flush=True)
+                raise SystemExit(EXIT_NOT_THIS_HOST)
+            if not serve_host:
+                for key, val in (("serve_host", this_host), ("serve_host_name", this_name)):
+                    c.execute(
+                        "INSERT INTO schema_meta (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (key, val),
+                    )
+                if run_store.has_host(c):
+                    c.execute("UPDATE runs SET host = ? WHERE host IS NULL", (this_host,))
+        return []
+
+    settled: list[dict] = []
+    with foundation.adopt_write_scope(), foundation.tx(fenced=False) as c:
+        for key, val in (("serve_host", this_host), ("serve_host_name", this_name)):
+            c.execute(
+                "INSERT INTO schema_meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, val),
+            )
+        c.execute("DELETE FROM schema_meta WHERE key IN ('moved_to', 'moving')")
+        if run_store.has_host(c):
+            foreign_rows = [
+                run_store.run_row(r)
+                for r in c.execute(
+                    "SELECT * FROM runs WHERE status = 'running' "
+                    "AND host IS NOT NULL AND host != '' AND host != ? ORDER BY started, id",
+                    (this_host,),
+                ).fetchall()
+            ]
+            for row in foreign_rows:
+                if done := record.settle_foreign(row, conn=c):
+                    settled.append(done)
+    for done in settled:
+        print(f"adopted: settled foreign run {_format_run_label(done)} as interrupted ({record.FOREIGN_END_REASON})", flush=True)
+    return settled
+
+
+def run(with_dashboard: bool = True, *, worker_port: int | None = None, adopt: bool = False) -> NoReturn:
     codebase.load()
-    rotation_notes = install.rotate_own_log()
     with principals.acting("hand"):
         held = take_serve_lock()
         worker_server = None
         try:
+            if not adopt:
+                _check_host_fence_readonly()
+            rotation_notes = install.rotate_own_log()
             inherited = startup_beat()
             try:
                 with util.lock("migrate", wait=True):
                     backup.recover_restore()
-                contracts_waiting = foundation.migrate()
+                contracts_waiting = foundation.migrate(allow_moved=adopt)
                 if backup.pending_restore():
                     raise backup.Refused("restore metadata could not finish migration; API startup refused")
+                claim_instance(adopt=adopt)
                 if not paths.ISOLATED:
                     foundation.enable_wal()
                 cleanup_legacy()
@@ -1770,49 +1871,55 @@ def run(with_dashboard: bool = True, *, worker_port: int | None = None) -> NoRet
                 worker_listener.stop(worker_server)
             held.close()
             raise
-        server.say(f"arete serve {os.getpid()}: tick every {TICK_SECONDS}s")
-        if authority_problem:
-            server.say(authority_problem)
-        for note in rotation_notes:
-            server.say(note)
-        server.report_config()
-        if not server.contracts_waiting:
-            from . import configrepo, pins
+        try:
+            server.say(f"arete serve {os.getpid()}: tick every {TICK_SECONDS}s")
+            if authority_problem:
+                server.say(authority_problem)
+            for note in rotation_notes:
+                server.say(note)
+            server.report_config()
+            if not server.contracts_waiting:
+                from . import configrepo, pins
 
-            if not server.config_problem:
-                server.guard("stage:secret-move", server.move_secrets_when_due)
-            try:
-                configrepo.init()
-                pins.ensure_automation_payer()
-            except configrepo.ConfigRepoError as e:
-                server.say(f"config repo init deferred: {e}")
-            server.read_config()
-            if not server.config_problem:
-                from . import lines as lines_mod
+                if not server.config_problem:
+                    server.guard("stage:secret-move", server.move_secrets_when_due)
+                try:
+                    configrepo.init()
+                    pins.ensure_automation_payer()
+                except configrepo.ConfigRepoError as e:
+                    server.say(f"config repo init deferred: {e}")
+                server.read_config()
+                if not server.config_problem:
+                    from . import lines as lines_mod
 
-                server.guard("stage:lines-ensure", lambda: lines_mod.ensure(server.cfg))
-                if server.guard("stage:sources-backfill", lambda: sources.backfill(server.cfg)) is not None:
-                    server.sources_backfilled = True
-            server.guard("stage:derived-start", server.start_derived)
-            if not server.config_problem:
-                server.guard("stage:secret-move", server.move_secrets_when_due)
-                from . import inbox
+                    server.guard("stage:lines-ensure", lambda: lines_mod.ensure(server.cfg))
+                    if server.guard("stage:sources-backfill", lambda: sources.backfill(server.cfg)) is not None:
+                        server.sources_backfilled = True
+                server.guard("stage:derived-start", server.start_derived)
+                if not server.config_problem:
+                    server.guard("stage:secret-move", server.move_secrets_when_due)
+                    from . import inbox
 
-                server.guard("stage:inbox-start", inbox.on_server_start)
-                server.guard("stage:queued-start", lambda: recover_queued(server.say))
-            else:
-                server.guard("stage:inbox-config", server.sync_config_inbox)
-        for note in start_notes(server.cfg):
-            server.say(note)
-        factory_control.notify()
-        if with_dashboard:
-            threading.Thread(target=dashboard.serve, kwargs={"inside_serve": True}, name="dashboard", daemon=True).start()
-        while True:
-            started = time.monotonic()
-            try:
-                server.run_pass()
-            except foundation.NoDatabase as e:
-                server.say(str(e))
-                held.close()
-                raise SystemExit(1) from e
-            time.sleep(max(1.0, TICK_SECONDS - (time.monotonic() - started)))
+                    server.guard("stage:inbox-start", inbox.on_server_start)
+                    server.guard("stage:queued-start", lambda: recover_queued(server.say))
+                else:
+                    server.guard("stage:inbox-config", server.sync_config_inbox)
+            for note in start_notes(server.cfg):
+                server.say(note)
+            factory_control.notify()
+            if with_dashboard:
+                threading.Thread(target=dashboard.serve, kwargs={"inside_serve": True}, name="dashboard", daemon=True).start()
+            while True:
+                started = time.monotonic()
+                try:
+                    server.run_pass()
+                except foundation.NoDatabase as e:
+                    server.say(str(e))
+                    raise SystemExit(1) from e
+                time.sleep(max(1.0, TICK_SECONDS - (time.monotonic() - started)))
+        finally:
+            if worker_server is not None:
+                from . import worker_listener
+
+                worker_listener.stop(worker_server)
+            held.close()

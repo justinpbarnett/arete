@@ -298,6 +298,11 @@ class CliRouteFallbackTests(unittest.TestCase):
                 "subject": "line:demo", "ver": 1, "vers": {"line:demo": 1}, "replayed": False,
                 "changed": False, "source_mark": "0" * 64,
             },
+            "POST /api/v1/serve/drain": {
+                "seq": seq, "draining": True, "since": "2026-01-01T00:00:00Z",
+                "running": [], "sending": [], "parked": [],
+            },
+            "DELETE /api/v1/serve/drain": {"seq": seq, "draining": False},
         }
         canonical = {
             "GET /api/tasks": "GET /api/v1/tasks",
@@ -386,7 +391,12 @@ class CliRouteFallbackTests(unittest.TestCase):
                         with self.subTest(historical=historical):
                             seen.clear()
                             result = self.cli(command)
-                            if primary in config_replies or primary in (webhook, rotate, export_create, source_list, source_poll, "POST /api/v1/derived/band/demo/recompute", "GET /api/v1/screen?view=live"):
+                            if primary in config_replies or primary in (
+                                webhook, rotate, export_create, source_list, source_poll,
+                                "POST /api/v1/derived/band/demo/recompute",
+                                "GET /api/v1/screen?view=live",
+                                "POST /api/v1/serve/drain", "DELETE /api/v1/serve/drain",
+                            ):
                                 code, lines, err = result
                                 self.assertEqual((code, len(lines), err), (1, 1, ""), result)
                                 self.assertEqual(json.loads(lines[0])["code"], "unknown_route")

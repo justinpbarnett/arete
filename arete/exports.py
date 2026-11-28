@@ -9,6 +9,7 @@ import json
 import os
 import secrets as py_secrets
 import shutil
+import socket
 import sqlite3
 import subprocess
 import tarfile
@@ -792,8 +793,14 @@ def import_bundle(bundle_path: Path, *, mode: str) -> dict:
                         new_instance_id = str(meta["instance_id"])
                         new_instance_tag = old_tag
                         conn.execute(
-                            "DELETE FROM schema_meta WHERE key IN ('moving', 'moved_to', 'token_key_ref')"
+                            "DELETE FROM schema_meta WHERE key IN ('moving', 'moved_to', 'token_key_ref', 'draining')"
                         )
+                        for k, v in (("serve_host", paths.host_id()), ("serve_host_name", socket.gethostname())):
+                            conn.execute(
+                                "INSERT INTO schema_meta (key, value) VALUES (?, ?) "
+                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                (k, v),
+                            )
                         tables = {
                             str(r[0])
                             for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")

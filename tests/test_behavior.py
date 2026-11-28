@@ -2532,7 +2532,7 @@ def offline_file_workflow(event, args):
     api_check.loopback_only(event, args)
     if event == 'subprocess.Popen':
         program = Path(os.fsdecode(args[0])).name
-        assert program in {'git', 'openssl', 'find'}, ('unexpected executable', program)
+        assert program in {'git', 'openssl', 'find', 'ioreg'}, ('unexpected executable', program)
 
 sys.addaudithook(offline_file_workflow)
 for name in ('ARETE_CONFIG_DIR', 'ARETE_STATE_DIR', 'ARETE_LOG_DIR', 'ARETE_WORKTREES_DIR', 'TMPDIR', 'HOME'):
@@ -7660,6 +7660,7 @@ class _CliThroughServeCase(unittest.TestCase):
         "jira-check": "GET /api/v1/sources",
         "derived recompute band:demo --base-version 1": "POST /api/v1/derived/band/{line}/recompute",
         "export": "POST /api/v1/exports",
+        "drain": "POST /api/v1/serve/drain",
     }
     ONLINE_VARIANTS = {
         "poll --dry-run": "POST /api/v1/sources/{source}/poll",
@@ -7676,6 +7677,7 @@ class _CliThroughServeCase(unittest.TestCase):
         "session --chat 1 report r1": "GET /api/chats/{chat}/sessions/{session}/report",
         "session --chat 1 stop r1": "POST /api/chats/{chat}/sessions/{session}/stop",
         "export --move https://new.example.ts.net --label snap --out bundle.tar": "POST /api/v1/exports",
+        "drain --off": "DELETE /api/v1/serve/drain",
     }
     CREDENTIAL_COMMANDS = ("login --token-stdin", "logout", "pair")
     READS = (
@@ -9744,8 +9746,8 @@ class VersionedApiTests(unittest.TestCase):
 
         registry, _ = request("/api/v1/contract")
         operations = registry["operations"]
-        self.assertEqual(len(operations), 208)
-        self.assertEqual(len({op["name"] for op in operations}), 208)
+        self.assertEqual(len(operations), 210)
+        self.assertEqual(len({op["name"] for op in operations}), 210)
         for op in operations:
             with self.subTest(op=op["name"]):
                 contract.validate(op["example"]["input"], op["input"])
@@ -30418,7 +30420,12 @@ srv = serve.Server()
 with live_dashboard() as (_, port):
     st, _, body = http_req(port, "POST", "/api/tasks", {"repo": "sample", "prompt": "blocked"}, token=owner_token)
     assert st == 409 and moved_url in json.dumps(body), (st, body)
-    assert srv.tick() is True
+    try:
+        srv.tick()
+    except SystemExit as exc:
+        assert exc.code == serve.EXIT_NOT_THIS_HOST, exc.code
+    else:
+        raise AssertionError("srv.tick() did not exit 3 on moved instance")
     with db.reader() as c:
         assert c.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
 
@@ -30447,14 +30454,14 @@ for d in (copy_root / "home", copy_root / "tmp", copy_root / "logs", copy_root /
     d.mkdir(parents=True, exist_ok=True)
 
 commands = [
-    ["approve", "1"],
-    ["task", "add", "--repo", "sample", "x"],
-    ["run", "--local", "sample", "1"],
-    ["loop", "start", "watcher"],
-    ["serve"],
+    (["approve", "1"], 1),
+    (["task", "add", "--repo", "sample", "x"], 1),
+    (["run", "--local", "sample", "1"], 1),
+    (["loop", "start", "watcher"], 1),
+    (["serve"], serve.EXIT_NOT_THIS_HOST),
 ]
 outputs = {}
-for args in commands:
+for args, want_rc in commands:
     proc = subprocess.run(
         paths.cli_command(*args),
         cwd=copy_root,
@@ -30465,7 +30472,7 @@ for args in commands:
         check=False,
     )
     combined = proc.stdout + proc.stderr
-    assert proc.returncode == 1, (args, proc.returncode, combined)
+    assert proc.returncode == want_rc, (args, proc.returncode, want_rc, combined)
     assert moved_url in combined, (args, combined)
     outputs[" ".join(args)] = proc.returncode
 
@@ -33882,3 +33889,754 @@ class UiCutoverAndClassicRetirementTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
 
 
+class InstanceFenceForeignHostTests(_ExportImportCase):
+    def test_foreign_host_refuses_readonly_and_adopt_settles_quietly(self):
+        res = self._run_export_child(r"""
+import signal
+from arete import poll, worker_listener
+from arete.store import devices as device_store, outbox as outbox_store
+
+sample_dir = ROOT / "sample-a"
+cfg_lines = replay.sample(sample_dir, adw=True)
+paths.CONFIG_FILE.write_text("\n".join(cfg_lines) + "\npipeline = true\n", encoding="utf-8")
+db.migrate()
+serve.claim_instance()
+host_a_id = paths.host_id()
+with db.reader() as c:
+    meta_a = db.metadata(c)
+assert meta_a["serve_host"] == host_a_id, meta_a
+host_a_name = meta_a["serve_host_name"]
+assert host_a_name
+
+owner = principals.seed_owner("owner@example.test")
+t1 = task_store.task_add(replay.SAMPLE_REPO, "First replay task", title="First replay task")
+t2 = task_store.task_add(replay.SAMPLE_REPO, "Second interrupted task", title="Second interrupted task")
+
+# T-2 has a normal interrupted run in A (end_reason NULL) so poll should restart it after adoption.
+t2_num = int(t2.removeprefix("T-"))
+with db.tx() as c:
+    c.execute("UPDATE tasks SET state = 'running' WHERE id = ?", (t2_num,))
+r2_id = record.start(
+    kind="pipeline", repo=replay.SAMPLE_REPO, issue=t2, task_id=t2_num,
+    adw="feature", pid=os.getpid(), lock=f"pipeline-{replay.SAMPLE_REPO}-{t2}",
+)
+record.settle(r2_id, "interrupted", summary="interrupted: serve stopped")
+with db.reader() as c:
+    r2_row = dict(c.execute("SELECT host, end_reason, status FROM runs WHERE id = ?", (r2_id,)).fetchone())
+assert r2_row["host"] == host_a_id and r2_row["end_reason"] is None and r2_row["status"] == "interrupted", r2_row
+
+# Start a real replay run for T-1 via worker_listener; gate checks on a marker file and SIGSTOP it once reached.
+build_started = ROOT / "build-started"
+layer_cfg = sample_dir / "layer" / "config.toml"
+layer_cfg.write_text(
+    layer_cfg.read_text(encoding="utf-8").replace(
+        json.dumps(replay.SAMPLE_CHECK),
+        json.dumps(f"touch {build_started} && sleep 30 && {replay.SAMPLE_CHECK}"),
+    ),
+    encoding="utf-8",
+)
+
+worker_srv, _ = worker_listener.start(port=0)
+worker_pid = None
+try:
+    started = tasks.start(replay.SAMPLE_REPO, ticket=t1, force=True)
+    run1_id = started["run"]
+    assert run1_id, started
+    deadline = time.monotonic() + 25
+    while not build_started.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert build_started.exists(), "worker never reached post-build check gate"
+
+    with db.reader() as c:
+        r1_row = dict(c.execute("SELECT id, status, host, pid FROM runs WHERE id = ?", (run1_id,)).fetchone())
+        l1_row = dict(c.execute("SELECT id, epoch, released FROM leases WHERE run_id = ? AND released IS NULL", (run1_id,)).fetchone())
+    assert r1_row["status"] == "running" and r1_row["host"] == host_a_id, r1_row
+    worker_pid = int(r1_row["pid"])
+    os.kill(worker_pid, signal.SIGSTOP)
+
+    # Copy A's arete.db via SQLite backup API into isolated folder B (different resolved STATE_DIR -> different host_id).
+    b_root = ROOT / "folder-b"
+    b_state = b_root / "state"
+    b_cfg = b_root / "config"
+    b_logs = b_root / "logs"
+    b_home = b_root / "home"
+    b_tmp = b_root / "tmp"
+    b_wt = b_root / "worktrees"
+    for d in (b_state, b_logs, b_home, b_tmp, b_wt):
+        d.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(paths.CONFIG_DIR, b_cfg)
+
+    src_conn = sqlite3.connect(str(paths.DB_FILE), timeout=30)
+    dst_db = b_state / "arete.db"
+    dst_conn = sqlite3.connect(str(dst_db), timeout=30)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+    def _dump_db(path):
+        c = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro&immutable=1", uri=True, timeout=5)
+        try:
+            return "\n".join(c.iterdump())
+        finally:
+            c.close()
+
+    dump_before = _dump_db(dst_db)
+    b_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(b_home),
+        "TMPDIR": str(b_tmp),
+        "ARETE_STATE_DIR": str(b_state),
+        "ARETE_CONFIG_DIR": str(b_cfg),
+        "ARETE_LOG_DIR": str(b_logs),
+        "ARETE_WORKTREES_DIR": str(b_wt),
+        "ARETE_DRIVE_FLUSH": "0",
+    }
+
+    # Unadopted serve in B must exit 3 with ZERO writes.
+    p_refused = subprocess.run(
+        paths.cli_command("serve", "--no-dashboard"),
+        cwd=b_root, env=b_env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    out_refused = p_refused.stdout + p_refused.stderr
+    assert p_refused.returncode == serve.EXIT_NOT_THIS_HOST, (p_refused.returncode, out_refused)
+    assert host_a_name in out_refused, out_refused
+    assert run1_id in out_refused and t1 in out_refused, out_refused
+    assert "arete serve --adopt" in out_refused, out_refused
+    assert _dump_db(dst_db) == dump_before, "arete.db changed on unadopted serve refusal"
+    assert not (b_state / "serve.json").exists(), "serve.json written on refusal"
+    assert not (b_state / "server.json").exists(), "server.json written on refusal"
+    assert not (b_state / "runs" / run1_id / "run.jsonl").exists(), "run.jsonl written on refusal"
+
+    # Adopt in B via `arete serve --no-dashboard --adopt`, stop once adopted, then verify quiet settlement and poll behavior.
+    adopt_check = f'''
+import json, sqlite3, sys
+from unittest import mock
+from arete import cli, config, paths, poll, serve
+from arete.store import db, runs as run_store
+
+# Run real cli.main(["serve", "--no-dashboard", "--adopt"]) and exit cleanly on first tick after claim_instance.
+def _stop_on_tick(self):
+    raise KeyboardInterrupt()
+try:
+    with mock.patch.object(serve.Server, "tick", _stop_on_tick):
+        cli.main(["serve", "--no-dashboard", "--adopt"])
+except KeyboardInterrupt:
+    pass
+
+with db.reader() as c:
+    meta_b = db.metadata(c)
+    r1_b = dict(c.execute("SELECT status, end_reason, summary FROM runs WHERE id = ?", ({run1_id!r},)).fetchone())
+    l1_b = dict(c.execute("SELECT epoch, released FROM leases WHERE id = ?", ({l1_row["id"]!r},)).fetchone())
+    t1_b = dict(c.execute("SELECT state FROM tasks WHERE id = ?", ({int(t1.removeprefix("T-"))!r},)).fetchone())
+    comments_n = c.execute("SELECT COUNT(*) FROM task_comments").fetchone()[0]
+    outbox_n = c.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+assert meta_b["serve_host"] == paths.host_id() and meta_b["serve_host"] != {host_a_id!r}, meta_b
+assert r1_b["status"] == "interrupted" and r1_b["end_reason"] == "other host", r1_b
+assert r1_b["summary"] == "interrupted: its serve runs on another host", r1_b
+assert int(l1_b["epoch"]) > {int(l1_row["epoch"])!r} and l1_b["released"] is not None, l1_b
+assert t1_b["state"] == "running", t1_b
+assert comments_n == 0 and outbox_n == 0, (comments_n, outbox_n)
+
+# Run two poll ticks (stubbing launch so we see exact picks without spawning new workers):
+# T-1 (other host) must NOT be picked; T-2 (NULL end_reason) MUST be picked.
+picked = []
+def _fake_launch(cmd, log_name, **kw):
+    picked.append(cmd)
+    from types import SimpleNamespace
+    return SimpleNamespace(poll=lambda: None, pid=999991)
+from arete import control as _control
+with mock.patch.object(_control, "launch", side_effect=_fake_launch):
+    poll.poll()
+    poll.poll()
+with db.reader() as c:
+    t1_runs = [r["id"] for r in c.execute("SELECT id FROM runs WHERE issue_key = ?", ({t1!r},))]
+    t2_runs = [r["id"] for r in c.execute("SELECT id FROM runs WHERE issue_key = ?", ({t2!r},))]
+assert t1_runs == [{run1_id!r}], t1_runs
+assert len(t2_runs) >= 2, (t2_runs, picked)
+print("ADOPT_OK=" + json.dumps({{"t1_runs": t1_runs, "t2_runs": t2_runs}}), flush=True)
+'''
+    p_adopt = subprocess.run(
+        [sys.executable, "-c", adopt_check],
+        cwd=b_root, env=b_env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    out_adopt = p_adopt.stdout + p_adopt.stderr
+    assert p_adopt.returncode == 0, out_adopt
+    assert t1 in out_adopt and run1_id in out_adopt, out_adopt
+    assert "ADOPT_OK=" in p_adopt.stdout, out_adopt
+finally:
+    if worker_pid is not None:
+        try:
+            os.kill(worker_pid, signal.SIGCONT)
+        except OSError:
+            pass
+        try:
+            os.kill(worker_pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.waitpid(worker_pid, 0)
+        except OSError:
+            pass
+    worker_listener.stop(worker_srv)
+
+emit({"ok": True, "run1_id": run1_id, "host_a": host_a_id})
+""")
+        self.assertTrue(res["ok"])
+
+
+class InstanceFenceMoveExitTests(_ExportImportCase):
+    def test_moved_source_exits_3_and_adopt_clears_fence_and_foreign_helpers(self):
+        res = self._run_export_child(r"""
+from arete import install, loops
+from arete.store import devices as device_store, outbox as outbox_store
+
+seed_basic_repo_and_config()
+db.migrate()
+serve.claim_instance()
+owner = principals.seed_owner("owner@example.test")
+
+# Verify migration m0088_runs_host_fence and systemd RestartPreventExitStatus=3.
+with db.reader() as c:
+    ver = c.execute("PRAGMA user_version").fetchone()[0]
+    assert ver == db.LATEST and ver >= db.RUNS_HOST_FENCE_SCHEMA, (ver, db.LATEST, db.RUNS_HOST_FENCE_SCHEMA)
+    applied = {r[0] for r in c.execute("SELECT name FROM schema_migrations")}
+    assert "m0088_runs_host_fence.py" in applied, applied
+    cols = {r[1] for r in c.execute("PRAGMA table_info(runs)")}
+    assert {"host", "end_reason"} <= cols, cols
+unit = install.serve_unit()
+assert "RestartPreventExitStatus=3" in unit, unit
+
+# Verify foreign-host helpers (record.dead, leases.is_live, record.reap, leases.lapse, record.interrupt).
+with db.tx() as c:
+    now = util.iso()
+    for rid, lid_needed in (("for-reap", False), ("for-lapse", True), ("for-int", False)):
+        c.execute(
+            "INSERT INTO runs (id, kind, status, started, pid, lock, host) VALUES (?, 'loop', 'running', ?, ?, ?, 'deadbeef00001111')",
+            (rid, now, os.getpid(), f"loop-{rid}"),
+        )
+        if lid_needed:
+            device_store.insert_lease(
+                c, run_id=rid, device="local", device_version="1", created=now, expires="2099-01-01T00:00:00Z"
+            )
+
+with record.dead({"id": "for-reap", "pid": os.getpid(), "host": "deadbeef00001111"}) as is_dead:
+    assert is_dead is True
+assert leases.is_live({"id": "for-lapse", "pid": os.getpid(), "host": "deadbeef00001111"}) is False
+reaped = record.reap(tickets=False)
+assert any(r["id"] == "for-reap" and r["end_reason"] == "other host" for r in reaped), reaped
+with db.reader() as c:
+    for_reap = dict(c.execute("SELECT status, end_reason FROM runs WHERE id = 'for-reap'").fetchone())
+assert for_reap == {"status": "interrupted", "end_reason": "other host"}, for_reap
+
+# Create fresh foreign rows to verify leases.lapse and record.interrupt directly.
+with db.tx() as c:
+    now = util.iso()
+    c.execute(
+        "INSERT INTO runs (id, kind, status, started, pid, lock, host) VALUES ('for-lapse-2', 'loop', 'running', ?, ?, 'loop-fl2', 'deadbeef00001111')",
+        (now, os.getpid()),
+    )
+    lid2 = device_store.insert_lease(
+        c, run_id="for-lapse-2", device="local", device_version="1", created=now, expires="2099-01-01T00:00:00Z"
+    )
+lapsed = leases.lapse()
+assert lid2 in lapsed, (lid2, lapsed)
+with db.tx() as c:
+    c.execute(
+        "INSERT INTO runs (id, kind, status, started, pid, lock, host) VALUES ('for-int-2', 'loop', 'running', ?, ?, 'loop-fi2', 'deadbeef00001111')",
+        (now, os.getpid()),
+    )
+assert record.interrupt(run_store.run_get("for-int-2")) is not None
+with db.reader() as c:
+    for rid in ("for-lapse-2", "for-int-2"):
+        row = dict(c.execute("SELECT status, end_reason FROM runs WHERE id = ?", (rid,)).fetchone())
+        assert row == {"status": "interrupted", "end_reason": "other host"}, (rid, row)
+
+# Mark instance moved via real export --move flow on idle instance.
+moved_url = "https://vm-target.example.test:8796"
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+with live_dashboard() as (_, port):
+    st, _, created = http_req(
+        port, "POST", "/api/v1/exports", {"moved_to": moved_url},
+        session=session_token, headers={"Idempotency-Key": "move-exit-1"},
+    )
+    assert st == 202, (st, created)
+    exp_id = created["export"]["id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        _, _, got = http_req(port, "GET", f"/api/v1/exports/{exp_id}", session=session_token)
+        if got["export"]["state"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert got["export"]["state"] == "done", got
+
+# Snapshot counts before tick and outbox claim_due.
+with db.reader() as c:
+    counts_before = {
+        t: c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+        for t in ("runs", "feed", "outbox", "events_log")
+    }
+
+# Outbox claim_due must refuse while moved_to is set (checked inside its own tx).
+with db.reader() as rc:
+    assert outbox_store.claim_due(rc, 1, 1, util.iso()) is None
+
+# Server.tick() must exit 3 with ZERO new rows.
+srv = serve.Server()
+try:
+    srv.tick()
+except SystemExit as exc:
+    assert exc.code == serve.EXIT_NOT_THIS_HOST, exc.code
+else:
+    raise AssertionError("Server.tick() did not exit 3 after export --move")
+
+with db.reader() as c:
+    counts_after = {
+        t: c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+        for t in ("runs", "feed", "outbox", "events_log")
+    }
+assert counts_after == counts_before, (counts_before, counts_after)
+
+# Hand-starting `arete serve --no-dashboard` must exit 3 naming moved_to.
+cli_env = {
+    "PATH": os.environ["PATH"],
+    "HOME": os.environ["HOME"],
+    "TMPDIR": os.environ["TMPDIR"],
+    "ARETE_STATE_DIR": str(paths.STATE_DIR),
+    "ARETE_CONFIG_DIR": str(paths.CONFIG_DIR),
+    "ARETE_LOG_DIR": str(paths.LOG_DIR),
+    "ARETE_WORKTREES_DIR": str(paths.WORKTREES_DIR),
+    "ARETE_DRIVE_FLUSH": "0",
+}
+p_serve = subprocess.run(
+    paths.cli_command("serve", "--no-dashboard"),
+    cwd=ROOT, env=cli_env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_serve.returncode == serve.EXIT_NOT_THIS_HOST, (p_serve.returncode, p_serve.stdout + p_serve.stderr)
+assert moved_url in (p_serve.stdout + p_serve.stderr), p_serve.stdout + p_serve.stderr
+
+# `arete serve --no-dashboard --adopt` clears moved_to/moving; next tick fires due loop `watcher`.
+serve.claim_instance(adopt=True)
+with db.reader() as c:
+    meta_after = db.metadata(c)
+assert "moved_to" not in meta_after and "moving" not in meta_after, meta_after
+
+cfg = config.load()
+watcher = loops.find("watcher", cfg)
+assert watcher is not None
+srv2 = serve.Server()
+srv2.cfg = cfg
+srv2.fire(watcher, "schedule", util.now())
+with mock.patch.object(control, "detach", return_value=SimpleNamespace(poll=lambda: None, pid=os.getpid())):
+    srv2.dispatch({"watcher": watcher})
+with db.reader() as c:
+    w_runs = [r["id"] for r in c.execute("SELECT id FROM runs WHERE loop = 'watcher'")]
+assert w_runs, "watcher loop did not launch after adopt"
+emit({"ok": True, "dispatched": w_runs[0]})
+""")
+        self.assertTrue(res["ok"])
+
+
+class InstanceFenceDrainTests(_ExportImportCase):
+    def test_drain_waits_refuses_launches_parks_pipeline_and_allows_move(self):
+        res = self._run_export_child(r"""
+from arete import loops, poll, worker_listener
+from arete.store import loops as loop_store
+
+sample_dir = ROOT / "sample-drain"
+cfg_lines = replay.sample(sample_dir, adw=True)
+layer_in_cfg = paths.CONFIG_DIR / "layers" / "replay-sample"
+shutil.copytree(sample_dir / "layer", layer_in_cfg)
+cfg_text = "\n".join(cfg_lines).replace(str(sample_dir / "layer"), str(layer_in_cfg))
+loop_dir = paths.CONFIG_DIR / "loops" / "watcher"
+loop_dir.mkdir(parents=True, exist_ok=True)
+(loop_dir / "loop.toml").write_text(
+    'name = "watcher"\nkind = "command"\nenabled = true\n[trigger]\nevery = "1m"\n[run]\ncommand = "true"\n',
+    encoding="utf-8",
+)
+paths.CONFIG_FILE.write_text(
+    cfg_text
+    + "\npipeline = true\n"
+    + f'\n[serve]\nloop_dirs = ["{(paths.CONFIG_DIR / "loops").as_posix()}"]\n',
+    encoding="utf-8",
+)
+db.migrate()
+configrepo.init()
+serve.claim_instance()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "cli", ["*"])
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+
+t1 = task_store.task_add(replay.SAMPLE_REPO, "Drain target task", title="Drain target task")
+t2 = task_store.task_add(replay.SAMPLE_REPO, "Queued second task", title="Queued second task")
+
+build_entered = ROOT / "drain-build-entered"
+build_release = ROOT / "drain-build-release"
+layer_cfg = layer_in_cfg / "config.toml"
+layer_cfg.write_text(
+    layer_cfg.read_text(encoding="utf-8").replace(
+        json.dumps(replay.SAMPLE_CHECK),
+        json.dumps(
+            f"touch {build_entered} && while [ ! -f {build_release} ]; do sleep 0.05; done && {replay.SAMPLE_CHECK}"
+        ),
+    ),
+    encoding="utf-8",
+)
+configrepo.commit_hand_edits()
+
+worker_srv, _ = worker_listener.start(port=0)
+try:
+    with live_dashboard() as (_, port):
+        started = tasks.start(replay.SAMPLE_REPO, ticket=t1, force=True)
+        run1_id = started["run"]
+        assert run1_id, started
+
+        deadline = time.monotonic() + 25
+        while not build_entered.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not build_entered.exists():
+            rlog = (paths.LOG_DIR / "runs.log").read_text(encoding="utf-8", errors="replace") if (paths.LOG_DIR / "runs.log").exists() else ""
+            raise AssertionError(f"worker did not reach post-build check gate: run={run_store.run_get(run1_id)!r}\nlog={rlog[-2000:]}")
+
+        # POST /api/v1/serve/drain with Prefer: wait=1 -> 202 with accepted, watch, and running list.
+        st_d1, _, b_d1 = http_req(
+            port, "POST", "/api/v1/serve/drain", {},
+            token=owner_token, headers={"Prefer": "wait=1", "Idempotency-Key": "drain-start-1"},
+        )
+        assert st_d1 == 202, (st_d1, b_d1)
+        assert b_d1["accepted"] is True and b_d1["watch"].startswith("/api/v1/events?since="), b_d1
+        assert any(r["id"] == run1_id for r in b_d1["running"]), b_d1
+
+        # While draining:
+        # 1. POST /api/v1/tasks with start=True -> 409 invalid_state state=draining.
+        st_t, _, b_t = http_req(
+            port, "POST", "/api/v1/tasks",
+            {"repo": replay.SAMPLE_REPO, "body": "refused start", "start": True},
+            token=owner_token, headers={"Idempotency-Key": "drain-task-refuse-1"},
+        )
+        assert st_t == 409 and b_t.get("code") == "invalid_state" and b_t.get("state") == "draining", (st_t, b_t)
+
+        # 2. Poll tick with T-2 ready starts nothing and writes no skip.
+        from arete import pipeline
+        cfg = config.load()
+        poll.poll()
+        assert pipeline.skipped_tickets() == {}, pipeline.skipped_tickets()
+        with db.reader() as c:
+            t2_runs = c.execute("SELECT COUNT(*) FROM runs WHERE issue_key = ?", (t2,)).fetchone()[0]
+        assert t2_runs == 0, t2_runs
+
+        # 3. Due cron loop leaves its queue item pending.
+        watcher = loops.find("watcher", cfg)
+        srv_d = serve.Server()
+        srv_d.cfg = cfg
+        srv_d.fire(watcher, "schedule", util.now())
+        srv_d.dispatch({"watcher": watcher})
+        pending_q = [it for it in loop_store.pending() if it["loop"] == "watcher"]
+        assert len(pending_q) >= 1, pending_q
+        with db.reader() as c:
+            assert c.execute("SELECT COUNT(*) FROM runs WHERE loop = 'watcher'").fetchone()[0] == 0
+
+        # 4. POST /api/v1/exports with moved_to is refused naming the running run.
+        st_exp1, _, b_exp1 = http_req(
+            port, "POST", "/api/v1/exports", {"moved_to": "https://vm.example.test:8796"},
+            session=session_token, headers={"Idempotency-Key": "drain-exp-refuse-1"},
+        )
+        assert st_exp1 == 409 and run1_id in json.dumps(b_exp1), (st_exp1, b_exp1)
+
+        # 5. GET /api/v1/meta reports instance.draining and server.draining == False.
+        st_m1, _, meta1 = http_req(port, "GET", "/api/v1/meta", token=owner_token)
+        assert st_m1 == 200, (st_m1, meta1)
+        assert meta1["instance"]["draining"] and meta1["instance"]["moved_to"] is None, meta1
+        assert meta1["server"]["draining"] is False, meta1
+
+        # Wait briefly to make sure the worker heartbeat received pause before releasing build.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with db.reader() as c:
+                acked = c.execute(
+                    "SELECT acked FROM run_controls WHERE run_id = ? AND kind = 'pause'", (run1_id,)
+                ).fetchone()
+            if acked and acked["acked"]:
+                break
+            time.sleep(0.05)
+
+        # Release build -> next agent call parks -> settles failed with summary starting `parked: the instance is draining`.
+        build_release.write_text("go", encoding="utf-8")
+
+        st_d2, _, b_d2 = http_req(
+            port, "POST", "/api/v1/serve/drain", {},
+            token=owner_token, headers={"Prefer": "wait=10", "Idempotency-Key": "drain-wait-2"},
+        )
+        assert st_d2 == 200, (st_d2, b_d2)
+        assert b_d2["running"] == [] and b_d2["sending"] == [], b_d2
+        assert any(r["id"] == run1_id for r in b_d2["parked"]), b_d2
+
+        with db.reader() as c:
+            r1_final = dict(c.execute("SELECT status, summary, branch FROM runs WHERE id = ?", (run1_id,)).fetchone())
+        assert r1_final["status"] == "failed", r1_final
+        assert str(r1_final["summary"] or "").startswith("parked: the instance is draining"), r1_final
+        branches = [
+            b.lstrip("*+ ").strip()
+            for b in util.git(["branch", "--list"], sample_dir / "repo").splitlines()
+            if b.strip()
+        ]
+        kept_branches = [b for b in branches if b != "main"]
+        assert kept_branches, f"no feature branch kept in repo: {branches}"
+
+        # Export --move now succeeds and GET /api/v1/meta reports instance.moved_to.
+        st_exp2, _, b_exp2 = http_req(
+            port, "POST", "/api/v1/exports", {"moved_to": "https://vm.example.test:8796"},
+            session=session_token, headers={"Idempotency-Key": "drain-exp-ok-1"},
+        )
+        assert st_exp2 == 202, (st_exp2, b_exp2)
+        exp_id = b_exp2["export"]["id"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            _, _, g_exp = http_req(port, "GET", f"/api/v1/exports/{exp_id}", session=session_token)
+            if g_exp["export"]["state"] in ("done", "failed"):
+                break
+            time.sleep(0.05)
+        assert g_exp["export"]["state"] == "done", g_exp
+
+        st_m2, _, meta2 = http_req(port, "GET", "/api/v1/meta", token=owner_token)
+        assert st_m2 == 200 and meta2["instance"]["moved_to"] == "https://vm.example.test:8796", (st_m2, meta2)
+finally:
+    build_release.write_text("go", encoding="utf-8")
+    worker_listener.stop(worker_srv)
+
+emit({"ok": True, "run1_id": run1_id})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_undrain_resumes_launches_cli_drain_and_mcp_profile(self):
+        res = self._run_export_child(r"""
+from arete import credential_files, mcp_http, poll
+
+sample_dir = ROOT / "sample-undrain"
+cfg_lines = replay.sample(sample_dir, adw=True)
+paths.CONFIG_FILE.write_text("\n".join(cfg_lines) + "\npipeline = true\n", encoding="utf-8")
+db.migrate()
+serve.claim_instance()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "cli", ["*"])
+tag = db.schema_metadata()["instance_tag"]
+credential_files.write_client(tag, owner_token)
+t1 = task_store.task_add(replay.SAMPLE_REPO, "Ready after undrain", title="Ready after undrain")
+
+# MCP profile check: serve__drain and serve__undrain in full profile only, absent in remote.
+full_cred = SimpleNamespace(profile="full", commands=None, allows=lambda _s: True)
+remote_cred = SimpleNamespace(profile="remote", commands=None, allows=lambda _s: True)
+full_names = {t["name"] for t in mcp_http.tool_list(full_cred)["tools"]}
+remote_names = {t["name"] for t in mcp_http.tool_list(remote_cred)["tools"]}
+assert {"serve__drain", "serve__undrain"} <= full_names, full_names
+assert "serve__drain" not in remote_names and "serve__undrain" not in remote_names, remote_names
+
+with live_dashboard() as (_, port):
+    cli_env = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ["HOME"],
+        "TMPDIR": os.environ["TMPDIR"],
+        "ARETE_STATE_DIR": str(paths.STATE_DIR),
+        "ARETE_CONFIG_DIR": str(paths.CONFIG_DIR),
+        "ARETE_LOG_DIR": str(paths.LOG_DIR),
+        "ARETE_WORKTREES_DIR": str(paths.WORKTREES_DIR),
+        "ARETE_SERVER": f"http://127.0.0.1:{port}",
+        "ARETE_DRIVE_FLUSH": "0",
+        **({"XDG_STATE_HOME": os.environ["XDG_STATE_HOME"]} if "XDG_STATE_HOME" in os.environ else {}),
+    }
+    p_on = subprocess.run(
+        paths.cli_command("drain"),
+        cwd=ROOT, env=cli_env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert p_on.returncode == 0 and "drained" in p_on.stdout.lower(), (p_on.returncode, p_on.stdout + p_on.stderr)
+    assert db.is_draining()
+
+    p_off = subprocess.run(
+        paths.cli_command("drain", "--off"),
+        cwd=ROOT, env=cli_env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert p_off.returncode == 0, (p_off.returncode, p_off.stdout + p_off.stderr)
+    assert not db.is_draining()
+
+# Next poll now picks and starts T-1.
+launched = []
+def _fake_launch(cmd, log_name, **kw):
+    launched.append(cmd)
+    return SimpleNamespace(poll=lambda: None, pid=999992)
+with mock.patch.object(control, "launch", side_effect=_fake_launch):
+    poll.poll()
+assert launched, "poll did not start ready task after undrain"
+emit({"ok": True, "launched": len(launched)})
+""")
+        self.assertTrue(res["ok"])
+
+
+class MoveTests(_ExportImportCase):
+    def test_install_tenant_root_and_export_move_cutover_guard(self):
+        res = self._run_export_child(r"""
+import plistlib
+import urllib.request
+from arete import accounts, credential_files, gh, install
+
+def _forbid(name):
+    def _deny(*_a, **_kw):
+        raise AssertionError(f"forbidden outside call: {name}")
+    return _deny
+
+mock.patch.object(urllib.request, "urlopen", side_effect=_forbid("urllib.request.urlopen")).start()
+mock.patch.object(accounts, "read", side_effect=_forbid("accounts.read")).start()
+mock.patch.object(gh, "gh", side_effect=_forbid("gh.gh")).start()
+
+# Install fake launchctl and systemctl logging argv first on PATH.
+fake_bin = ROOT / "fake-bin"
+fake_bin.mkdir(parents=True, exist_ok=True)
+cmd_log = ROOT / "service-cmds.log"
+for prog in ("launchctl", "systemctl"):
+    script = fake_bin / prog
+    script.write_text(
+        f"#!/bin/sh\nprintf '%s' {prog!r} >> {str(cmd_log)!r}\n"
+        f"for arg in \"$@\"; do printf ' %s' \"$arg\" >> {str(cmd_log)!r}; done\n"
+        f"printf '\\n' >> {str(cmd_log)!r}\nexit 0\n",
+        encoding="utf-8",
+    )
+    os.chmod(script, 0o755)
+
+base_env = {
+    "PATH": f"{fake_bin}:{os.environ['PATH']}",
+    "HOME": os.environ["HOME"],
+    "TMPDIR": os.environ["TMPDIR"],
+    "ARETE_STATE_DIR": str(paths.STATE_DIR),
+    "ARETE_CONFIG_DIR": str(paths.CONFIG_DIR),
+    "ARETE_LOG_DIR": str(paths.LOG_DIR),
+    "ARETE_WORKTREES_DIR": str(paths.WORKTREES_DIR),
+    "ARETE_DRIVE_FLUSH": "0",
+    **({"XDG_STATE_HOME": os.environ["XDG_STATE_HOME"]} if "XDG_STATE_HOME" in os.environ else {}),
+}
+
+# 1. Install for tenant root: linux unit and mac plist both carry ARETE_CONFIG_DIR, ARETE_STATE_DIR, ARETE_WORKTREES_DIR.
+p_linux = subprocess.run(
+    paths.cli_command("install", "--dry-run", "--platform", "linux"),
+    cwd=ROOT, env=base_env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_linux.returncode == 0, p_linux.stdout + p_linux.stderr
+assert f"Environment=ARETE_CONFIG_DIR={paths.CONFIG_DIR}" in p_linux.stdout, p_linux.stdout
+assert f"Environment=ARETE_STATE_DIR={paths.STATE_DIR}" in p_linux.stdout, p_linux.stdout
+assert f"Environment=ARETE_WORKTREES_DIR={paths.WORKTREES_DIR}" in p_linux.stdout, p_linux.stdout
+assert "RestartPreventExitStatus=3" in p_linux.stdout, p_linux.stdout
+
+p_mac = subprocess.run(
+    paths.cli_command("install", "--dry-run", "--platform", "mac"),
+    cwd=ROOT, env=base_env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_mac.returncode == 0, p_mac.stdout + p_mac.stderr
+xml_start = p_mac.stdout.index("<?xml")
+plist_data = plistlib.loads(p_mac.stdout[xml_start:].encode("utf-8"))
+env_vars = plist_data["EnvironmentVariables"]
+assert env_vars["ARETE_CONFIG_DIR"] == str(paths.CONFIG_DIR), env_vars
+assert env_vars["ARETE_STATE_DIR"] == str(paths.STATE_DIR), env_vars
+assert env_vars["ARETE_WORKTREES_DIR"] == str(paths.WORKTREES_DIR), env_vars
+
+# 2. Export --move needs [server] url.
+seed_basic_repo_and_config()
+db.migrate()
+configrepo.init()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "cli", ["*"])
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+tag = db.schema_metadata()["instance_tag"]
+credential_files.write_client(tag, owner_token)
+
+out_dir_1 = ROOT / "export-no-url"
+out_dir_1.mkdir()
+p_no_url = subprocess.run(
+    paths.cli_command("export", "--move"),
+    cwd=out_dir_1, env=base_env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_no_url.returncode == 1, (p_no_url.returncode, p_no_url.stdout + p_no_url.stderr)
+err_lines = [ln for ln in (p_no_url.stderr or p_no_url.stdout).splitlines() if ln.strip()]
+assert len(err_lines) == 1 and "[server] url" in err_lines[0], err_lines
+assert list(out_dir_1.glob("*.tar")) == []
+assert db.read_moved_to() is None
+
+# 3. Export --move retires local serve, writes moved_to from [server] url, and prints rollback instructions.
+new_url = "https://arete.example.ts.net:8796"
+paths.CONFIG_FILE.write_text(
+    paths.CONFIG_FILE.read_text(encoding="utf-8") + f'\n[server]\nurl = "{new_url}"\n',
+    encoding="utf-8",
+)
+configrepo.commit_hand_edits()
+
+sf = install.serve_file(install.this_platform())
+sf.parent.mkdir(parents=True, exist_ok=True)
+sf.write_text("installed\n", encoding="utf-8")
+
+out_dir_2 = ROOT / "export-with-url"
+out_dir_2.mkdir()
+with live_dashboard() as (_, port):
+    # Write local server.json so export --move connects locally without ARETE_SERVER env var.
+    util.write_json(
+        paths.SERVER_FILE,
+        {
+            "scheme": "http",
+            "host": "127.0.0.1",
+            "addresses": ["127.0.0.1"],
+            "port": port,
+            "pid": os.getpid(),
+            **paths.state_and_config(),
+        },
+    )
+    stop_flag = threading.Event()
+    def _auto_approve():
+        from arete.store import inbox as inbox_store
+        while not stop_flag.is_set():
+            with db.reader() as c:
+                rows = c.execute("SELECT id, version FROM inbox WHERE state = 'open' AND subject LIKE 'presence:%'").fetchall()
+            for r in rows:
+                iid = inbox_store.format_id(int(r["id"]))
+                http_req(
+                    port, "POST", f"/api/v1/inbox/{iid}/resolve",
+                    {"base_version": int(r["version"]), "verb": "approve"},
+                    session=session_token, headers={"Idempotency-Key": f"mv-approve-{r['id']}-key"},
+                )
+            stop_flag.wait(0.05)
+    t = threading.Thread(target=_auto_approve, daemon=True)
+    t.start()
+    try:
+        p_move = subprocess.run(
+            paths.cli_command("export", "--move"),
+            cwd=out_dir_2, env=base_env, capture_output=True, text=True, timeout=30, check=False,
+        )
+    finally:
+        stop_flag.set()
+        t.join(timeout=5)
+
+assert p_move.returncode == 0, p_move.stdout + p_move.stderr
+assert not sf.exists(), f"{sf} was not removed"
+logged = cmd_log.read_text(encoding="utf-8") if cmd_log.exists() else ""
+if paths.ON_MAC:
+    expected_cmd = f"launchctl bootout gui/{os.getuid()}/com.arete.serve"
+else:
+    expected_cmd = "systemctl --user disable --now arete-serve.service"
+assert expected_cmd in logged, (expected_cmd, logged)
+assert db.read_moved_to() == new_url, db.read_moved_to()
+adopt_pos = p_move.stdout.find("arete serve --adopt")
+install_pos = p_move.stdout.find("arete install")
+assert adopt_pos != -1 and install_pos != -1 and adopt_pos < install_pos, p_move.stdout
+emit({"ok": True, "moved_to": db.read_moved_to(), "logged": logged.strip()})
+""")
+        self.assertTrue(res["ok"])

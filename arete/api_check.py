@@ -894,6 +894,15 @@ class Check:
 
                     with patch.object(experiment_mod, "launch_async", side_effect=_stub_launch):
                         headers, raw = self.request(method, path, values, headers=key, status=op["success_status"])
+                elif name == "serve.drain":
+                    from .store import exports as exports_store
+
+                    snap = exports_store.drain_snapshot()
+                    expected_status = 202 if (snap["running"] or snap["sending"]) else 200
+                    headers, raw = self.request(
+                        method, path, values, headers={**(key or {}), "Prefer": "wait=0"},
+                        status=expected_status,
+                    )
                 else:
                     headers, raw = self.request(method, path, values, headers=key, status=op["success_status"])
                 data = json.loads(raw)

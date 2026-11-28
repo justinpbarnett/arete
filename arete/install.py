@@ -84,8 +84,15 @@ def serve_command() -> list[str]:
 
 
 def serve_environment() -> dict[str, str]:
-    return {"ARETE_CONFIG_DIR": str(paths.CONFIG_DIR), "ARETE_STATE_DIR": str(paths.STATE_DIR),
-            "ARETE_LOG_DIR": str(paths.LOG_DIR), "XDG_STATE_HOME": str(paths.CLIENT_DIR.parent.absolute())}
+    env = {
+        "ARETE_CONFIG_DIR": str(paths.CONFIG_DIR),
+        "ARETE_STATE_DIR": str(paths.STATE_DIR),
+        "ARETE_LOG_DIR": str(paths.LOG_DIR),
+        "XDG_STATE_HOME": str(paths.CLIENT_DIR.parent.absolute()),
+    }
+    if os.environ.get("ARETE_WORKTREES_DIR"):
+        env["ARETE_WORKTREES_DIR"] = str(paths.WORKTREES_DIR)
+    return env
 
 
 def serve_plist() -> dict:
@@ -110,9 +117,15 @@ def unit_arg(value: str) -> str:
     return json.dumps(value.replace("%", "%%"), ensure_ascii=False)
 
 
+def unit_env_line(key: str, value: str) -> str:
+    if any(ch.isspace() or ch in "\"'\\$%" or ord(ch) < 0x20 for ch in value):
+        return f"Environment={unit_arg(f'{key}={value}')}"
+    return f"Environment={key}={value}"
+
+
 def serve_unit() -> str:
     command = " ".join(unit_arg(arg.replace("$", "$$")) for arg in serve_command())
-    environment = "\n".join(f"Environment={unit_arg(f'{k}={v}')}" for k, v in serve_environment().items())
+    environment = "\n".join(unit_env_line(k, v) for k, v in serve_environment().items())
     return f"""[Unit]
 Description=arete serve: loops, webhooks, sessions and the dashboard
 Wants=network-online.target
@@ -123,6 +136,7 @@ ExecStart={command}
 {environment}
 Restart=always
 RestartSec=10
+RestartPreventExitStatus=3
 KillMode=process
 Environment=PATH={build_path()}
 Environment=HOME={paths.HOME}
