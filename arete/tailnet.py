@@ -403,7 +403,7 @@ def serve(handlers: Handlers, cfg: config.Config, port: int, inside_serve: bool 
                     held = util.flock_now(hold)
                     if held:
                         try:
-                            (paths.STATE_DIR / f"dashboard-proxy-{port}.json").unlink(missing_ok=True)
+                            paths.proxy_file(port).unlink(missing_ok=True)
                         except OSError as e:
                             say(f"cannot remove the old dashboard proxy record ({e.strerror or e})")
                 if not held:

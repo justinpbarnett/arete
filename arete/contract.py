@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 41
+MINOR = 42
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -147,7 +147,7 @@ RUN_TEXT = ("id", "kind", "repo", "issue", "loop", "loop_kind", "started", "fini
             "branch", "only_step", "files_purged", "records_purged", "mined_until", "stop_asked", "ab_held",
             "measured_at", "landed", "device", "model", "runner", "log", "trigger", "queue", "grp", "lock", "moved",
             "engine_sha", "label_pending", "wait_minutes", "config_commit", "resolved_sha", "continues", "chain",
-            "restart", "started_by", "payer", "adw", "adw_version", "adw_rule", "task", "issue_key", "line")
+            "restart", "started_by", "payer", "adw", "adw_version", "adw_rule", "arm", "task", "issue_key", "line")
 RUN_NUMBERS = ("pid", "cost_usd", "tokens_in", "tokens_out", "active_seconds", "verify_seconds", "verify_open_seconds",
                "repair_calls", "schema_version", "attempts", "version", "seq", "lease_id", "task_id")
 STEP_BAND = {**array(NUMBER), "minItems": 2, "maxItems": 2}
@@ -485,12 +485,27 @@ PUSH_SUBSCRIBE = obj({
     "label": STRING,
 }, ["endpoint", "keys"])
 
+GRAPH_FINDING = obj({
+    "code": {**STRING, "enum": [
+        "type_mismatch", "flow_to_data", "cycle", "retry_no_tries",
+        "missing_input", "dead_wire", "unreachable", "no_finish",
+    ]},
+    "node": STRING,
+    "pin": NULL_TEXT,
+    "message": STRING,
+    "from_node": STRING,
+    "from_pin": STRING,
+    "to_node": STRING,
+    "to_pin": STRING,
+    "wire": STRING,
+}, ["code", "node", "pin", "message"])
+
 for _error in ERRORS:
     _code, _status, _description = (_error[k] for k in ("code", "status", "description"))
     _details = {"unknown_field": {"fields": array(STRING)}, "client_too_old": {"required_version": STRING},
                 "factory_version_conflict": {"current": FACTORY_STATE}, "version_conflict": {"current": RUN},
                 "task_version_conflict": {"current": TASK}, "already_resolved": {"current": INBOX_ITEM},
-                "invalid_state": {"current": JSON},
+                "invalid_state": {"current": JSON, "findings": array(GRAPH_FINDING)},
                 "already_open": {"item": STRING}, "referenced": {"references": array(STRING)},
                 "rate_limited": {"retry_after": INTEGER}, "auth_blocked": {"retry_after": INTEGER},
                 "lease_fenced": {"epoch": INTEGER}, "lease_expired": {"epoch": INTEGER},
@@ -514,6 +529,7 @@ for _error in ERRORS:
         _error["schema"]["required"].remove("path")
     elif _code == "invalid_state":
         _error["schema"]["required"].remove("current")
+        _error["schema"]["required"].remove("findings")
     _error["example"] = {**sample(_error["schema"]), "type": f"urn:arete:problem:{_code}", "status": _status,
                          "detail": _description, "error": _description}
 
@@ -677,6 +693,21 @@ CONFIG_PROMPT_APPEND = obj({
     "path": STRING,
     "version": STRING,
 }, ["layer", "name", "path", "version"])
+CONFIG_ADW_TRIGGER = obj({
+    "id": STRING,
+    "kind": {**STRING, "enum": ["manual", "source", "schedule", "event"]},
+    "source": NULL_TEXT,
+    "every": NULL_TEXT,
+    "cron": NULL_TEXT,
+    "event": {"type": ["string", "array", "null"], "items": STRING},
+    "rule": NULL_TEXT,
+    "ref": NULL_TEXT,
+    "name": NULL_TEXT,
+    "label": NULL_TEXT,
+    "x": NULL_INT,
+    "y": NULL_INT,
+    "params": mapping(JSON),
+}, ["id", "kind", "params"])
 CONFIG_ITEM = {**CONFIG_ID, "path": STRING}
 CONFIG_ITEM_RICH = {
     **CONFIG_ITEM,
@@ -688,6 +719,7 @@ CONFIG_ITEM_RICH = {
     "base": NULL_TEXT,
     "drift": BOOLEAN,
     "appends": array(CONFIG_PROMPT_APPEND),
+    "triggers": array(CONFIG_ADW_TRIGGER),
     "runs7d": INTEGER,
     "passRate": NULL_INT,
     "costPerRunNusd": NULL_INT,
@@ -732,7 +764,8 @@ CHECK_STAGE = obj({
     "ok": BOOLEAN,
     "problems": array(STRING),
     "notes": array(STRING),
-})
+    "findings": array(GRAPH_FINDING),
+}, ["name", "ok", "problems", "notes"])
 CHECK_REPORT = obj({
     "validator": STRING,
     "ok": BOOLEAN,
@@ -779,6 +812,25 @@ SECRET_HISTORY = obj({"id": INTEGER, "event": STRING, "actor": STRING, "ok": BOO
 SECRET_TARGET = obj({"scope": STRING, "name": STRING})
 SECRET_EXAMPLE = {"scope": "global", "name": "DEMO_KEY"}
 ACCOUNT = obj({**dict.fromkeys(("id", "service", "mode", "usage", "holder"), STRING), "secret_name": NULL_TEXT})
+ACCOUNT_STATUS = obj({
+    **dict.fromkeys(("id", "service", "mode", "usage", "holder", "status"), STRING),
+    **dict.fromkeys(("scope", "secret_name", "secret_ref"), NULL_TEXT),
+    "supported_service": BOOLEAN,
+    "usable": BOOLEAN,
+    "problems": array(STRING),
+})
+CONNECTOR_VIEW = obj({
+    **dict.fromkeys(("id", "name", "service", "driver", "level", "path", "content_version", "status"), STRING),
+    **dict.fromkeys(("account", "endpoint"), NULL_TEXT),
+    "enabled": BOOLEAN,
+    "protected": BOOLEAN,
+    "usable": BOOLEAN,
+    "version": INTEGER,
+    "options": mapping(STRING),
+    "secrets": mapping(STRING),
+    "problems": array(STRING),
+    "account_status": {"anyOf": [ACCOUNT_STATUS, {"type": "null"}]},
+})
 
 
 def secret_operation(action, suffix, result, method="GET", internal=False):
@@ -795,6 +847,12 @@ OPERATIONS += [
     secret_operation("remove", "", {}, "DELETE", internal=True),
     {**secret_operation("check", "/check", {}, "POST", internal=True), "scope": "config:activate"},
     operation("account.list", "accounts", envelope({"accounts": array(ACCOUNT)})),
+    operation("account.status", "accounts/status", envelope({"accounts": array(ACCOUNT_STATUS)}),
+              obj({"service": {**STRING, "enum": ["github", "jira"]}, "connector": STRING, "endpoint": STRING}, []),
+              {}),
+    operation("connector.list", "connectors", envelope({"connectors": array(CONNECTOR_VIEW)})),
+    operation("connector.get", "connectors/{id}", envelope({"connector": CONNECTOR_VIEW}),
+              obj({"id": {**STRING, "pattern": f"^{configkinds.NAME_PATTERN}$"}}), {"id": "github"}),
     operation("webhook.rotate", "loops/{loop}/webhook/rotate", envelope({"text": STRING}),
               obj({"loop": STRING}), {"loop": "example"}, "POST",
               errors=(*AUTH_ERRORS, "secret_store_missing", "secret_internal")),
@@ -836,7 +894,8 @@ OPERATIONS += [
     {**operation("config.draft", "config/{kind}/{name}/draft",
                  envelope({"draft": CONFIG_DRAFT, "report": {"anyOf": [CHECK_REPORT, {"type": "null"}]}}, ["seq", "draft"]),
                  obj({**CONFIG_ID, "body": STRING, "base_version": CONFIG_BASE_VER, "why": STRING,
-                      "instruction": STRING, "model": STRING, "path": STRING, "level": STRING, "check": BOOLEAN},
+                      "instruction": STRING, "model": STRING, "path": STRING, "level": STRING, "check": BOOLEAN,
+                      "evidence": JSON, "diff": STRING},
                      [*CONFIG_ID, "body"]),
                  {**CONFIG_EXAMPLE, "body": "max_parallel = 2\n"}, "PUT",
                  errors=("validation", "invalid_state"), success_status=201),
@@ -1754,6 +1813,12 @@ SOURCE_POLL_RESULT = {"anyOf": [SOURCE_POLL_DONE, SOURCE_POLL_ACCEPTED]}
 
 LOOP["properties"]["sources"] = {"type": "array", "items": {"anyOf": [SOURCE, STRING]}}
 
+_INTAKE_ITEM_REQUIRED = [
+    "id", "source", "source_version", "poll_id", "external_key", "external_rev",
+    "kind", "title", "author", "origin_url", "trust", "quarantined", "raw",
+    "raw_blob", "raw_sha256", "rule", "rule_version", "status", "refuse_reason",
+    "shape", "received", "version",
+]
 INTAKE_ITEM = obj({
     "id": STRING,
     "source": STRING,
@@ -1776,8 +1841,19 @@ INTAKE_ITEM = obj({
     "refuse_reason": NULL_TEXT,
     "shape": STRING,
     "received": STRING,
+    "occurred": NULL_TEXT,
     "version": INTEGER,
-})
+    "candidate_count": {**INTEGER, "minimum": 0},
+}, _INTAKE_ITEM_REQUIRED)
+INTAKE_CANDIDATE_MATCH = obj({
+    "task": STRING,
+    "confidence": NULL_NUM,
+}, ["task", "confidence"])
+_INTAKE_CANDIDATE_REQUIRED = [
+    "item", "n", "kind", "action", "title", "quote_start", "quote_end",
+    "fields", "match_task", "match_confidence", "state", "task_id",
+    "extracted_by", "version",
+]
 INTAKE_CANDIDATE = obj({
     "item": STRING,
     "n": INTEGER,
@@ -1786,14 +1862,39 @@ INTAKE_CANDIDATE = obj({
     "title": STRING,
     "quote_start": NULL_INT,
     "quote_end": NULL_INT,
+    "quote": NULL_TEXT,
     "fields": mapping(JSON),
     "match_task": NULL_TEXT,
     "match_confidence": NULL_NUM,
+    "match": {**INTAKE_CANDIDATE_MATCH, "type": ["object", "null"]},
     "state": {**STRING, "enum": ["proposed", "accepted", "linked", "dismissed"]},
     "task_id": NULL_TEXT,
+    "task": NULL_TEXT,
     "extracted_by": NULL_INT,
     "version": INTEGER,
-})
+}, _INTAKE_CANDIDATE_REQUIRED)
+EVENT_ENVELOPE = obj({
+    "id": STRING,
+    "seq": INTEGER,
+    "epoch": STRING,
+    "at": STRING,
+    "kind": STRING,
+    "subject": STRING,
+    "ver": NULL_INT,
+    "task": NULL_TEXT,
+    "class": STRING,
+    "shape": INTEGER,
+    "actor": STRING,
+    "actor_name": NULL_TEXT,
+    "cause_seq": NULL_INT,
+    "idem": NULL_TEXT,
+    "via": NULL_TEXT,
+    "data": mapping(JSON),
+}, ["id", "seq", "epoch", "at", "kind", "subject", "actor", "data"], additional=JSON)
+EVENT_RESET = obj({
+    "kind": {**STRING, "enum": ["reset"]},
+    "reason": {**STRING, "enum": ["epoch", "too_old", "too_far"]},
+}, ["kind", "reason"])
 INTAKE_ADD_INPUT = obj({
     "text": STRING,
     "blob": STRING,
@@ -1845,7 +1946,44 @@ INTAKE_EXTRACT_ACCEPTED = envelope({
 }, ["seq", "accepted", "watch", "item"])
 INTAKE_EXTRACT_RESULT = {"anyOf": [INTAKE_EXTRACT_DONE, INTAKE_EXTRACT_ACCEPTED]}
 
+TRANSCRIPT_CURSOR = obj({
+    "inode": {**INTEGER, "minimum": 0},
+    "size": {**INTEGER, "minimum": 0},
+    "offset": {**INTEGER, "minimum": 0},
+})
+TRANSCRIPT_ITEM = obj({
+    "line": {"type": ["integer", "string"]},
+    "occurred": STRING,
+    "rev": STRING,
+    "raw": JSON,
+}, ["line", "occurred", "rev", "raw"])
+TRANSCRIPT_INGEST_INPUT = obj({
+    "host": {**STRING, "pattern": "^[0-9a-f]{8}$"},
+    "file": STRING,
+    "cursor": TRANSCRIPT_CURSOR,
+    "base_version": {**INTEGER, "minimum": 0},
+    "items": array(TRANSCRIPT_ITEM),
+}, ["host"])
+TRANSCRIPT_CURSOR_ENTRY = obj({
+    "value": TRANSCRIPT_CURSOR,
+    "version": INTEGER,
+})
+TRANSCRIPT_INGEST_RESULT = envelope({
+    "data": obj({
+        "host": STRING,
+        "miner_cutover": STRING,
+        "cursors": mapping(TRANSCRIPT_CURSOR_ENTRY),
+    }),
+    "received": INTEGER,
+    "inserted": INTEGER,
+    "cursor": TRANSCRIPT_CURSOR,
+    "version": INTEGER,
+}, ["seq"])
+
 OPERATIONS += [
+    {**operation("transcript.ingest", "transcript-events", TRANSCRIPT_INGEST_RESULT,
+                 TRANSCRIPT_INGEST_INPUT, {"host": "01234567"}, "POST"),
+     "scope": "hooks:ingest"},
     operation("source.list", "sources", envelope({"sources": array(SOURCE)})),
     operation("source.get", "sources/{source}", envelope({"source": SOURCE}),
               obj({"source": STRING}), {"source": "pipeline"}),
@@ -1896,6 +2034,53 @@ OPERATIONS += [
               }),
               obj({"task": STRING}, ["task"]),
               {"task": "T-1"}),
+    operation("event.page", "events/page",
+              envelope({
+                  "events": array(EVENT_ENVELOPE),
+                  "next": STRING,
+                  "reset": {**EVENT_RESET, "type": ["object", "null"]},
+              }),
+              obj({
+                  "since": STRING,
+                  "subject": STRING,
+                  "task": STRING,
+                  "class": STRING,
+                  "idem": STRING,
+                  "kinds": STRING,
+                  "run": STRING,
+                  "turns": STRING,
+              }, [])),
+]
+EXPERIMENT_ARM = obj({
+    "name": STRING,
+    "ref": NULL_TEXT,
+    "commit": NULL_TEXT,
+    "resolved_sha": NULL_TEXT,
+    "settings": mapping(JSON),
+}, ["name"])
+EXPERIMENT = obj({
+    "id": STRING,
+    "subject": STRING,
+    "version": INTEGER,
+    "arms": array(EXPERIMENT_ARM),
+    "results": {"anyOf": [mapping(JSON), {"type": "null"}]},
+}, ["id", "subject", "version", "arms", "results"])
+EXPERIMENT_RUN_RESULT = {"anyOf": [
+    envelope({"experiment": EXPERIMENT, "run": NULL_RUN, "code": INTEGER}, ["seq", "experiment"]),
+    envelope({"accepted": BOOLEAN, "run": RUN, "experiment": STRING}, ["seq", "accepted", "run"]),
+]}
+OPERATIONS += [
+    operation("experiment.list", "experiments", envelope({"experiments": array(EXPERIMENT)})),
+    operation("experiment.get", "experiments/{experiment}", envelope({"experiment": EXPERIMENT}),
+              obj({"experiment": STRING}), {"experiment": "sample"}),
+    {**operation("experiment.run", "experiments/{experiment}/run", EXPERIMENT_RUN_RESULT,
+                 obj({"experiment": STRING,
+                      "mode": {**STRING, "enum": ["run", "optimize"]},
+                      "args": mapping(JSON)},
+                     ["experiment"]),
+                 {"experiment": "sample", "mode": "run"}, "POST",
+                 errors=("validation", "invalid_state")),
+     "scope": "run:start"},
 ]
 for _op in OPERATIONS:
     if _op["name"] in ("run.stop", "serve.install"):

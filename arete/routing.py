@@ -37,7 +37,6 @@ API_KEY_METHODS = ("api_key", "apiKey", "api-key")
 EFFORT_ORDER = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 OPENROUTER_URL = "https://openrouter.ai/api/v1/models"
 OPENROUTER_PROVIDER = "openrouter"
-PRICE_FILE = "openrouter-prices.json"
 PRICE_FRESH = timedelta(hours=6)
 PRICE_TIMEOUT_SECONDS = 5
 PRICE_MAX_BYTES = 8 * 1024 * 1024
@@ -505,7 +504,7 @@ def listing(entry) -> dict:
 
 
 def openrouter_prices() -> dict[str, dict]:
-    file = paths.STATE_DIR / PRICE_FILE
+    file = paths.state_path(paths.OPENROUTER_PRICES_FILE)
     try:
         cached = util.read_json(file, {})
         if isinstance(cached.get("models"), dict) and util.now() - util.parse_iso(cached["fetched"]) < PRICE_FRESH:

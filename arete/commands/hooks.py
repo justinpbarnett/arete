@@ -162,6 +162,16 @@ def cmd_hook(args) -> int:
     return tool_events.main()
 
 
+def cmd_ship(args) -> int:
+    from .. import intake_files
+
+    res = intake_files.ship()
+    files = int(res.get("files", 0))
+    inserted = int(res.get("inserted", res.get("transcripts", 0)))
+    print(f"shipped {inserted} transcript items from {files} files")
+    return 0
+
+
 def path_spellings(path: Path) -> set[tuple[str, ...]]:
     return {tuple(normalize("NFD", part.casefold()) for part in spelling.parts)
             for spelling in (path.absolute(), path.resolve())}
@@ -308,6 +318,9 @@ def cmd_jev(args) -> int:
 def register(sub) -> None:
     p = sub.add_parser("hook", help="Claude Code event hook (reads a payload on stdin)")
     p.set_defaults(fn=cmd_hook)
+
+    p = sub.add_parser("ship", help="ship new local Claude transcript signals to serve")
+    p.set_defaults(fn=cmd_ship)
 
     p = sub.add_parser("guard", help="PreToolUse hook for arete's agents: enforces the directory floor and secret rules; "
                                      "with --judge, "

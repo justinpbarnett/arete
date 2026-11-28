@@ -35,7 +35,7 @@ WORKER_ONLY_OPERATIONS = {
 }
 PRESENCE = {"token.issue", "token.rotate", "secret.set", "secret.remove", "webhook.rotate", "push.subscribe"}
 WRITES = ("POST", "PATCH", "PUT", "DELETE")
-SCOPE = re.compile(r"read|[a-z_]+:(?:read|write)|inbox:(?:raise|resolve)|config:(?:draft|activate)|run:start")
+SCOPE = re.compile(r"read|[a-z_]+:(?:read|write)|inbox:(?:raise|resolve)|config:(?:draft|activate)|run:start|hooks:ingest")
 AUTH_MESSAGES = {error["code"]: error["description"] for error in contract.ERRORS}
 LEGACY_SCOPES = {"skipped": "task", "checks": "check", "sessions": "session", "stage": "capture"}
 
@@ -71,9 +71,15 @@ class Traffic:
                 self.failed = {k: v for k, v in self.failed.items() if v and v[-1] > now - 300}
                 self.blocked = {k: v for k, v in self.blocked.items() if v > now}
                 self.issues = {k: v for k, v in self.issues.items() if v and v[-1] > now - 600}
-                for pairing in self.pairings.values():
-                    if pairing.deadline <= now:
-                        pairing.code = None
+                for entries in self.pairings.values():
+                    stale = []
+                    for key, pairing in entries.items():
+                        if pairing.deadline <= now:
+                            pairing.code = None
+                            if pairing.deadline <= now - 86400:
+                                stale.append(key)
+                    for key in stale:
+                        del entries[key]
                 self.claimed = {k: v for k, v in self.claimed.items() if v[0] > now}
                 self.swept = now
             if (until := self.blocked.get(peer, 0)) > now:
@@ -101,33 +107,49 @@ class Traffic:
     def start_pairing(self, person, key, ref, origin):
         now = time.monotonic()
         with self.lock:
-            pairing = self.pairings.get(person)
-            if pairing is not None and pairing.key == key:
+            entries = self.pairings.setdefault(person, {})
+            pairing = entries.get(key)
+            if pairing is not None:
                 if pairing.code is None or pairing.deadline <= now or pairing.key_ref != ref:
                     raise pairing_claimed()
             else:
-                pairing = Pairing(f"{secrets.randbelow(1_000_000):06d}", key, ref, now + 300,
-                                  util.iso(util.now() + timedelta(minutes=5)))
-                self.pairings[person] = pairing
+                live_codes = {
+                    p.code for p in entries.values()
+                    if p.code is not None and p.deadline > now and p.key_ref == ref
+                }
+                code = f"{secrets.randbelow(1_000_000):06d}"
+                while code in live_codes:
+                    code = f"{secrets.randbelow(1_000_000):06d}"
+                pairing = Pairing(code, key, ref, now + 300, util.iso(util.now() + timedelta(minutes=5)))
+                entries[key] = pairing
             return {"code": pairing.code, "link": f"{origin}/pair#{pairing.code}", "expires": pairing.expires}
 
     def reject_pairing_key(self, person, key):
         with self.lock:
-            if (pairing := self.pairings.get(person)) and pairing.key == key:
+            if key in self.pairings.get(person, {}):
                 raise idempotency.Reused("This key was used with different content")
 
     def claim_pairing(self, person, code, ref):
         now = time.monotonic()
         with self.lock:
-            pairing = self.pairings.get(person)
-            if not pairing or pairing.code is None or pairing.key_ref != ref or pairing.deadline <= now:
+            live = [
+                p for p in self.pairings.get(person, {}).values()
+                if p.code is not None and p.key_ref == ref and p.deadline > now
+            ]
+            if not live:
                 raise problem("unauthenticated")
-            if hmac.compare_digest(code.encode(), pairing.code.encode()):
-                pairing.code = None
+            matched = None
+            raw_code = code.encode()
+            for pairing in live:
+                if hmac.compare_digest(raw_code, pairing.code.encode()):
+                    matched = pairing
+            if matched is not None:
+                matched.code = None
                 return
-            pairing.remaining -= 1
-            if pairing.remaining == 0:
-                pairing.code = None
+            for pairing in live:
+                pairing.remaining -= 1
+                if pairing.remaining == 0:
+                    pairing.code = None
             raise problem("unauthenticated")
 
     def claim_receipt(self, person, key, ref, session):
@@ -174,7 +196,7 @@ def require_tls(op):
 
 
 def registry_operation(name):
-    return isinstance(name, str) and (name.startswith("secret.") or name in ("account.list", "webhook.rotate"))
+    return isinstance(name, str) and (name.startswith("secret.") or name in ("account.list", "account.status", "webhook.rotate"))
 
 
 def origin_of(scheme, host):
@@ -333,6 +355,8 @@ def authorize(handler, op, name, write, secure, peer, *, requires_credential):
         provider = (handler.alias or {}).get("provider", "")
         resource = provider.removeprefix("post_").split("_", 1)[0]
         scope = f"{LEGACY_SCOPES.get(resource, resource)}:write" if resource else "*"
+    if name == "hook.ingest" and credential is not None and credential.allows("hooks:ingest"):
+        return
     require_scope(credential, scope)
 
 

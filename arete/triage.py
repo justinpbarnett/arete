@@ -36,6 +36,7 @@ from .refusals import TrackerFailed
 from .store import db as foundation
 from .store import insights as insights_store
 from .store import runs as run_store
+from .store import sources as source_store
 from .store import triage as triage_store
 
 ISSUE_TITLE = "[arete] triage"
@@ -50,7 +51,6 @@ BUDGET_USD = 0.30
 TIMEOUT_SECONDS = 300
 MAX_PLAN_STEPS = 6
 MAX_ISSUE_CHARS = 60000
-META_FILE = paths.STATE_DIR / "triage.json"
 TICKET_RECORDS_DIR = paths.STATE_DIR / "triage"
 SEARCH_FIELDS = ["summary", "updated", "labels", "parent", "status"]
 SPRINT_JQL = "sprint in openSprints() OR (sprint in closedSprints() AND sprint not in futureSprints())"
@@ -143,7 +143,12 @@ def issue_id(kind: str, ref: str) -> str:
 class Source:
     key: str
     repos: list[config.Repo] = field(default_factory=list)
+    src_obj: object = field(default=None, compare=False, repr=False)
     tracker: ClassVar[str]
+
+    @property
+    def source_id(self) -> str:
+        return triage_store.triage_source_id(self.name, tracker=self.tracker)
 
     def repos_text(self) -> str:
         lines = []
@@ -390,7 +395,7 @@ class GitHubSource(Source):
 TriageSource = JiraSource | GitHubSource
 
 
-def sources(cfg: config.Config) -> list[TriageSource]:
+def raw_sources(cfg: config.Config) -> list[TriageSource]:
     found: dict[tuple[str, str], TriageSource] = {}
     for r in cfg.repos:
         if not (r.pipeline and r.parts) or r.tracker == "local":
@@ -402,6 +407,31 @@ def sources(cfg: config.Config) -> list[TriageSource]:
             src = found.setdefault(("github", r.github), GitHubSource(r.github))
         src.repos.append(r)
     return list(found.values())
+
+
+def sources(cfg: config.Config) -> list[TriageSource]:
+    from . import sources as sources_mod
+
+    raw = raw_sources(cfg)
+    if not raw:
+        return []
+    by_id = {s.id: s for s in sources_mod.load_all(cfg)}
+    out: list[TriageSource] = []
+    for tsrc in raw:
+        loaded = by_id.get(tsrc.source_id)
+        if loaded is not None and not loaded.enabled:
+            continue
+        tsrc.src_obj = loaded
+        out.append(tsrc)
+    return out
+
+
+def _sources_by_key(srcs: list[TriageSource]) -> dict[str, TriageSource]:
+    out: dict[str, TriageSource] = {}
+    for s in srcs:
+        out[s.name] = s
+        out[s.source_id] = s
+    return out
 
 
 def moment(ts: str) -> datetime:
@@ -537,17 +567,23 @@ def run(dry_run: bool = False) -> int:
         return refresh(cfg, dry_run)
 
 
-def read_all(srcs):
+def read_all(srcs, *, readings: dict[str, source_store.SourceReading] | None = None):
     read: dict[str, list[Candidate]] = {}
     errors: list[str] = []
     errors_by_source: dict[str, str] = {}
     for src in srcs:
+        reading = readings.get(src.source_id) if readings else None
         try:
-            read[src.name] = read_candidates(src)
+            cands = read_candidates(src)
+            read[src.name] = cands
+            if reading is not None:
+                reading.note_read(len(cands))
         except tracker.ERRORS as e:
             msg = f"{src.name}: {e}"
             errors.append(msg)
             errors_by_source[src.name] = str(e)
+            if reading is not None:
+                reading.note_error(e)
             print(f"{util.iso()} {msg}")
     return read, errors, errors_by_source
 
@@ -615,43 +651,103 @@ def _candidate_ref_key(src: TriageSource, c: Candidate) -> str:
     return c.id
 
 
-def write_board(srcs, read, triaged, errors_by_source: dict[str, str] | None = None):
+def write_board(
+    srcs,
+    read,
+    triaged,
+    errors_by_source: dict[str, str] | None = None,
+    *,
+    readings: dict[str, source_store.SourceReading] | None = None,
+):
     err_map = errors_by_source or {}
     stamp = util.iso()
     run_id = os.environ.get("ARETE_RUN_ID", "")
     with util.lock(BOARD_LOCK, wait=True):
         for src in srcs:
+            reading = readings.get(src.source_id) if readings else None
             if src.name in read:
-                ref_ids = triage_store.record_source_read(
-                    src.name,
-                    src.tracker,
-                    read[src.name],
-                    stamp,
-                    ok=True,
-                    key_for=lambda cand, s=src: _candidate_ref_key(s, cand),
-                    repo_for=lambda _cand, s=src: s.repos[0].name if len(s.repos) == 1 else "",
-                )
-                for c in read[src.name]:
-                    rid = ref_ids.get(c.ref)
-                    if c.ref in triaged.answered:
-                        ans = triaged.answered[c.ref]
-                        triage_store.record_verdict(
-                            {**ans, "ref_id": rid},
-                            model=str(ans.get("_model") or ""),
-                            run_id=str(ans.get("_run_id") or run_id),
-                            judged_updated=c.updated,
-                            key_override=_candidate_ref_key(src, c),
+                if reading is not None:
+                    cands = read[src.name]
+
+                    def _commit_source(c, *, s=src, cands=cands, rdg=reading) -> None:
+                        stamps: list[str] = []
+                        ref_ids = triage_store.record_source_read(
+                            s.name,
+                            s.tracker,
+                            cands,
+                            rdg.started,
+                            ok=True,
+                            key_for=lambda cand, s=s: _candidate_ref_key(s, cand),
+                            repo_for=lambda _cand, s=s: s.repos[0].name if len(s.repos) == 1 else "",
+                            source_id=s.source_id,
+                            conn=c,
+                            write_cursor=False,
+                            stamp_out=stamps,
                         )
-                    elif c.ref in triaged.failed:
-                        err = triaged.failed[c.ref]
-                        triage_store.record_verdict(
-                            row(src, c, ref_id=rid, cost=triaged.failed_costs.get(c.ref, 0.0)),
-                            reason=err,
-                            model=triaged.failed_models.get(c.ref, ""),
-                            run_id=run_id,
-                            judged_updated=c.updated,
-                            key_override=_candidate_ref_key(src, c),
-                        )
+                        if stamps:
+                            rdg.set_cursor_value(stamps[0])
+                        for cand in cands:
+                            rid = ref_ids.get(cand.ref)
+                            if cand.ref in triaged.answered:
+                                ans = triaged.answered[cand.ref]
+                                triage_store.record_verdict(
+                                    {**ans, "ref_id": rid},
+                                    model=str(ans.get("_model") or ""),
+                                    run_id=str(ans.get("_run_id") or run_id),
+                                    judged_updated=cand.updated,
+                                    key_override=_candidate_ref_key(s, cand),
+                                    conn=c,
+                                )
+                            elif cand.ref in triaged.failed:
+                                err = triaged.failed[cand.ref]
+                                triage_store.record_verdict(
+                                    row(s, cand, ref_id=rid, cost=triaged.failed_costs.get(cand.ref, 0.0)),
+                                    reason=err,
+                                    model=triaged.failed_models.get(cand.ref, ""),
+                                    run_id=run_id,
+                                    judged_updated=cand.updated,
+                                    key_override=_candidate_ref_key(s, cand),
+                                    conn=c,
+                                )
+
+                    reading.on_commit(_commit_source)
+                    reading.close()
+                else:
+                    ref_ids = triage_store.record_source_read(
+                        src.name,
+                        src.tracker,
+                        read[src.name],
+                        stamp,
+                        ok=True,
+                        key_for=lambda cand, s=src: _candidate_ref_key(s, cand),
+                        repo_for=lambda _cand, s=src: s.repos[0].name if len(s.repos) == 1 else "",
+                        source_id=src.source_id,
+                    )
+                    for c in read[src.name]:
+                        rid = ref_ids.get(c.ref)
+                        if c.ref in triaged.answered:
+                            ans = triaged.answered[c.ref]
+                            triage_store.record_verdict(
+                                {**ans, "ref_id": rid},
+                                model=str(ans.get("_model") or ""),
+                                run_id=str(ans.get("_run_id") or run_id),
+                                judged_updated=c.updated,
+                                key_override=_candidate_ref_key(src, c),
+                            )
+                        elif c.ref in triaged.failed:
+                            err = triaged.failed[c.ref]
+                            triage_store.record_verdict(
+                                row(src, c, ref_id=rid, cost=triaged.failed_costs.get(c.ref, 0.0)),
+                                reason=err,
+                                model=triaged.failed_models.get(c.ref, ""),
+                                run_id=run_id,
+                                judged_updated=c.updated,
+                                key_override=_candidate_ref_key(src, c),
+                            )
+            elif reading is not None:
+                if err_map.get(src.name):
+                    reading.note_error(err_map[src.name])
+                reading.close()
             else:
                 triage_store.record_source_read(
                     src.name,
@@ -660,8 +756,9 @@ def write_board(srcs, read, triaged, errors_by_source: dict[str, str] | None = N
                     stamp,
                     ok=False,
                     detail=err_map.get(src.name, ""),
+                    source_id=src.source_id,
                 )
-        triage_store.drop_unconfigured_cursors([s.name for s in srcs])
+        triage_store.drop_unconfigured_cursors([s.source_id for s in srcs])
 
 
 def prune_records():
@@ -674,7 +771,7 @@ def prune_records():
 def preview_refresh(cfg, srcs, read, old, todo):
     preview(srcs, read, old, todo, [])
     print(f"at most {MAX_CALLS} uncertain tickets use the fallback agent")
-    by_name = {s.name: s for s in srcs}
+    by_name = _sources_by_key(srcs)
     ready = ", ".join(r["ref"] for r in approvable(srcs, list(old.values()))
                       if auto_limit(cfg, by_name[r["source"]])) or "none"
     print(f"automatic approval candidates within configured limits: {ready}; "
@@ -699,7 +796,7 @@ def refresh(cfg: config.Config, dry_run: bool) -> int:
     old = {r["ref"]: r for r in triage_store.triage_rows()}
     verdicts_by_ref = _prior_verdicts()
     sent = {a["ref"]: a["ts"] for a in triage_store.triage_approvals()}
-    meta = util.read_json(META_FILE, {})
+    meta = triage_store.board_meta()
     policy = intake.policy(cfg)
     prev_source_policies = dict(meta.get("source_policies") or {})
     retry = set(meta.get("waiting", [])) | set(meta.get("failed", {}))
@@ -714,17 +811,20 @@ def refresh(cfg: config.Config, dry_run: bool) -> int:
         )
         for s in srcs
     }
-    read, errors, errors_by_source = read_all(srcs)
+    readings = {s.source_id: source_store.reading(s.src_obj or s.source_id, dry_run=dry_run) for s in srcs}
+    read, errors, errors_by_source = read_all(srcs, readings=readings)
     todo = sorted(((src, c) for src in srcs for c in read.get(src.name, [])
                    if not sent_since_read(c, sent)
                    and (changed_by_source.get(src.name, False) or c.ref in retry
                         or due(c, verdicts_by_ref.get(c.ref) or old.get(c.ref)))),
                   key=lambda sc: moment(sc[1].updated), reverse=True)
     if dry_run:
+        for rdg in readings.values():
+            rdg.close()
         preview_refresh(cfg, srcs, read, old, todo)
         return 1 if errors else 0
     triaged = triage_due(cfg, todo)
-    write_board(srcs, read, triaged, errors_by_source)
+    write_board(srcs, read, triaged, errors_by_source, readings=readings)
     approved, held = approve_ready(cfg, srcs, excluded=set(triaged.failed) | set(triaged.waiting))
     prune_records()
     triaged.waiting += [r["ref"] for r in old.values()
@@ -745,7 +845,7 @@ def refresh(cfg: config.Config, dry_run: bool) -> int:
         problems.append(f"posting the board: {e}")
         posted = f"not posted: {e}"
     meta.update(posted=posted)
-    util.write_json(META_FILE, meta)
+    triage_store.set_board_meta(meta)
     print(f"{util.iso()} triage: {util.count(triaged.calls, 'model call')}, {triaged.screened} JEV attempts "
           f"({util.paid_note(triaged.spent, 3)}), "
           f"{len(triaged.failed)} failed, {len(triaged.waiting)} waiting, {len(approved)} approved; board {posted}")
@@ -756,7 +856,7 @@ def refresh(cfg: config.Config, dry_run: bool) -> int:
 
 
 def approvable(srcs: list[TriageSource], rows: list[dict]) -> list[dict]:
-    by_name = {s.name: s for s in srcs}
+    by_name = _sources_by_key(srcs)
     ready = [r for r in rows if r["source"] in by_name and standing(r) == READY
              and (not isinstance(by_name[r["source"]], JiraSource) or r["route"] and in_sprint(r))]
     return sorted(ready, key=lambda r: moment(r["updated"]), reverse=True)
@@ -773,7 +873,7 @@ def approve_ready(cfg: config.Config, srcs: list[TriageSource], *,
     approved: list[str] = []
     held: dict[str, str] = {}
     counts: dict[str, int] = {}
-    by_name = {s.name: s for s in srcs}
+    by_name = _sources_by_key(srcs)
     for r in approvable(srcs, triage_store.triage_rows()):
         if r["ref"] in excluded:
             continue
@@ -979,7 +1079,7 @@ def screen_send(cfg, row, repo, sent_row, now):
 
 
 def send_source(cfg, row):
-    src = next((s for s in sources(cfg) if s.name == row["source"]), None)
+    src = next((s for s in sources(cfg) if row["source"] in (s.name, s.source_id)), None)
     if not src:
         raise NotSendable(f"{row['source']} is no longer a triage source, so the next refresh drops {row['ref']}.")
     return src
@@ -1259,7 +1359,7 @@ def auto_note(cfg: config.Config) -> str:
 
 
 def board(connect=foundation.db) -> str:
-    meta = util.read_json(META_FILE, {})
+    meta = triage_store.board_meta(connect=connect)
     v = view(connect=connect)
     rows = v["rows"]
     if not meta.get("refreshed") and not rows:

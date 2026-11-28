@@ -380,15 +380,30 @@ class GitHubTracker:
                                   created=i.get("createdAt", ""), labels=ticket.labels.copy()))
         return sorted(out, key=lambda t: t.created)
 
-    def reply_since(self, tid: str, since: str) -> str:
+    def reply_since(self, tid: str, since: str) -> list[dict]:
         full = gh.issue(self.repo.github, int(tid))
         labels = {label["name"] for label in full.get("labels", [])}
         if ZTE_LABEL in labels:
-            return ""
-        return reply_text([(datetime.fromisoformat(c["createdAt"]), c.get("body") or "")
-                           for c in full.get("comments", [])
-                           if self.by_publisher(c, SPEC_LABEL in labels) and c.get("createdAt")], since,
-                          strict=SPEC_LABEL in labels)
+            return []
+        issue_url = str(full.get("url") or "")
+        strict = SPEC_LABEL in labels
+        entries: list[dict] = []
+        for idx, c in enumerate(full.get("comments", [])):
+            if not (self.by_publisher(c, strict) and c.get("createdAt")):
+                continue
+            body = c.get("body") or ""
+            when = datetime.fromisoformat(c["createdAt"])
+            cid = str(c.get("id") or c.get("databaseId") or f"{c['createdAt']}-{idx}")
+            author = str((c.get("author") or {}).get("login") or self.owner)
+            entries.append({
+                "id": cid,
+                "url": str(c.get("url") or issue_url),
+                "time": util.iso(when),
+                "_when": when,
+                "body": body,
+                "author": author,
+            })
+        return filter_reply_comments(entries, since, strict=strict)
 
     def save_images(self, t: Ticket, dest: Path, *, fetcher=None, keyframe_extractor=None) -> SavedImages:
         refs = _collect_url_media_refs(t, origin="github")
@@ -668,10 +683,25 @@ class JiraTracker:
                 out.append(search_ticket(self.client, i))
         return out
 
-    def reply_since(self, tid: str, since: str, *, strict: bool = False) -> str:
+    def reply_since(self, tid: str, since: str, *, strict: bool = False) -> list[dict]:
         me = self.client.me().get("accountId", "")
-        return reply_text([(jira.parse_time(c["created"]), c.get("body") or "") for c in self.client.comments(tid)
-                           if _authored_by(c, me) and c.get("created")], since, strict=strict)
+        browse = self.client.browse_url(tid)
+        entries: list[dict] = []
+        for idx, c in enumerate(self.client.comments(tid)):
+            if not (_authored_by(c, me) and c.get("created")):
+                continue
+            when = jira.parse_time(c["created"])
+            cid = str(c.get("id") or f"{c['created']}-{idx}")
+            author = str((c.get("author") or {}).get("displayName") or me)
+            entries.append({
+                "id": cid,
+                "url": str(c.get("self") or browse),
+                "time": util.iso(when),
+                "_when": when,
+                "body": c.get("body") or "",
+                "author": author,
+            })
+        return filter_reply_comments(entries, since, strict=strict)
 
     def get(self, tid: str, *, include_environment: bool = True, saved_comments: str | None = None) -> Ticket:
         issue = self.client.issue(tid, JIRA_FIELDS)
@@ -1006,9 +1036,22 @@ class LocalTracker:
     def replied(self) -> list[Ticket]:
         return [task_ticket(row) for row in tasks_store.tasks_replied(self.repo.name)]
 
-    def reply_since(self, tid: str, since: str) -> str:
-        return reply_text([(util.parse_iso(c["ts"]), c["body"] or "") for c in tasks_store.task_comments(tid)
-                           if principals.is_person(c["author"]) and c["ts"]], since)
+    def reply_since(self, tid: str, since: str) -> list[dict]:
+        entries: list[dict] = []
+        for idx, c in enumerate(tasks_store.task_comments(tid)):
+            if not (principals.is_person(c["author"]) and c["ts"]):
+                continue
+            when = util.parse_iso(c["ts"])
+            cid = str(c.get("id") or f"{c['ts']}-{idx}")
+            entries.append({
+                "id": cid,
+                "url": "",
+                "time": util.iso(when),
+                "_when": when,
+                "body": c["body"] or "",
+                "author": str(c.get("author") or ""),
+            })
+        return filter_reply_comments(entries, since)
 
     def save_images(self, t: Ticket, dest: Path, *, fetcher=None, keyframe_extractor=None) -> SavedImages:
         refs = _collect_url_media_refs(t, origin="local")
@@ -1400,7 +1443,41 @@ def from_arete(body: str) -> bool:
 DELIVERY_DIRECTION = re.compile(r"Assign release observation [0-9a-f]{24} to delivery")
 
 
-def reply_text(comments: list[tuple[datetime, str]], since: str, *, strict: bool = False) -> str:
+def filter_reply_comments(entries: list[dict], since: str, *, strict: bool = False) -> list[dict]:
+    cutoff = util.parse_iso(since)
+    out: list[dict] = []
+    for entry in sorted(entries, key=lambda c: c["_when"]):
+        when = entry["_when"]
+        body = str(entry.get("body") or "")
+        if not ((when > cutoff if strict else when >= cutoff) and body.strip()):
+            continue
+        if from_arete(body) or DELIVERY_DIRECTION.fullmatch(body.strip()):
+            continue
+        out.append({k: v for k, v in entry.items() if k != "_when"})
+    return out
+
+
+def reply_text(comments: list, since: str = "", *, strict: bool = False) -> str:
+    if not comments:
+        return ""
+    if isinstance(comments[0], dict):
+        if since:
+            cutoff = util.parse_iso(since)
+            filtered = []
+            for c in sorted(comments, key=lambda x: util.parse_iso(str(x.get("time") or ""))):
+                when = util.parse_iso(str(c.get("time") or ""))
+                body = str(c.get("body") or "")
+                if ((when > cutoff if strict else when >= cutoff) and body.strip()
+                        and not from_arete(body) and not DELIVERY_DIRECTION.fullmatch(body.strip())):
+                    filtered.append(body.strip())
+            return "\n\n".join(filtered)
+        return "\n\n".join(
+            body.strip()
+            for c in comments
+            if (body := str(c.get("body") or "")).strip()
+            and not from_arete(body)
+            and not DELIVERY_DIRECTION.fullmatch(body.strip())
+        )
     cutoff = util.parse_iso(since)
     return "\n\n".join(body.strip() for when, body in sorted(comments, key=lambda c: c[0])
                        if (when > cutoff if strict else when >= cutoff) and body.strip()

@@ -10,8 +10,9 @@ sessions: agents that run in their own sandbox, do one task, and end with a repo
 ## Where things are
 
 - Arete's code is at $code. Your working directory is $workdir, and `git log` and `git show` read its history.
-- $context holds what the dashboard shows at this moment: live runs, skipped tickets, tickets waiting on review
-  comments, the last 25 runs, checks, alerts, triage, 30 days of trends, and settings. Read it first.
+- $context holds what the dashboard shows at this moment: live runs, separate dependency-wait and attention views for
+  skipped tickets, tickets waiting on review comments, the last 25 runs, checks (including loop marks on the Health
+  page and `heartbeat.json`), alerts, triage, 30 days of trends, and settings. Read it first.
 - `arete status`, `arete events`, `arete record RUN_ID` and `arete lines RUN_ID` provide run history.
   `gh issue list --repo $github` and `gh issue view`
   read arete's issues.

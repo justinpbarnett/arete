@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import socket
 from collections import Counter, defaultdict
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from string import Template
 
@@ -18,6 +20,7 @@ from . import (
     drafts,
     evals,
     gh,
+    intake_files,
     jev,
     paths,
     prompt_loader,
@@ -25,7 +28,6 @@ from . import (
     record,
     runlimits,
     runner,
-    tool_events,
     util,
     vault,
     workspace,
@@ -33,19 +35,18 @@ from . import (
 from .agent import EDIT_TOOLS, READ_TOOLS
 from .heartbeat import mark_loop
 from .store import db
-from .store import insights as insights_store
+from .store import inbox as inbox_store
+from .store import intake as intake_store
 from .store import runs as run_store
-from .store import runs as runs_store
 from .util import git
 
 MAX_PROPOSALS = 8
 MAX_CATCHUP = timedelta(days=7)
 REVIEW_LOOKBACK = timedelta(days=30)
-SETTLE_LAG = timedelta(minutes=2)
 WINDOW_TRIGGER = "mine-window"
 HOURS_TRIGGER = "mine-hours"
 MIN_CONFIDENCE = 0.6
-HEADLESS_ENTRYPOINT = "sdk-cli"
+HEADLESS_ENTRYPOINT = intake_files.HEADLESS_ENTRYPOINT
 LEARNABLE = ("In this digest of a person working with a coding agent, does the person correct the agent, interrupt it, "
              "reject a tool call, repeat an instruction they gave before, or state a lasting preference or fact about "
              "themselves, or does the agent hit the same failure more than once?")
@@ -70,18 +71,14 @@ ARETE_PROMPT_GLOB = f"{evals.ARETE_PROMPTS}/*.md"
 HAND_EDIT_WHY = "Claude Code denies agent writes under .claude/"
 HUMAN_EDITED_PROMPTS = ["grade", "eval_mine", "mine", "apply"]
 
-SKIP_PREFIXES = (
-    "<command-name>", "<command-message>", "<local-command-stdout>", "<local-command-stderr>",
-    "<system-reminder>", "Caveat:", "<bash-input>", "<bash-stdout>", "<bash-stderr>", "<task-notification>",
-    "This session is being continued", "<user-prompt-submit-hook>",
-)
-APPROVALS = re.compile(
-    r"^(y|yes|yep|yeah|ok|okay|k|sure|go|go ahead|do it|continue|proceed|lgtm|looks good|great|perfect|thanks|"
-    r"thank you|ty|nice|cool|sounds good|good|done|next|keep going|yes please|please do|ship it)[.! ]*$",
-    re.IGNORECASE,
-)
-USER_REJECT = "doesn't want to proceed with this tool use"
-CLASSIFIER = "auto mode classifier"
+SKIP_PREFIXES = intake_files.SKIP_PREFIXES
+APPROVALS = intake_files.APPROVALS
+USER_REJECT = intake_files.USER_REJECT
+CLASSIFIER = intake_files.CLASSIFIER
+
+
+class _OffsetConflict(RuntimeError):
+    """Raised inside the miner commit tx when another mine moved consumer_offsets."""
 
 PROPOSAL_SCHEMA = {
     "type": "object",
@@ -108,119 +105,48 @@ PROPOSAL_SCHEMA = {
 }
 
 
-def _text_blocks(content) -> list[str]:
-    if isinstance(content, str):
-        return [content]
-    out = []
-    for b in content or []:
-        if isinstance(b, dict) and b.get("type") == "text":
-            out.append(b.get("text", ""))
-    return out
-
-
 def _short(s: str, n: int) -> str:
-    s = re.sub(r"\s+", " ", s or "").strip()
-    return s if len(s) <= n else s[: n - 3] + "..."
+    return intake_files._short(s, n)
 
 
 def _tool_summary(block: dict) -> str:
-    inp = block.get("input") or {}
-    detail = inp.get("command") or inp.get("file_path") or inp.get("skill") or inp.get("pattern") or inp.get("description") or ""
-    return f"{block.get('name')}({_short(str(detail), 120)})"
+    return intake_files._tool_summary(block)
 
 
-def session_digest(path: Path, since_ts: float, until_ts: float) -> dict | None:
-    items, cwd, sid, entry = [], "", path.stem, None
-    last_agent, tools_by_id, recent_tools = "", {}, []
-    n_human, strikes, replies = 0, 0, 0
-    for line in path.read_text(errors="replace").split("\n"):
+def collect(items: list[dict]) -> list[dict]:
+    """Regroup transcript intake items by session into miner session digests."""
+    by_session: dict[str, dict] = {}
+    for item in items:
+        text = intake_store.raw_text(item)
         try:
-            d = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if d.get("entrypoint"):
-            entry = entry or d["entrypoint"]
-        if d.get("isSidechain"):
-            continue
-        cwd = d.get("cwd") or cwd
-        ts = d.get("timestamp", "")
-        try:
-            t = util.parse_iso(ts).timestamp() if ts else 0
+            payload = json.loads(text) if text else {}
         except ValueError:
-            t = 0
-        if t >= until_ts:
             continue
-        typ = d.get("type")
-        msg = d.get("message") or {}
-        if typ == "assistant":
-            for b in msg.get("content") or []:
-                if not isinstance(b, dict):
-                    continue
-                if b.get("type") == "text" and b.get("text", "").strip():
-                    last_agent = b["text"]
-                elif b.get("type") == "tool_use":
-                    tools_by_id[b.get("id")] = b
-                    recent_tools = (recent_tools + [_tool_summary(b)])[-3:]
+        if not isinstance(payload, dict):
             continue
-        if typ != "user" or d.get("isMeta") or d.get("isCompactSummary"):
+        session = str(payload.get("session") or "")
+        line_text = str(payload.get("text") or "")
+        if not session or not line_text:
             continue
-        content = msg.get("content")
-        hhmm = ts[11:16]
-        if isinstance(content, list):
-            for b in content:
-                if not (isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error")):
-                    continue
-                txt = b.get("content")
-                txt = txt if isinstance(txt, str) else json.dumps(txt)
-                if t < since_ts:
-                    continue
-                tool = _tool_summary(tools_by_id.get(b.get("tool_use_id"), {}))
-                if USER_REJECT in txt:
-                    reason = txt.split("the user said:", 1)[1] if "the user said:" in txt else ""
-                    items.append(f"[{hhmm}] REJECTED by human: {tool}" + (f" reason: {_short(reason, 400)}" if reason else ""))
-                    strikes += 1
-                elif CLASSIFIER in txt:
-                    items.append(f"[{hhmm}] DENIED by permission classifier: {tool}")
-        for text in _text_blocks(content):
-            text = text.strip()
-            if not text or text.startswith(SKIP_PREFIXES):
-                continue
-            in_window = t >= since_ts
-            if text.startswith("[Request interrupted"):
-                if in_window:
-                    items.append(f"[{hhmm}] INTERRUPTED the agent during: {', '.join(recent_tools) or 'a reply'}")
-                    strikes += 1
-                continue
-            if APPROVALS.match(text):
-                continue
-            n_human += 1
-            if in_window and n_human == 1:
-                items.append(f"[{hhmm}] HUMAN (task): {_short(text, 500)}")
-            elif in_window:
-                ctx = f"  agent before: {_short(last_agent, 300)}" if last_agent else ""
-                tools = f"  agent tools: {', '.join(recent_tools)}" if recent_tools else ""
-                items.append(f"[{hhmm}] HUMAN: {_short(text, 600)}" + (f"\n{ctx}" if ctx else "") + (f"\n{tools}" if tools else ""))
-                replies += 1
-            recent_tools = []
-    if entry == HEADLESS_ENTRYPOINT or not items:
-        return None
-    if cwd and any(str(d) in cwd for d in (paths.STATE_DIR, paths.WORKTREES_DIR)):
-        return None
-    return {"session": sid[:8], "cwd": cwd, "items": items, "signal": strikes * 3 + replies}
-
-
-def collect(since: datetime, until: datetime) -> list[dict]:
-    since_ts, until_ts = since.timestamp(), until.timestamp()
-    out = []
-    for f in paths.CLAUDE_PROJECTS_DIR.glob("*/*.jsonl"):
-        try:
-            if f.stat().st_mtime < since_ts:
-                continue
-        except OSError:
-            continue
-        d = session_digest(f, since_ts, until_ts)
-        if d:
-            out.append(d)
+        cwd = str(payload.get("cwd") or "")
+        strike = int(payload.get("strike") or 0)
+        reply = int(payload.get("reply") or 0)
+        bucket = by_session.setdefault(session, {"session": session, "cwd": cwd, "items": [], "strikes": 0, "replies": 0})
+        if cwd:
+            bucket["cwd"] = cwd
+        bucket["items"].append(line_text)
+        bucket["strikes"] += strike
+        bucket["replies"] += reply
+    out = [
+        {
+            "session": b["session"],
+            "cwd": b["cwd"],
+            "items": b["items"],
+            "signal": b["strikes"] * 3 + b["replies"],
+        }
+        for b in by_session.values()
+        if b["items"]
+    ]
     return sorted(out, key=lambda d: -d["signal"])
 
 
@@ -335,9 +261,20 @@ def run_digest(run: dict) -> dict:
             "status": run["status"], "minutes": max(0, run["seconds"] / 60 - run["wait_minutes"])}
 
 
-def collect_runs(since: str, until: str = "9999") -> tuple[list[dict], int]:
+def collect_runs(
+    since: str = "",
+    until: str = "9999",
+    *,
+    through_event: int | None = None,
+    hi_event: int | None = None,
+) -> tuple[list[dict], int]:
     flagged, clean_runs = [], 0
-    for row in record.runs_since(since, until):
+    rows = (
+        run_store.ended_runs_in_event_range(through_event, hi_event)
+        if through_event is not None and hi_event is not None
+        else record.runs_since(since, until)
+    )
+    for row in rows:
         if row["kind"] in UNRECORDED_KINDS:
             continue
         run = record.read_run(row["id"])
@@ -381,8 +318,19 @@ def render_digest(cfg: config.Config, sessions: list[dict], limit: int) -> tuple
         for s in sessions for repo in [cfg.repo_for_path(s["cwd"]) if s["cwd"] else None]), limit)
 
 
-def render_events(cfg: config.Config, since: datetime, until: datetime) -> str:
-    evs = [e for e in tool_events.read_events(since_ts=since.timestamp(), until_ts=until.timestamp()) if not e.get("agent")]
+def render_events(cfg: config.Config, items: list[dict]) -> str:
+    evs: list[dict] = []
+    for item in items:
+        if isinstance(item, dict) and "raw" in item and "source" in item:
+            text = intake_store.raw_text(item)
+            try:
+                parsed = json.loads(text) if text else None
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and not parsed.get("agent"):
+                evs.append(parsed)
+        elif isinstance(item, dict) and not item.get("agent"):
+            evs.append(item)
     if not evs:
         return "## Tool failure stats\n\n(no hook events recorded in this window)"
     by = Counter()
@@ -1032,9 +980,38 @@ def catch_up(repo: config.Repo, base: str) -> str:
     return f"pushed to {repo.name}/{base} and {repo.path} is up to date"
 
 
-def apply_repo(cfg: config.Config, run_id: str, repo: config.Repo, props: list[dict],
-               branch: str) -> tuple[str, list[dict], str]:
-    base = gh.default_branch(repo.github)
+@dataclass(frozen=True)
+class PreparedRepoPR:
+    repo: config.Repo
+    base: str
+    branch: str
+    head: str
+    lease: str
+    title: str
+    body: str
+    labels: tuple[str, ...]
+    landed: list[dict]
+    existing_url: str = ""
+
+
+def _repo_base_branch(repo: config.Repo) -> str:
+    if repo.target_branch:
+        return repo.target_branch
+    with suppress(Exception):
+        layer = config.load_layer(repo.layer_dir)
+        if layer.base_branch:
+            return layer.base_branch
+    return gh.default_branch(repo.github)
+
+
+def prepare_repo_change(
+    cfg: config.Config,
+    run_id: str,
+    repo: config.Repo,
+    props: list[dict],
+    branch: str,
+) -> PreparedRepoPR | None:
+    base = _repo_base_branch(repo)
     resume = bool(gh.open_pr_url(repo.github, branch))
     wt = workspace.make_worktree(repo, base, branch, "miner", resume=resume, owner=run_id)
     try:
@@ -1044,13 +1021,13 @@ def apply_repo(cfg: config.Config, run_id: str, repo: config.Repo, props: list[d
         staged = diffguard.stage(wt, deny=diffguard.ALWAYS_DENY)
         landed = [p for p in props if p["file"] in staged.counts]
         if not landed:
-            return "", [], ""
+            return None
         fork = git(["merge-base", f"origin/{base}", "HEAD"], wt).strip() if resume else "HEAD"
         diff = diffguard.between(wt, "--cached", fork, deny=diffguard.ALWAYS_DENY, moves=True) if resume else staged
         refusal = harness_diff_refusal(cfg, repo, diff) or prompt_refusal(cfg, repo, wt, fork)
         if refusal:
             print(f"{repo.name}: refused, {refusal}")
-            return "", [], ""
+            return None
         fixes = util.count(len(landed), "mined fix", "mined fixes")
         util.git_as_owner(["commit", "-q", "-m", f"docs(harness): apply {fixes}\n\nArete-Run: {run_id}"], wt)
         head = git(["rev-parse", "HEAD"], wt).strip()
@@ -1058,50 +1035,152 @@ def apply_repo(cfg: config.Config, run_id: str, repo: config.Repo, props: list[d
         if not lease:
             with util.repo_lock(repo.path):
                 git(["update-ref", "-d", f"refs/remotes/origin/{branch}"], repo.path, check=False)
-        from . import outbox
-
-        outbox.publish_push(
-            repo_name=repo.name,
-            base=base,
-            branch=branch,
-            head=head,
-            lease=lease,
-            use_lease=True,
-            mode="branch",
-            run_id=run_id,
-            drafted_by=f"run:{run_id}" if run_id else "miner",
-            timeout=300,
-        )
         body = ["Fixes mined from recent sessions and recorded runs where an agent needed correcting.", ""]
         keep_evidence = not (repo.public or repo.name == cfg.arete_repo)
         for i, p in enumerate(landed, 1):
             ev = ", ".join(p.get("evidence", [])[:4])
             body.append(f"{i}. `{p['file']}`: {p['why']}" + (f" (evidence {ev})" if keep_evidence else ""))
-        body += ["", f"Run `{run_id}`. {res.text.strip()[:1500]}", "",
-                 "The miner uses CI and evals to decide eligible Arete prompt changes and global skill changes. "
-                 "Other changes go to human review.",
-                 "Closed PRs teach the miner what to avoid proposing again."]
+        body += [
+            "",
+            f"Run `{run_id}`. {res.text.strip()[:1500]}",
+            "",
+            "The miner uses CI and evals to decide eligible Arete prompt changes and global skill changes. "
+            "Other changes go to human review.",
+            "Closed PRs teach the miner what to avoid proposing again.",
+        ]
         existing = gh.prs(repo.github, label=MINER_LABEL, state="open")
-        if any(p.get("headRefName") == branch for p in existing):
-            return next(p["url"] for p in existing if p.get("headRefName") == branch), landed, head
-        created = outbox.publish_pr(
-            action="create",
-            repo=repo.github,
-            name=repo.name,
+        existing_url = next((p["url"] for p in existing if p.get("headRefName") == branch), "")
+        return PreparedRepoPR(
+            repo=repo,
             base=base,
             branch=branch,
             head=head,
             lease=lease,
             title=f"docs(harness): {fixes} {util.now():%Y-%m-%d}",
             body="\n".join(body),
-            labels=[MINER_LABEL],
-            run_id=run_id,
-            drafted_by=f"run:{run_id}" if run_id else "miner",
-            retry_unknown=True,
+            labels=(MINER_LABEL,),
+            landed=landed,
+            existing_url=existing_url,
         )
-        return str(created.get("sent_url") or ""), landed, head
     finally:
         workspace.remove_worktree(repo, wt, owner=run_id)
+
+
+def _draft_prepared_outbox(c, run_id: str, prepared: PreparedRepoPR) -> tuple[int, int | None]:
+    from . import outbox
+
+    repo = prepared.repo
+    drafted_by = f"run:{run_id}" if run_id else "miner"
+    push_payload: dict[str, object] = {
+        "mode": "branch",
+        "repo": repo.name,
+        "base": prepared.base,
+        "branch": prepared.branch,
+        "start": "",
+        "head": prepared.head,
+        "lease": prepared.lease,
+        "use_lease": True,
+        "force": False,
+        "timeout": 300,
+        "require_check": False,
+    }
+    push_obj = f"git:{repo.name}"
+    push_slot = (
+        outbox.agent_slot(run_id, "", "push", push_obj, f"push:{prepared.branch}:{prepared.head[:12]}:{secrets.token_hex(4)}")
+        if run_id
+        else f"push:{repo.name}:{prepared.branch}:{prepared.head[:12]}:{secrets.token_hex(4)}"
+    )
+    push_id = outbox.draft(
+        c,
+        target="git",
+        kind="push",
+        object=push_obj,
+        body=json.dumps(push_payload),
+        drafted_by=drafted_by,
+        slot=push_slot,
+        run_id=run_id or None,
+        summary=f"push {repo.name} {prepared.head[:10]} -> {prepared.branch}",
+    )
+    pr_id: int | None = None
+    if not prepared.existing_url:
+        pr_payload: dict[str, object] = {
+            "action": "create",
+            "repo": repo.github,
+            "name": repo.name,
+            "base": prepared.base,
+            "branch": prepared.branch,
+            "head": prepared.head,
+            "lease": prepared.lease,
+            "title": prepared.title,
+            "body": prepared.body,
+            "link": "",
+            "labels": list(prepared.labels),
+            "draft": False,
+        }
+        pr_obj = f"github:{repo.github}"
+        pr_slot = (
+            outbox.agent_slot(run_id, "", "pr", pr_obj, f"pr:create:{prepared.branch}:{prepared.head[:12]}:{secrets.token_hex(4)}")
+            if run_id
+            else f"pr:create:{repo.github}:{prepared.branch}:{secrets.token_hex(4)}"
+        )
+        pr_id = outbox.draft(
+            c,
+            target="github",
+            kind="pr",
+            object=pr_obj,
+            body=json.dumps(pr_payload),
+            drafted_by=drafted_by,
+            slot=pr_slot,
+            run_id=run_id or None,
+            summary=f"pr create on {repo.github}",
+        )
+    return push_id, pr_id
+
+
+def apply_repo(cfg: config.Config, run_id: str, repo: config.Repo, props: list[dict],
+               branch: str) -> tuple[str, list[dict], str]:
+    prepared = prepare_repo_change(cfg, run_id, repo, props, branch)
+    if prepared is None:
+        return "", [], ""
+    from . import outbox
+
+    outbox.publish_push(
+        repo_name=repo.name,
+        base=prepared.base,
+        branch=prepared.branch,
+        head=prepared.head,
+        lease=prepared.lease,
+        use_lease=True,
+        mode="branch",
+        run_id=run_id,
+        drafted_by=f"run:{run_id}" if run_id else "miner",
+        timeout=300,
+    )
+    if prepared.existing_url:
+        return prepared.existing_url, prepared.landed, prepared.head
+    created = outbox.publish_pr(
+        action="create",
+        repo=repo.github,
+        name=repo.name,
+        base=prepared.base,
+        branch=prepared.branch,
+        head=prepared.head,
+        lease=prepared.lease,
+        title=prepared.title,
+        body=prepared.body,
+        labels=list(prepared.labels),
+        run_id=run_id,
+        drafted_by=f"run:{run_id}" if run_id else "miner",
+        retry_unknown=True,
+    )
+    return str(created.get("sent_url") or ""), prepared.landed, prepared.head
+
+
+def _settle_failed_safe(run_id: str, summary: str) -> None:
+    try:
+        record.settle(run_id, "failed", summary=summary)
+    except Exception:
+        run_store.settle(run_id, {"status": "failed", "finished": util.iso(), "summary": summary})
 
 
 def run(hours: float | None = None, dry_run: bool = False, apply: bool = True) -> int:
@@ -1111,47 +1190,28 @@ def run(hours: float | None = None, dry_run: bool = False, apply: bool = True) -
         if not got:
             print("miner already running")
             return 0
-        from contextlib import nullcontext
         from . import configrepo, pins
 
-        since, until, checkpointed, lost = window(cfg, hours, util.now())
+        if not dry_run:
+            intake_files.ingest_local(actor="serve")
         pin_res = None if dry_run else pins.resolve("miner", cfg=cfg if not configrepo.is_repo() else None)
         if pin_res is not None:
             cfg = pin_res.cfg
         run_id = (record.new_id("min") if dry_run else
                   record.start("miner", lock=run_store.run_lock("miner"),
-                               trigger=WINDOW_TRIGGER if checkpointed else HOURS_TRIGGER, resolution=pin_res))
+                               trigger=HOURS_TRIGGER if hours is not None else WINDOW_TRIGGER, resolution=pin_res))
         try:
             with (pins.use(pin_res) if pin_res is not None else nullcontext()):
-                code = _run(cfg, run_id, since, until, checkpointed and not dry_run, lost, dry_run, apply)
+                code = _run(cfg, run_id, hours=hours, dry_run=dry_run, apply=apply)
             if not dry_run:
                 mark_loop("mine", code == 0)
             return code
         except Exception as e:
             print(f"miner crashed: {type(e).__name__}: {e}")
-            record.settle(run_id, "failed", summary=str(e)[:300])
             if not dry_run:
+                _settle_failed_safe(run_id, str(e)[:300])
                 mark_loop("mine", False, f"{type(e).__name__}: {e}")
             return 1
-
-
-def window(cfg: config.Config, hours: float | None, now: datetime) -> tuple[datetime, datetime, bool, str]:
-    now = now.replace(microsecond=0)
-    if hours:
-        until = now + timedelta(seconds=1)
-        return until - timedelta(hours=hours), until, False, ""
-    until = now - SETTLE_LAG
-    if marked := runs_store.mined_until():
-        since = util.parse_iso(marked)
-    elif legacy := [r for r in run_store.runs(kind="miner", statuses=("pr", "noop"), limit=50)
-                    if r["trigger"] not in (WINDOW_TRIGGER, HOURS_TRIGGER)]:
-        since = util.parse_iso(legacy[0]["started"])
-    else:
-        since = until - timedelta(hours=cfg.miner_lookback_hours)
-    if since >= until - MAX_CATCHUP:
-        return since, until, True, ""
-    lost = f"window capped at 7 days: skipped {util.iso(since)} to {util.iso(until - MAX_CATCHUP)}"
-    return until - MAX_CATCHUP, until, True, lost
 
 
 def proposal_status(cfg, p, flagged) -> tuple[str, str]:
@@ -1165,23 +1225,29 @@ def proposal_status(cfg, p, flagged) -> tuple[str, str]:
     return "pending", ""
 
 
-def record_check_proposal(cfg: config.Config, run_id: str, p: dict, recent: dict[str, check_proposals.ReviewComment],
-                          earlier: dict[str, check_proposals.ReviewComment], flagged: list[dict], dry_run: bool) -> None:
+def _prepare_check_proposal(
+    cfg: config.Config,
+    p: dict,
+    recent: dict[str, check_proposals.ReviewComment],
+    earlier: dict[str, check_proposals.ReviewComment],
+    flagged: list[dict],
+    dry_run: bool,
+) -> tuple[dict, str, str, list[int]] | None:
     if p.get("layer") != "repo" or p.get("repo") == cfg.global_repo:
         print("  [skip: enforcement proposals must target the affected repository]")
-        return
+        return None
     try:
         repo = cfg.repo(p.get("repo", ""))
     except KeyError as error:
         print(f"  [skip: {error}]")
-        return
+        return None
     confidence = p.get("confidence")
     if not repo.mine or not repo.path.is_dir():
         print(f"  [skip: mining disabled or checkout missing for {repo.name}]")
-        return
+        return None
     if type(confidence) not in (int, float) or not MIN_CONFIDENCE <= confidence <= 1:
         print("  [skip: invalid or low confidence]")
-        return
+        return None
     github, refusal = check_proposals.validate(p, repo, recent, earlier)
     if not refusal:
         rule = p["enforcement"]
@@ -1194,11 +1260,11 @@ def record_check_proposal(cfg: config.Config, run_id: str, p: dict, recent: dict
         refusal, diagnostic = check_proposals.verify(p)
     if refusal:
         print(f"  [skip: {refusal}]")
-        return
+        return None
     behavior = check_proposals.prevented_behavior(p)
     print(f"  [repo] {repo.name} {_short(behavior, 140)} [manual review]")
     if dry_run:
-        return
+        return None
     family = check_proposals.family_name(p, github)
     legacy_family = check_proposals.family_name(p, None)
     report = check_proposals.review_text(p, diagnostic).encode()
@@ -1212,24 +1278,166 @@ def record_check_proposal(cfg: config.Config, run_id: str, p: dict, recent: dict
     change = f"Review {relative} in the repo layer. {behavior}"
     legacy_ids = [row["id"] for row in legacy if row["status"] == "valid"
                   and check_proposals.evidence_matches_github(row["evidence"], github)]
-    drafts.record_check_proposal(run_id, dict(p, file=str(relative), change=change),
-                                 str(family), check_proposals.revision_glob(family), legacy_ids)
     print(f"  {paths.short_path(path)}")
+    return dict(p, file=str(relative), change=change), str(family), check_proposals.revision_glob(family), legacy_ids
 
 
-def _run(cfg: config.Config, run_id: str, since: datetime, until: datetime, checkpointed: bool, lost: str,
-         dry_run: bool, apply: bool) -> int:
+def record_check_proposal(cfg: config.Config, run_id: str, p: dict, recent: dict[str, check_proposals.ReviewComment],
+                          earlier: dict[str, check_proposals.ReviewComment], flagged: list[dict], dry_run: bool) -> None:
+    prepared = _prepare_check_proposal(cfg, p, recent, earlier, flagged, dry_run)
+    if prepared is None:
+        return
+    proposal, family, rev_glob, legacy_ids = prepared
+    drafts.record_check_proposal(run_id, proposal, family, rev_glob, legacy_ids)
+
+
+def _raise_skipped_inbox(c, run_id: str, skipped_range: tuple[int, int, int]) -> None:
+    min_id, max_id, count = skipped_range
+    if not inbox_store.available(c):
+        return
+    inbox_store.raise_item(
+        c,
+        kind="alert",
+        subject=f"miner:skipped:{run_id}",
+        priority=3,
+        title=f"Miner skipped {count} items older than 7 days (IN-{min_id} to IN-{max_id})",
+        detail={
+            "run_id": run_id,
+            "first_item": f"IN-{min_id}",
+            "last_item": f"IN-{max_id}",
+            "count": count,
+        },
+        verbs=["continue"],
+        run_id=run_id,
+    )
+
+
+def _deliver_prepared_outbox(
+    cfg: config.Config,
+    run_id: str,
+    delivered: list[tuple[PreparedRepoPR, int, int | None, list[int]]],
+    failures: list[str],
+) -> list[str]:
+    from . import outbox
+
+    opened: list[str] = []
+    for prepared, push_id, pr_id, draft_ids in delivered:
+        repo = prepared.repo
+        url = prepared.existing_url
+        try:
+            push_res = outbox.deliver_now(push_id, retry_unknown=False)
+            if push_res["state"] != "sent":
+                if push_res["state"] == "failed":
+                    failures.append(f"{repo.name}: push failed: {util.first_line(str(push_res.get('error') or ''), 200)}")
+                continue
+            if pr_id is not None:
+                pr_res = outbox.deliver_now(pr_id, retry_unknown=True)
+                if pr_res["state"] != "sent":
+                    if pr_res["state"] == "failed":
+                        failures.append(f"{repo.name}: PR create failed: {util.first_line(str(pr_res.get('error') or ''), 200)}")
+                    continue
+                url = str(pr_res.get("sent_url") or "")
+        except Exception as e:
+            failures.append(f"{repo.name}: publish failed: {type(e).__name__}: {util.first_line(str(e), 200)}")
+            print(failures[-1])
+            continue
+        if url:
+            for did in draft_ids:
+                if isinstance(did, int) and did > 0:
+                    drafts.set_pr_url(did, url)
+            opened.append(url)
+            print(f"{repo.name}: {url}")
+            settle_pr(cfg, run_id, repo, url, failures, published_head=prepared.head)
+    if opened:
+        with suppress(Exception):
+            record.note(run_id, pr_url=" ".join(opened))
+    return opened
+
+
+def _run(cfg: config.Config, run_id: str, *, hours: float | None = None, dry_run: bool = False,
+         apply: bool = True) -> int:
+    now = util.now()
+    with db.reader() as c:
+        hi_item = int(c.execute("SELECT COALESCE(MAX(id), 0) FROM intake_items").fetchone()[0])
+        hi_event = int(c.execute("SELECT COALESCE(MAX(seq), 0) FROM events_log").fetchone()[0])
+        offset_row = intake_store.consumer_offset(connect=lambda: nullcontext(c))
+        cutover = intake_store.miner_cutover(connect=lambda: nullcontext(c)) or util.iso(
+            now - timedelta(hours=cfg.miner_lookback_hours)
+        )
+        if hours is not None:
+            since_iso = util.iso(now - timedelta(hours=hours))
+            raw_items = intake_store.miner_items_since(c, since=since_iso)
+            should_advance = False
+            expected_version: int | None = None
+            lo_event: int | None = None
+            prompt_hours = round(float(hours), 1)
+        elif offset_row is None:
+            since_iso = cutover
+            raw_items = intake_store.miner_items_since(c, since=cutover, hi_item=hi_item)
+            should_advance = not dry_run
+            expected_version = None
+            lo_event = None
+            try:
+                prompt_hours = max(0.1, round((now - util.parse_iso(cutover)).total_seconds() / 3600, 1))
+            except ValueError:
+                prompt_hours = float(cfg.miner_lookback_hours)
+        else:
+            lo_item = int(offset_row["through_item"])
+            lo_event = int(offset_row["through_event"])
+            expected_version = int(offset_row["version"])
+            since_iso = str(offset_row["updated"] or cutover)
+            raw_items = intake_store.miner_items_range(c, lo_item=lo_item, hi_item=hi_item)
+            should_advance = not dry_run
+            try:
+                prompt_hours = max(0.1, round((now - util.parse_iso(since_iso)).total_seconds() / 3600, 1))
+            except ValueError:
+                prompt_hours = float(cfg.miner_lookback_hours)
+
+        lost = ""
+        skipped_range: tuple[int, int, int] | None = None
+        if hours is None:
+            cutoff_7d = util.iso(now - MAX_CATCHUP)
+            stale_items = [item for item in raw_items if (item.get("received") or "") and item["received"] < cutoff_7d]
+            active_items = [item for item in raw_items if not ((item.get("received") or "") and item["received"] < cutoff_7d)]
+            if stale_items:
+                min_id = min(int(item["num"]) for item in stale_items)
+                max_id = max(int(item["num"]) for item in stale_items)
+                skipped_range = (min_id, max_id, len(stale_items))
+                lost = f"skipped items older than 7 days: IN-{min_id} to IN-{max_id}"
+        else:
+            active_items = list(raw_items)
+
+        transcript_items = [item for item in active_items if item.get("kind") == "transcript"]
+        hook_items = [
+            item for item in active_items
+            if item.get("kind") in ("hook", "hook_event") or item.get("source") == "hook_events"
+        ]
+        pr_comment_items = [item for item in active_items if item.get("kind") == "pr_comment"]
+        pr_feedback = intake_store.pr_comment_feedback_rows(c, pr_comment_items)
+        earlier_rows: list[dict] = []
+        if pr_feedback:
+            try:
+                since_dt = util.parse_iso(since_iso)
+            except ValueError:
+                since_dt = now - timedelta(hours=cfg.miner_lookback_hours)
+            earlier_rows = intake_store.earlier_pr_comment_rows(
+                c,
+                since=util.iso(since_dt - REVIEW_LOOKBACK),
+                before=since_iso,
+                exclude_ids={int(item["num"]) for item in pr_comment_items},
+            )
+
     if lost:
         print(f"miner: {lost}")
-    checkpoint = {"mined_until": util.iso(until)} if checkpointed else {}
-    since_iso, until_iso = util.iso(since), util.iso(until)
-    hours = round((until - since).total_seconds() / 3600, 1)
-    failures = []
+    failures: list[str] = []
     mine_repos = [r for r in cfg.repos if r.mine and r.path.is_dir()]
     if not dry_run:
         sync_feedback()
-    sessions_found = collect(since, until)
-    flagged, clean_runs = collect_runs(since_iso, until_iso)
+    sessions_found = collect(transcript_items)
+    if lo_event is not None:
+        flagged, clean_runs = collect_runs(through_event=lo_event, hi_event=hi_event)
+    else:
+        flagged, clean_runs = collect_runs(since_iso)
     flagged = worth_mining(cfg, run_id, flagged, recorded=True)
     records, recorded_used = render_runs(flagged, cfg.miner_max_digest_chars // RECORDED_SHARE)
     sessions = worth_mining(cfg, run_id, sessions_found)
@@ -1239,94 +1447,171 @@ def _run(cfg: config.Config, run_id: str, since: datetime, until: datetime, chec
           f"{recorded_used} in digest, {len(digest) + len(records)} chars")
     records = records or f"(no recorded run since {since_iso} failed, needed a retry, hit a budget or ran long)"
     audit_wants_fixes = not auditor.latest_findings().startswith("(")
-    pr_feedback = insights_store.feedback_between(since_iso, until_iso)
     feedback, recent = render_feedback(pr_feedback)
-    earlier_text, earlier = "(no earlier review evidence included)", {}
-    if pr_feedback:
-        prior_rows = insights_store.feedback_between(util.iso(since - REVIEW_LOOKBACK), since_iso)
-        prior_rows.sort(key=lambda r: r["recorded"] or r["created"] or "", reverse=True)
-        earlier_text, earlier = render_feedback(prior_rows)
-    repos ="\n".join(f"- {r.name}: {r.path} {'(public)' if r.public else ''}" for r in mine_repos)
+    earlier_text, earlier = ("(no earlier review evidence included)", {}) if not earlier_rows else render_feedback(earlier_rows)
+    repos = "\n".join(f"- {r.name}: {r.path} {'(public)' if r.public else ''}" for r in mine_repos)
     text = prompts.render_engine(
-        "mine", hours=f"{hours:g}", global_repo=cfg.global_repo, arete_repo=cfg.arete_repo,
+        "mine", hours=f"{prompt_hours:g}", global_repo=cfg.global_repo, arete_repo=cfg.arete_repo,
         arete_prompts=minable_prompts(), repos=repos, max=MAX_PROPOSALS, check_adoption=check_proposals.ADOPTION_CHANGE,
         pending=_fmt(drafts.miner_drafts(states=["draft", "valid"])),
         done=_fmt(drafts.miner_drafts(states=["active", "discarded"])),
         rejected=_fmt(drafts.miner_drafts(states=["declined"])),
-        events=render_events(cfg, since, until), digest=digest, audit=auditor.latest_findings(),
+        events=render_events(cfg, hook_items), digest=digest, audit=auditor.latest_findings(),
         feedback=feedback, earlier_feedback=earlier_text, records=records, since=since_iso,
     )
     run_dir = paths.RUNS_DIR / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "prompt.md").write_text(text)
+    if not mine_repos:
+        if not dry_run:
+            record.settle(run_id, "noop", summary=cut_summary(lost, "no repo with mine = true is checked out here"))
+        return 0
     if not sessions and not flagged and not audit_wants_fixes and not pr_feedback:
-        if apply and not dry_run:
+        if dry_run:
+            return 0
+        if apply:
             settle_open_prs(cfg, run_id, mine_repos, failures, set())
         summary = "; ".join(["no sessions or recorded runs in window", *failures])
-        record.settle(run_id, "failed" if failures else "noop", summary=cut_summary(lost, summary),
-                      **(checkpoint if mine_repos and not failures else {}))
-        return 1 if failures else 0
-    if not mine_repos:
-        record.settle(run_id, "noop", summary=cut_summary(lost, "no repo with mine = true is checked out here"))
+        if failures:
+            record.settle(run_id, "failed", summary=cut_summary(lost, summary))
+            return 1
+        try:
+            with db.tx() as c:
+                if skipped_range is not None:
+                    _raise_skipped_inbox(c, run_id, skipped_range)
+                record.settle(run_id, "noop", summary=cut_summary(lost, summary))
+                if should_advance and not intake_store.advance_consumer_offset(
+                    c,
+                    through_item=hi_item,
+                    through_event=hi_event,
+                    expected_version=expected_version,
+                ):
+                    raise _OffsetConflict("another mine moved the offset")
+        except _OffsetConflict as exc:
+            _settle_failed_safe(run_id, str(exc))
+            return 1
+        except Exception as exc:
+            _settle_failed_safe(run_id, cut_summary(lost, str(exc)))
+            return 1
         return 0
-    res =runner.run(text, mine_repos[0].path, model=cfg.model("miner"), tools=READ_TOOLS,
-                     allowed_tools=READ_TOOLS, json_schema=PROPOSAL_SCHEMA, timeout=1800, persist=False, add_dirs=[r.path for r in mine_repos[1:]],
-                     trace=(run_id, "mine"))
-    (run_dir / "result.json").write_text(json.dumps({"ok": res.ok, "cost": res.cost_usd, "structured": res.structured,
-                                                     "error": res.error}, indent=2))
+    res = runner.run(
+        text, mine_repos[0].path, model=cfg.model("miner"), tools=READ_TOOLS,
+        allowed_tools=READ_TOOLS, json_schema=PROPOSAL_SCHEMA, timeout=1800, persist=False,
+        add_dirs=[r.path for r in mine_repos[1:]], trace=(run_id, "mine"),
+    )
+    (run_dir / "result.json").write_text(json.dumps({
+        "ok": res.ok, "cost": res.cost_usd, "structured": res.structured, "error": res.error,
+    }, indent=2))
     if not res.ok or not isinstance(res.structured, dict):
         print(f"miner: model call failed: {util.first_line(res.error)}")
         if apply and not dry_run:
             settle_open_prs(cfg, run_id, mine_repos, failures, set())
-        record.settle(run_id, "failed", summary=cut_summary(lost, "model call failed"))
+        if not dry_run:
+            record.settle(run_id, "failed", summary=cut_summary(lost, "model call failed"))
         return 1
     props = res.structured.get("proposals", [])[:MAX_PROPOSALS]
     by_repo: dict[str, list[dict]] = defaultdict(list)
-    opened = []
+    queued_drafts: list[tuple[dict, str, str]] = []
+    queued_checks: list[tuple[dict, str, str, list[int]]] = []
+    seen_fps: set[tuple[str, str, str, str]] = set()
+    repeats = 0
     for p in props:
         if "enforcement" in p:
             try:
-                record_check_proposal(cfg, run_id, p, recent, earlier, flagged, dry_run)
+                prepared_check = _prepare_check_proposal(cfg, p, recent, earlier, flagged, dry_run)
+                if prepared_check is not None:
+                    queued_checks.append(prepared_check)
             except OSError as error:
                 failures.append(f"{p['repo']}: could not save the review proposal: {util.first_line(str(error), 200)}")
                 print(failures[-1])
             continue
+        fp = drafts.miner_draft_fingerprint(p)
+        if not dry_run and (fp in seen_fps or drafts.miner_draft_exists(None, p)):
+            repeats += 1
+            print(f"  [repeat] [{p['layer']}] {p['repo']}/{p['file']} {_short(p['change'], 140)}")
+            continue
+        seen_fps.add(fp)
         status, note = proposal_status(cfg, p, flagged)
-        print(f"{'->' if status == 'pending' else '  '} [{p['layer']}] {p['repo']}/{p['file']} ({p.get('confidence', 0):.2f}) {_short(p['change'], 140)}{note}")
+        print(f"{'->' if status == 'pending' else '  '} [{p['layer']}] {p['repo']}/{p['file']} "
+              f"({p.get('confidence', 0):.2f}) {_short(p['change'], 140)}{note}")
         if dry_run:
             continue
         if status == "pending" and apply:
             by_repo[p["repo"]].append(p)
         elif status == "skipped":
             reason = note.strip().removeprefix("[skip:").removesuffix("]").strip()
-            drafts.add_miner_draft(run_id, p, state="declined", decline_reason=reason)
+            queued_drafts.append((p, "declined", reason))
         else:
-            drafts.add_miner_draft(run_id, p, state="valid")
+            queued_drafts.append((p, "valid", ""))
     if dry_run:
         print(f"miner: dry run, {len(props)} proposals, {util.paid_note(res.paid_usd)}")
         return 0
     branch = miner_branch()
+    prepared_repos: list[tuple[PreparedRepoPR, list[dict]]] = []
     for name, ps in by_repo.items():
-        url, landed, published_head = "", [], ""
         try:
-            url, landed, published_head = apply_repo(cfg, run_id, cfg.repo(name), ps, branch)
+            prepared = prepare_repo_change(cfg, run_id, cfg.repo(name), ps, branch)
         except Exception as e:
             failures.append(f"{name}: apply failed: {type(e).__name__}: {util.first_line(str(e), 200)}")
             print(failures[-1])
+            continue
+        if prepared is None:
+            for p in ps:
+                queued_drafts.append((p, "declined", "did not apply"))
+            continue
         for p in ps:
-            if p in landed:
-                drafts.add_miner_draft(run_id, p, state="valid", pr_url=url)
-            else:
-                drafts.add_miner_draft(run_id, p, state="declined", decline_reason="did not apply")
-        if url:
-            opened.append(url)
-            print(f"{name}: {url}")
-            settle_pr(cfg, run_id, cfg.repo(name), url, failures, published_head=published_head)
+            if p not in prepared.landed:
+                queued_drafts.append((p, "declined", "did not apply"))
+        prepared_repos.append((prepared, list(prepared.landed)))
+    if failures:
+        if apply:
+            settle_open_prs(cfg, run_id, mine_repos, failures, set())
+        summary = "; ".join([f"{len(props)} proposals, 0 PRs", *failures])
+        record.settle(run_id, "failed", summary=cut_summary(lost, summary))
+        return 1
+    pr_count = len(prepared_repos)
+    repeat_note = f", {repeats} repeat" if repeats == 1 else (f", {repeats} repeats" if repeats else "")
+    summary = f"{len(props)} proposals, {pr_count} PRs{repeat_note}"
+    existing_urls = [prep.existing_url for prep, _ in prepared_repos if prep.existing_url]
+    delivered: list[tuple[PreparedRepoPR, int, int | None, list[int]]] = []
+    try:
+        with db.tx() as c:
+            for proposal, family, rev_glob, legacy_ids in queued_checks:
+                drafts.record_check_proposal(run_id, proposal, family, rev_glob, legacy_ids)
+            for p, state, reason in queued_drafts:
+                drafts.add_miner_draft(run_id, p, state=state, decline_reason=reason, c=c)
+            for prepared, landed in prepared_repos:
+                draft_ids: list[int] = []
+                for p in landed:
+                    did = drafts.add_miner_draft(run_id, p, state="valid", pr_url=prepared.existing_url, c=c)
+                    if isinstance(did, int):
+                        draft_ids.append(did)
+                push_id, pr_id = _draft_prepared_outbox(c, run_id, prepared)
+                delivered.append((prepared, push_id, pr_id, draft_ids))
+            if skipped_range is not None:
+                _raise_skipped_inbox(c, run_id, skipped_range)
+            record.settle(
+                run_id,
+                "pr" if pr_count else "noop",
+                summary=cut_summary(lost, summary),
+                pr_url=" ".join(existing_urls),
+            )
+            if should_advance and not intake_store.advance_consumer_offset(
+                c,
+                through_item=hi_item,
+                through_event=hi_event,
+                expected_version=expected_version,
+            ):
+                raise _OffsetConflict("another mine moved the offset")
+    except _OffsetConflict as exc:
+        _settle_failed_safe(run_id, str(exc))
+        return 1
+    except Exception as exc:
+        _settle_failed_safe(run_id, cut_summary(lost, str(exc)))
+        return 1
+    opened = _deliver_prepared_outbox(cfg, run_id, delivered, failures)
     if apply:
         settle_open_prs(cfg, run_id, mine_repos, failures, set(opened))
-    summary = "; ".join([f"{len(props)} proposals, {len(opened)} PRs", *failures])
-    record.settle(run_id, "failed" if failures else "pr" if opened else "noop", summary=cut_summary(lost, summary),
-                  pr_url=" ".join(opened), **({} if failures else checkpoint))
     return 1 if failures else 0
 
 

@@ -123,6 +123,17 @@ def _prompt_fields(name: str, raw: bytes, conn=None) -> dict[str, object]:
     }
 
 
+def _adw_fields(name: str, raw: bytes) -> dict[str, object]:
+    from . import adw
+
+    triggers: list[dict[str, object]] = []
+    if raw:
+        with suppress(UnicodeDecodeError, tomllib.TOMLDecodeError):
+            parsed = tomllib.loads(raw.decode("utf-8"))
+            triggers = adw.serialize_triggers(name, parsed)
+    return {"triggers": triggers}
+
+
 def _enrich(entry: dict, conn=None) -> dict:
     kind, name, rel = entry["kind"], entry["name"], entry["path"]
     if entry.get("engine"):
@@ -139,6 +150,8 @@ def _enrich(entry: dict, conn=None) -> dict:
         }
         if kind == "prompt":
             out.update(_prompt_fields(name, raw, conn))
+        elif kind == "adw":
+            out.update(_adw_fields(name, raw))
         return out
     lookup_kind = "step_settings" if kind == "attention" and rel == "config.toml" else kind
     row = config_store.live_item(lookup_kind, name, conn) or config_store.live_by_path(rel, conn)
@@ -161,6 +174,8 @@ def _enrich(entry: dict, conn=None) -> dict:
     }
     if kind == "prompt":
         out.update(_prompt_fields(name, raw, conn))
+    elif kind == "adw":
+        out.update(_adw_fields(name, raw))
     return out
 
 
@@ -203,7 +218,7 @@ def _engine_items(kind: str) -> dict[str, dict]:
             rel = f"arete/defaults/sync/{file.name}"
             out[name] = _enrich({"kind": "sync", "name": name, "path": rel, "engine": str(file)})
         return out
-    if kind not in ("target", "rule", "source"):
+    if kind not in ("target", "rule", "source", "connector"):
         return {}
     folder = paths.DEFAULTS_DIR / f"{kind}s"
     if not folder.is_dir():
@@ -303,7 +318,7 @@ def _engine_item(kind: str, name: str, conn=None) -> dict | None:
                 **_enrich({"kind": kind, "name": name, "path": "arete/defaults/devices/local.toml", "engine": str(target)}, conn),
                 "_engine_file": str(target),
             }
-    if kind in ("target", "rule", "source") and re.fullmatch(configkinds.NAME_PATTERN, name):
+    if kind in ("target", "rule", "source", "connector") and re.fullmatch(configkinds.NAME_PATTERN, name):
         target = paths.DEFAULTS_DIR / f"{kind}s" / f"{name}.toml"
         if target.is_file():
             return {
@@ -531,6 +546,8 @@ def read(found: dict, *, version: str | None = None, level: str | None = None,
                 raise refusals.Invalid(str(error)) from error
         else:
             content = raw_text
+            if public["kind"] == "adw" and not file:
+                public.update(_adw_fields(public["name"], raw_text.encode("utf-8")))
         if matched_ver is not None:
             public["version"] = matched_ver
         if matched_cv is not None:

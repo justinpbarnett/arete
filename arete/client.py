@@ -89,6 +89,7 @@ class Server:
     instance: str = ""
     default_token_dir: bool = False
     local_address: str = ""
+    api_version: str = ""
 
     @property
     def tag(self) -> str:
@@ -290,16 +291,29 @@ def confirm_instance(where, instance):
         raise changed_instance(where, where.instance, instance)
 
 
+def _api_at_least(version: str, major: int, minor: int) -> bool:
+    parts = version.strip().split(".")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return False
+    return (int(parts[0]), int(parts[1])) >= (major, minor)
+
+
 def server(deadline=None, *, where=None) -> Server:
     current = _invocation.get()
     if current is not None and current.server is not None:
         return current.server
     where, local = local_credential_endpoint(where or discover())
     resp = request("GET", META, read_seconds=CONNECT_SECONDS, where=where, buffered=True, deadline=deadline)
+    api_ver = (resp.getheader("Arete-API", "") or "").strip()
+    if not api_ver and hasattr(resp, "arete_payload"):
+        with suppress(Exception):
+            parsed = json.loads(resp.arete_payload)
+            if isinstance(parsed, dict) and isinstance(parsed.get("api"), dict):
+                api_ver = str(parsed["api"].get("version") or "").strip()
     instance = instance_of(resp)
     check_instance(where, instance)
     where = resp.arete_server
-    where = replace(where, instance=instance, default_token_dir=local == (where.scheme, instance))
+    where = replace(where, instance=instance, default_token_dir=local == (where.scheme, instance), api_version=api_ver)
     if current is not None:
         current.server = where
     return where
@@ -330,6 +344,32 @@ def upload_hook_events(where=None, *, wait=False):
         except Failed as e:
             if wait or e.after_restart or not unknown_route(e, "POST", HOOK_EVENTS_PATH):
                 raise
+        projects_dir = paths.HOME / ".claude" / "projects"
+        if _api_at_least(remote.api_version, 1, 41) and projects_dir.is_dir() and any(projects_dir.rglob("*.jsonl")):
+            try:
+                from . import intake_files
+
+                def send_transcript(body):
+                    nonlocal deadline
+                    if deadline is None:
+                        deadline = time.monotonic() + CONNECT_SECONDS
+                    key = f"ship:{body.get('host', '')}:{body.get('file', '')}:{body.get('base_version', 0)}:{secrets.token_hex(4)}"
+                    return decoded(
+                        request("POST", intake_files.TRANSCRIPT_EVENTS_PATH, body, key=key, buffered=True, deadline=deadline),
+                        "POST",
+                        intake_files.TRANSCRIPT_EVENTS_PATH,
+                    )
+
+                intake_files.ship(projects_dir=projects_dir, post=send_transcript)
+            except Failed as e:
+                if wait or e.after_restart or not unknown_route(e, "POST", intake_files.TRANSCRIPT_EVENTS_PATH):
+                    if wait:
+                        raise
+                    print(f"transcript ship: {e}", file=sys.stderr)
+            except OSError as e:
+                if wait:
+                    raise
+                print(f"transcript ship: {e}", file=sys.stderr)
     except (Down, Failed, OSError) as e:
         if wait:
             if isinstance(e, OSError):
