@@ -9,7 +9,8 @@ const leaseDuration = 40000;
 const kinds = new Set(["run.started", "run.changed", "run.ended", "step.started", "step.ended",
   "turn.appended", "principal.changed", "task.created", "task.changed",
   "project.changed", "line.changed", "view.changed", "ref.changed", "credential.changed",
-  "inbox.raised", "inbox.resolved", "inbox.snoozed", "inbox.shelved", "inbox.woken", "inbox.changed"]);
+  "inbox.raised", "inbox.resolved", "inbox.snoozed", "inbox.shelved", "inbox.woken", "inbox.changed",
+  "source.polled", "source.failed", "source.changed", "source.degraded", "device.changed"]);
 
 function taskSubjectMatches(subject, id) {
   return subject === `task:${id}` || (/^T-\d+$/i.test(id) && subject === `task:${id.slice(2)}`);

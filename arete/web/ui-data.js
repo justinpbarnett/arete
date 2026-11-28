@@ -92,7 +92,7 @@ export const outboxDetail = (id) => `/api/v1/outbox/${encodeURIComponent(id)}`;
 export const secretCheck = (scope, name) => `/api/v1/secrets/${encodeURIComponent(scope)}/${encodeURIComponent(name)}/check`;
 export const batchRoute = () => "/api/v1/batch";
 
-export function floor() { return { title: "Floor", subtitle: "The work in flight", queue: "Running work", focus: "Overview" }; }
+export function floor() { return { title: "Floor", subtitle: "The work in flight", queue: "Lines", focus: "Line detail" }; }
 export function triage() { return { title: "Triage", subtitle: "Work that needs you", queue: "Queue", focus: "Focus" }; }
 export function board(view = "") {
   const isRoute = Boolean(view && typeof view === "object");

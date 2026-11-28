@@ -169,7 +169,6 @@ function place(list, row) {
   marks();
   list.uiSelect?.(id);
   row.scrollIntoView({ block: "nearest" });
-  list.uiSelect?.(itemId(row));
   keybarRevision.value += 1;
 }
 
@@ -386,7 +385,8 @@ function normal(event) {
       return key === "R";
     }
     const action = context?.run ? (key === "R" ? context.run.retry : null)
-      : context?.item && (context.setAside ?? actions[key === "s" ? "snooze" : key === "S" ? "shelve" : "repair"]);
+      : context?.setAside ? (key === "s" ? context.setAside : null)
+      : context?.item && actions[key === "s" ? "snooze" : key === "S" ? "shelve" : "repair"];
     if (action) { perform(action, context); return true; }
     if (key === "R" && readRetry.peek()) { readRetry.peek()(); return true; }
   }

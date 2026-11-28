@@ -162,7 +162,9 @@ function applyLineEvent(state, event) {
   const patch = {};
   if (fields && typeof fields === "object") {
     for (const [key, val] of Object.entries(fields)) {
-      patch[key] = val && typeof val === "object" && "after" in val ? val.after : val;
+      patch[key] = val && typeof val === "object"
+        ? ("new" in val ? val.new : "after" in val ? val.after : val)
+        : val;
     }
   } else if (event?.data && typeof event.data === "object") {
     Object.assign(patch, event.data);

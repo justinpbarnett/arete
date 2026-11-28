@@ -7,7 +7,8 @@ import { List } from "./ui-list.js";
 import { Fault, Gate } from "./ui-states.js";
 import { InboxFocus, InboxQueue, RunQuestions, selectedInbox } from "./ui-inbox.js";
 import { TriageAndon, TriageFocus, TriageQueue, TriageSubtitle, triageAndonCount } from "./ui-triage.js";
-import { FloorFocus, FloorQueue, TaskFocus, TaskQueue } from "./ui-work.js";
+import { TaskFocus, TaskQueue } from "./ui-work.js";
+import { FloorFocus, FloorQueue, floorSubtitle } from "./ui-floor.js";
 import { BoardFocus, BoardHead, BoardQueue } from "./ui-board.js";
 import { SidebarGroups, activateMyWork, allBoardState, isHumanOwner, isMyWorkSelected, isOpenTask } from "./ui-board-projects.js";
 import { SettingsFocus, SettingsQueue } from "./ui-settings.js";
@@ -105,8 +106,8 @@ const promptsPage = (view) => ({ ...data.prompts(), subtitle: html`<${PromptSubt
 
 function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
   switch (route.screen) {
-    case "floor": return [html`${snapshot.slots == null ? null : html`<p class="slots mono">Slots ${snapshot.slots} / ${snapshot.capacity}</p>`}
-      <${FloorQueue} snapshot=${snapshot} retry=${retry} />`, html`<${FloorFocus} snapshot=${snapshot} retry=${retry} />`];
+    case "floor": return [html`<${FloorQueue} snapshot=${snapshot} now=${now} retry=${retry} />`,
+      html`<${FloorFocus} snapshot=${snapshot} now=${now} retry=${retry} />`];
     case "triage": return [html`<${TriageQueue} route=${route} now=${now} retry=${retry} />`,
       html`<${TriageFocus} route=${route} now=${now} retry=${retry} />`];
     case "outbox": return [html`<${InboxQueue} snapshot=${snapshot} route=${route} retry=${retry} />`,
@@ -131,10 +132,11 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
   const actionList = fixture.value;
   const counts = actionList?.counts();
   const page = route.screen === "run" ? runPage()
-    : route.screen === "triage" ? triagePage()
-      : route.screen === "prompts" ? promptsPage(prompts)
-        : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
-          : data[route.screen](route);
+    : route.screen === "floor" ? { ...data.floor(route), subtitle: floorSubtitle(now) }
+      : route.screen === "triage" ? triagePage()
+        : route.screen === "prompts" ? promptsPage(prompts)
+          : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
+            : data[route.screen](route);
   const [queue, focus] = panels({ route, snapshot, resources, now, retry, runs, prompts });
   const parent = route.screen === "triage" && route.path[0]
     ? ["#triage", "Back to triage"]
