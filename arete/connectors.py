@@ -1203,3 +1203,25 @@ def github_client(
         account_id=connector.account,
         mode=mode,
     )
+
+
+def effective_source_binding(source_type: str, definition: dict, cfg: config.Config) -> dict[str, object]:
+    """Project effective connector identity for source scope hashing without secret material."""
+    from . import sources
+
+    fallback = sources.default_effective_binding(source_type, definition, cfg)
+    connector_id = str(definition.get("connector") or "").strip()
+    if not connector_id:
+        return fallback
+    try:
+        conn = load_connector(connector_id)
+    except ConnectorError:
+        return fallback
+    if conn.protected and not conn.account:
+        return {**fallback, "connector": conn.id, "driver": conn.driver or conn.service}
+    return {
+        "connector": conn.id,
+        "driver": conn.driver or conn.service,
+        "endpoint": (conn.endpoint or "").strip().rstrip("/").lower() or fallback.get("endpoint"),
+        "account": (conn.account or "").strip() or fallback.get("account"),
+    }

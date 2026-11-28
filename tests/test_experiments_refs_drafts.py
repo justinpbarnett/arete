@@ -112,7 +112,7 @@ def _run_child(
                 with redirect_stdout(StringIO()):
                     db.migrate()
                 configrepo.init()
-                prices.store(prices.read_file(sample_dir / "prices.json"))
+                prices.import_models(prices.read_file(sample_dir / "prices.json"))
                 experiment.MIN_PAIRS = min_pairs
                 cfg = config.load()
                 repo = cfg.repo(replay.SAMPLE_REPO)

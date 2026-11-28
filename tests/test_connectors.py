@@ -812,9 +812,9 @@ try:
     # 7. Run actor cannot activate.
     try:
         drafts.activate(dr_rc["draft"]["id"], "run:pip-1", 0, presence_passed=True)
-        raise AssertionError("expected forbidden")
+        raise AssertionError("expected gate_refused")
     except Exception as err:
-        assert getattr(err, "code", "") == "forbidden"
+        assert getattr(err, "code", "") == "gate_refused"
 
     print("RESULT=" + json.dumps({"ok": True}))
 finally:

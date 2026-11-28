@@ -170,6 +170,10 @@ def default_effective_binding(source_type: str, definition: dict, cfg: config.Co
 def effective_binding(source_type: str, definition: dict, cfg: config.Config) -> dict[str, object]:
     if _BINDING_RESOLVER is not None:
         return dict(_BINDING_RESOLVER(source_type, definition, cfg))
+    if str(definition.get("connector") or "").strip():
+        from . import connectors
+
+        return connectors.effective_source_binding(source_type, definition, cfg)
     return default_effective_binding(source_type, definition, cfg)
 
 
