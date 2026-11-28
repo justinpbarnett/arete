@@ -88,7 +88,7 @@ def guest_host_keys(boot: BootingClone) -> list[str]:
 def trusted_clone(boot: BootingClone, address: str, known_hosts: Path) -> Device:
     proxmox = boot.proxmox
     clone = replace(proxmox, name=f"{proxmox.name} clone", kind="ssh", host=f"{proxmox.user}@{address}", port=None,
-                    jump="", via=proxmox, known_hosts=str(known_hosts))
+                    jump="", via=proxmox, known_hosts=str(known_hosts), reach=proxmox.effective_reach)
     while True:
         keys = guest_host_keys(boot)
         known_hosts.write_text("".join(f"{address} {key}\n" for key in keys))

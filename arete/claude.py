@@ -229,6 +229,11 @@ def _run(
     openrouter_config: Path | None = None,
     leaf: str = "",
     worker_jev: jev.WorkerPolicy | None = None,
+    run_id: str = "",
+    node: str = "",
+    try_no: int = 1,
+    step_id: int | None = None,
+    ask_owner_remote: bool = False,
 ) -> Result:
     openrouter = openrouter_config is not None
     fresh_session = "" if resume.id or not persist else str(uuid.uuid4())
@@ -261,9 +266,32 @@ def _run(
                 return Result(ok=False, session=resume, error=f"OpenRouter Claude config: {e}")
     try:
         if remote:
-            proc = device_turns.run(remote, cmd, cwd, env, prompt, timeout=timeout, on_line=on_line,
-                                    on_mark=lambda kind, n: on_line(json.dumps({"arete": kind, "offset": n}) + "\n"),
-                                    leaf=leaf or f"agent-{os.getpid()}-{uuid.uuid4().hex}", settle_answer=True)
+            from . import owner_asks, remote_worker, worker_lease
+
+            adopted = worker_lease.current()
+            effective_run = run_id or (adopted.run_id if adopted else "") or os.environ.get("ARETE_RUN_ID", "")
+            if remote_worker.can_place(effective_run):
+                proc = remote_worker.run_placed(
+                    remote,
+                    cmd,
+                    cwd,
+                    env,
+                    prompt,
+                    timeout=timeout,
+                    on_line=on_line,
+                    run_id=effective_run,
+                    node=node or "agent",
+                    try_no=max(1, int(try_no or 1)),
+                    step_id=step_id,
+                    leaf=leaf or f"agent-{os.getpid()}-{uuid.uuid4().hex}",
+                    merge_stderr=False,
+                    settle_answer=True,
+                    ask_owner=ask_owner_remote or bool(mcp_config and f'"{owner_asks.SERVER}"' in mcp_config),
+                )
+            else:
+                proc = device_turns.run(remote, cmd, cwd, env, prompt, timeout=timeout, on_line=on_line,
+                                        on_mark=lambda kind, n: on_line(json.dumps({"arete": kind, "offset": n}) + "\n"),
+                                        leaf=leaf or f"agent-{os.getpid()}-{uuid.uuid4().hex}", settle_answer=True)
         else:
             profile = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or paths.HOME) / ".claude")
             mounts = ExitStack()

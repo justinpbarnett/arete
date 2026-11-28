@@ -5,12 +5,13 @@ import contextlib
 import os
 import socket
 import socketserver
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import api, api_http, contract, inbox, leases, paths, principals, run_streams, util
+from . import api, api_http, contract, inbox, leases, paths, principals, run_streams, tailnet, util
 from .store import db as foundation
 from .store import devices as device_store
 from .store import events as event_store
@@ -26,6 +27,7 @@ WORKER_OPERATIONS = frozenset((
     "run.get",
     "run.append",
     "step.report",
+    "step.place",
     "run.note",
     "run.settle",
     "run.ask_token",
@@ -36,6 +38,8 @@ WORKER_OPERATIONS = frozenset((
 _STATE_LOCK = threading.Lock()
 _ACTIVE_SERVER: WorkerServer | None = None
 _ACTIVE_URL: str = ""
+_ACTIVE_TAILNET_SERVERS: list[TlsWorkerServer] = []
+_ACTIVE_TAILNET_URL: str = ""
 
 
 class WorkerServer(ThreadingHTTPServer):
@@ -46,6 +50,38 @@ class WorkerServer(ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name = WORKER_HOST
         self.server_port = int(self.server_address[1])
+
+
+class TlsWorkerServer(WorkerServer):
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler: type[BaseHTTPRequestHandler],
+        *,
+        tls: ssl.SSLContext,
+    ) -> None:
+        self.address_family = socket.AF_INET6 if ":" in server_address[0] else socket.AF_INET
+        self.tls = tls
+        super().__init__(server_address, handler)
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = int(self.server_address[1])
+
+    def finish_request(self, request, client_address) -> None:
+        request.settimeout(tailnet.HANDSHAKE_SECONDS)
+        try:
+            secure = self.tls.wrap_socket(request, server_side=True)
+        except OSError:
+            return
+        try:
+            secure.settimeout(None)
+            self.RequestHandlerClass(secure, client_address, self)
+        finally:
+            with contextlib.suppress(OSError):
+                secure.shutdown(socket.SHUT_RDWR)
+            secure.close()
 
 
 def current_url() -> str:
@@ -60,6 +96,41 @@ def current_url() -> str:
     if pid and util.pid_alive(pid) and url.startswith("http://127.0.0.1:"):
         if {k: data.get(k) for k in ("state", "config")} == paths.state_and_config():
             return url
+    return ""
+
+
+def local_port() -> int:
+    with _STATE_LOCK:
+        if _ACTIVE_SERVER is not None:
+            return int(_ACTIVE_SERVER.server_address[1])
+    url = current_url()
+    if url:
+        parsed = urlsplit(url)
+        if parsed.port:
+            return int(parsed.port)
+    return 0
+
+
+def tailnet_url() -> str:
+    with _STATE_LOCK:
+        if _ACTIVE_TAILNET_URL:
+            return _ACTIVE_TAILNET_URL
+    data = util.read_json(paths.WORKER_SERVER_FILE, None)
+    if isinstance(data, dict):
+        pid = data.get("pid")
+        turl = str(data.get("tailnet_url") or "").strip()
+        if pid and util.pid_alive(pid) and turl.startswith("https://"):
+            if {k: data.get(k) for k in ("state", "config")} == paths.state_and_config():
+                return turl
+    node = None
+    with contextlib.suppress(OSError, RuntimeError):
+        node = tailnet.this_node()
+    if node is not None and node.name:
+        return f"https://{node.name}:{paths.WORKER_PORT}"
+    srv = util.read_json(paths.SERVER_FILE, None)
+    if isinstance(srv, dict) and srv.get("host"):
+        if {k: srv.get(k) for k in ("state", "config")} == paths.state_and_config():
+            return f"https://{srv['host']}:{paths.WORKER_PORT}"
     return ""
 
 
@@ -124,7 +195,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
         if seq:
             self.send_header("Arete-Seq", seq)
         self.end_headers()
-        self.wfile.write(raw)
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(raw)
 
     def _send_problem(self, status: int, code: str, message: str, **details: object) -> None:
         payload = api_http.problem(status, {"code": code, "error": message, **details})
@@ -316,6 +388,30 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, result, seq=result.get("seq"))
                 return
 
+            if name == "step.place":
+                from . import remote_worker
+
+                body = self._read_json_body()
+                values = {**body, **{k: unquote(v) for k, v in path_params.items()}}
+                contract.validate(values, op["input"])
+                target_run = str(values["run"])
+                if not cred.run_id or target_run != cred.run_id:
+                    self._send_problem(403, "forbidden", "Lease token may place steps only for its own run.")
+                    return
+                raw_try = str(values["try"])
+                if not raw_try.isdigit() or int(raw_try) < 1:
+                    raise contract.Problem("invalid_input", "try path parameter must be a positive integer.")
+                result = remote_worker.http_place_step(
+                    cred.lease_id,
+                    hdr_epoch,
+                    target_run,
+                    str(values["node"]),
+                    int(raw_try),
+                    values,
+                )
+                self._send_json(op["success_status"], result, seq=result.get("seq"))
+                return
+
             if name == "run.note":
                 body = self._read_json_body()
                 values = {**body, **{k: unquote(v) for k, v in path_params.items()}}
@@ -463,8 +559,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
             self._send_problem(500, "internal_error", f"Worker request failed: {type(error).__name__}.")
 
 
-def _record_file(port: int) -> None:
-    payload = {
+def _record_file(port: int, *, tailnet_url_str: str = "") -> None:
+    payload: dict[str, object] = {
         "pid": os.getpid(),
         "host": WORKER_HOST,
         "port": port,
@@ -472,6 +568,8 @@ def _record_file(port: int) -> None:
         **paths.state_and_config(),
         "at": util.iso(),
     }
+    if tailnet_url_str:
+        payload["tailnet_url"] = tailnet_url_str
     with contextlib.suppress(OSError):
         util.write_json(paths.WORKER_SERVER_FILE, payload)
 
@@ -482,8 +580,59 @@ def _forget_file() -> None:
         paths.WORKER_SERVER_FILE.unlink(missing_ok=True)
 
 
-def start(port: int | None = None, *, poll_interval: float = 0.05, record_file: bool = True) -> tuple[WorkerServer, str]:
-    global _ACTIVE_SERVER, _ACTIVE_URL
+def _start_tailnet_listeners(
+    port: int,
+    *,
+    poll_interval: float,
+    host: tailnet.Tailscale | None = None,
+) -> tuple[list[TlsWorkerServer], str]:
+    svc = host or tailnet.host_services()
+    try:
+        node = tailnet.this_node(svc)
+    except (OSError, RuntimeError):
+        return [], ""
+    if node is None or not node.name or not node.addresses:
+        return [], ""
+    tls: ssl.SSLContext | None = None
+    try:
+        if not (paths.TLS_CERT_FILE.is_file() and paths.TLS_KEY_FILE.is_file()):
+            tailnet.fetch_certificate(svc, node.name)
+        tls = tailnet.tls_context()
+    except (tailnet.CertError, ssl.SSLError, OSError):
+        return [], ""
+    opened: list[TlsWorkerServer] = []
+    bound_port = port
+    try:
+        for addr in node.addresses:
+            srv = TlsWorkerServer((addr, bound_port), WorkerHandler, tls=tls)
+            if bound_port == 0:
+                bound_port = int(srv.server_address[1])
+            opened.append(srv)
+    except OSError:
+        for srv in opened:
+            with contextlib.suppress(OSError):
+                srv.server_close()
+        return [], ""
+    for srv in opened:
+        threading.Thread(
+            target=srv.serve_forever,
+            kwargs={"poll_interval": poll_interval},
+            name=f"worker-tls-{srv.server_address[0]}-{bound_port}",
+            daemon=True,
+        ).start()
+    return opened, f"https://{node.name}:{bound_port}"
+
+
+def start(
+    port: int | None = None,
+    *,
+    poll_interval: float = 0.05,
+    record_file: bool = True,
+    host: tailnet.Tailscale | None = None,
+    bind_tailnet: bool | None = None,
+    tailnet_port: int | None = None,
+) -> tuple[WorkerServer, str]:
+    global _ACTIVE_SERVER, _ACTIVE_URL, _ACTIVE_TAILNET_SERVERS, _ACTIVE_TAILNET_URL
     if port is None:
         env_port = os.environ.get("ARETE_WORKER_PORT", "").strip()
         if env_port:
@@ -504,29 +653,54 @@ def start(port: int | None = None, *, poll_interval: float = 0.05, record_file: 
         daemon=True,
     )
     thread.start()
+    tailnet_servers: list[TlsWorkerServer] = []
+    t_url = ""
+    should_bind_tailnet = (
+        bool(bind_tailnet)
+        if bind_tailnet is not None
+        else (host is not None or (chosen_port != 0 and not paths.ISOLATED))
+    )
+    if should_bind_tailnet:
+        eff_tailnet_port = actual_port if tailnet_port is None else int(tailnet_port)
+        tailnet_servers, t_url = _start_tailnet_listeners(
+            eff_tailnet_port,
+            poll_interval=poll_interval,
+            host=host,
+        )
     with _STATE_LOCK:
         _ACTIVE_SERVER = server
         _ACTIVE_URL = url
+        _ACTIVE_TAILNET_SERVERS = tailnet_servers
+        _ACTIVE_TAILNET_URL = t_url
     if record_file:
-        _record_file(actual_port)
+        _record_file(actual_port, tailnet_url_str=t_url)
         atexit.register(_forget_file)
     return server, url
 
 
 def stop(server: WorkerServer | None = None) -> None:
-    global _ACTIVE_SERVER, _ACTIVE_URL
+    global _ACTIVE_SERVER, _ACTIVE_URL, _ACTIVE_TAILNET_SERVERS, _ACTIVE_TAILNET_URL
     leases.wake_all()
     run_streams.notify_all()
+    tailnet_targets: list[TlsWorkerServer] = []
     with _STATE_LOCK:
         target = server or _ACTIVE_SERVER
         if target is _ACTIVE_SERVER:
             _ACTIVE_SERVER = None
             _ACTIVE_URL = ""
+            tailnet_targets = list(_ACTIVE_TAILNET_SERVERS)
+            _ACTIVE_TAILNET_SERVERS = []
+            _ACTIVE_TAILNET_URL = ""
     if target is not None:
         with contextlib.suppress(OSError):
             target.shutdown()
         with contextlib.suppress(OSError):
             target.server_close()
+    for tsrv in tailnet_targets:
+        with contextlib.suppress(OSError):
+            tsrv.shutdown()
+        with contextlib.suppress(OSError):
+            tsrv.server_close()
     _forget_file()
 
 

@@ -271,9 +271,14 @@ def server_command() -> list[str]:
     return paths.cli_command("mcp-ask", flags=("-B",))
 
 
-def with_server(mcp_config: str, *, env: dict[str, str] | None = None) -> str:
+def with_server(mcp_config: str, *, env: dict[str, str] | None = None, remote: bool = False) -> str:
     found = json.loads(mcp_config) if mcp_config else {}
-    command = server_command()
+    if remote:
+        from . import remote_worker
+
+        command = remote_worker.mcp_ask_command()
+    else:
+        command = server_command()
     server_spec: dict[str, object] = {"command": command[0], "args": command[1:]}
     if env:
         server_spec["env"] = dict(env)
