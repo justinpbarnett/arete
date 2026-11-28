@@ -159,6 +159,8 @@ def view(row: dict) -> dict:
 def is_live(run_row: dict, conn=None) -> bool:
     if not run_row or run_row.get("status") != "running":
         return False
+    if record.is_foreign(run_row):
+        return False
     now_iso = util.iso()
     lease_id = run_row.get("lease_id")
     connect = (lambda: nullcontext(conn)) if conn is not None else foundation.reader
@@ -280,6 +282,10 @@ def settle_dead_on_lock(c, lock: str, *, now_iso: str | None = None) -> list[dic
     ]
     settled: list[dict] = []
     for row in rows:
+        if record.is_foreign(row):
+            if done := record.settle_foreign(row, conn=c):
+                settled.append(done)
+            continue
         if is_live(row, conn=c):
             raise control.Busy(f"run {row['id']}", run_id=row["id"])
         lease_id = row.get("lease_id")
@@ -785,18 +791,37 @@ def lapse(
 ) -> list[int]:
     if not paths.DB_FILE.is_file():
         return []
+    lapsed: list[int] = []
+    for row in run_store.runs_marked_running():
+        if record.is_foreign(row):
+            with foundation.reader() as rc:
+                has_leases = rc.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'leases'"
+                ).fetchone()
+                f_lids = (
+                    [
+                        int(r["id"])
+                        for r in rc.execute(
+                            "SELECT id FROM leases WHERE run_id = ? AND released IS NULL",
+                            (str(row["id"]),),
+                        )
+                    ]
+                    if has_leases
+                    else []
+                )
+            if record.settle_foreign(row) is not None:
+                lapsed.extend(f_lids)
     now = util.now()
     previous = _prev_tick_time(prev_tick)
     if previous is not None and (now - previous).total_seconds() > TTL_SECONDS:
         new_expires = util.iso(now + timedelta(seconds=TTL_SECONDS))
         with foundation.tx(fenced=False) as c:
             device_store.extend_all_open_leases(c, new_expires)
-        return []
+        return lapsed
 
     now_iso = util.iso(now)
     candidates = device_store.expired_open_leases(now_iso)
     hook = before_lapse if before_lapse is not None else _BEFORE_LAPSE
-    lapsed: list[int] = []
     for candidate in candidates:
         if hook is not None:
             hook(candidate)
@@ -808,6 +833,14 @@ def lapse(
             recheck_now = util.iso()
             if row is None or row["expires"] >= recheck_now:
                 continue
+            if row["run_id"]:
+                pre_run = c.execute("SELECT * FROM runs WHERE id = ?", (str(row["run_id"]),)).fetchone()
+                if pre_run is not None and pre_run["status"] == "running":
+                    rdict = run_store.run_row(pre_run)
+                    if record.is_foreign(rdict):
+                        record.settle_foreign(rdict, conn=c)
+                        lapsed.append(int(row["id"]))
+                        continue
             c.execute(
                 "UPDATE leases SET epoch = epoch + 1, released = ?, outcome = 'expired', "
                 "token_hash = '', version = version + 1 WHERE id = ?",
@@ -820,7 +853,6 @@ def lapse(
                 from . import run_streams
                 from .store import insights as insights_store
                 from .store import outbox as outbox_store
-                from .store import runs as run_store
 
                 rid = str(updated["run_id"])
                 run_row = c.execute("SELECT * FROM runs WHERE id = ?", (rid,)).fetchone()

@@ -321,6 +321,10 @@ class AgentRun:
         s = self.settings(role) if role else None
         if s and read_only:
             s = replace(s, step=step, tools=tuple(t for t in s.tools if t in READ_ONLY_TOOLS), mcp=(), session="fresh")
+        from . import worker_lease
+
+        if worker_lease.pause_requested(self.id):
+            raise runlimits.Parked("the instance is draining")
         if self.budget:
             self.budget.charge(step, s.step if s else role)
         if s:
@@ -7303,6 +7307,8 @@ def retry_scratch(days: float = 30) -> None:
 
 
 def tell_ticket_run_died(cfg: config.Config, row: dict) -> None:
+    if row.get("end_reason") == record.FOREIGN_END_REASON:
+        return
     from . import environment_gaps, zte
 
     if zte.reserved(str(row["issue"])):

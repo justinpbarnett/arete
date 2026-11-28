@@ -162,8 +162,10 @@ def answer_lock(chat_id: int) -> str:
 
 def send_v1(chat_id: int, text: str, *, queue_if_busy: bool = True) -> tuple[dict, dict | None, bool]:
     from . import factory_control, pins, principals
+    from .store import exports as exports_store
     from .store import factory as factory_state
 
+    exports_store.require_not_fenced()
     version = factory_state.admit()
     chat_row(chat_id)
     sessions.tell_chats()

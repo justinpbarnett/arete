@@ -1029,8 +1029,10 @@ def resume_factory_run(row):
 
 
 def resume(run_id: str, step: str = "", base_version=None, *, environment_release: str = "") -> dict:
+    from .store import exports as exports_store
     from .store import factory as factory_state
 
+    exports_store.require_not_fenced()
     factory_state.admit()
     with util.lock(STEER_LOCK, wait=True):
         cfg, repo, row = command_run(run_id, base_version)
@@ -1045,7 +1047,8 @@ def resume(run_id: str, step: str = "", base_version=None, *, environment_releas
                 if gone:
                     with events.collect_receipts() as recovered:
                         if settled := record.interrupt(row, base_version=base_version):
-                            pipeline.tell_ticket_run_died(cfg, settled)
+                            if settled.get("end_reason") != record.FOREIGN_END_REASON:
+                                pipeline.tell_ticket_run_died(cfg, settled)
                     if base_version is not None:
                         base_version += sum(subject == f"run:{run_id}" for _, subject, _ in recovered)
             row = run_store.run_get(run_id) or row
@@ -1100,8 +1103,10 @@ def resume(run_id: str, step: str = "", base_version=None, *, environment_releas
 
 
 def repair(run_id: str, base_version=None) -> dict:
+    from .store import exports as exports_store
     from .store import factory as factory_state
 
+    exports_store.require_not_fenced()
     factory_state.admit()
     with util.lock(STEER_LOCK, wait=True):
         cfg, repo, row = command_run(run_id, base_version)
@@ -1156,8 +1161,10 @@ def adaptive_action(row: dict, action: str) -> dict:
 
 
 def run_step(run_id: str, step: str, sets, base_version=None) -> dict:
+    from .store import exports as exports_store
     from .store import factory as factory_state
 
+    exports_store.require_not_fenced()
     factory_state.admit()
     with util.lock(STEER_LOCK, wait=True):
         cfg, repo, row = command_run(run_id, base_version)
@@ -1179,7 +1186,8 @@ def run_step(run_id: str, step: str, sets, base_version=None) -> dict:
             if not leases.is_live(row):
                 with events.collect_receipts() as recovered:
                     if settled := record.interrupt(row, base_version=base_version):
-                        pipeline.tell_ticket_run_died(cfg, settled)
+                        if settled.get("end_reason") != record.FOREIGN_END_REASON:
+                            pipeline.tell_ticket_run_died(cfg, settled)
                 if base_version is not None:
                     base_version += sum(subject == f"run:{run_id}" for _, subject, _ in recovered)
                 row = run_store.run_get(run_id) or row

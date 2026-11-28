@@ -1908,7 +1908,10 @@ def launch_async(
 ) -> tuple[str, object]:
     import concurrent.futures
 
+    from ..store import exports as exports_store
     from . import optimize
+
+    exports_store.require_not_fenced()
 
     slug = experiment_slug(raw_id)
     raw = _manifest_bytes_for(slug)

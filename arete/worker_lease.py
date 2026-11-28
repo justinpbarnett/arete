@@ -25,6 +25,15 @@ def current() -> AdoptedLease | None:
         return _CURRENT_LEASE
 
 
+def pause_requested(run_id: str = "") -> bool:
+    adopted = current()
+    if adopted is None:
+        return False
+    if run_id and adopted.run_id and adopted.run_id != run_id:
+        return False
+    return adopted.pause_requested
+
+
 class WorkerError(control.Refused):
     def __init__(self, status: int, code: str, message: str, *, epoch: int | None = None) -> None:
         super().__init__(message)
@@ -298,9 +307,15 @@ class AdoptedLease:
         self.heartbeat_seconds = max(0.05, min(float(leases.RENEW_SECONDS), float(heartbeat_seconds)))
         self.lost = False
         self.closed = False
+        self.pause_ref = ""
+        self._pause_requested = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.spool = run_streams.SpoolSender(client, run_id, token, header)
+
+    @property
+    def pause_requested(self) -> bool:
+        return self._pause_requested.is_set()
 
     @property
     def label(self) -> str:
@@ -440,13 +455,17 @@ class AdoptedLease:
                     if not self._stop.wait(timeout=1.0):
                         os._exit(143)
                 return
-            if status == 200 and (
-                data.get("stop_asked")
-                or any(ctrl.get("kind") == "stop" for ctrl in (data.get("controls") or ()))
-            ):
-                with suppress(OSError):
-                    os.kill(os.getpid(), signal.SIGTERM)
-                return
+            if status == 200:
+                controls = data.get("controls") or ()
+                if data.get("stop_asked") or any(ctrl.get("kind") == "stop" for ctrl in controls):
+                    with suppress(OSError):
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return
+                for ctrl in controls:
+                    if ctrl.get("kind") == "pause":
+                        payload = ctrl.get("payload")
+                        self.pause_ref = str(payload.get("ref") or "") if isinstance(payload, dict) else ""
+                        self._pause_requested.set()
             if self._stop.wait(timeout=min(1.0, self.heartbeat_seconds)):
                 return
 

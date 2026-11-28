@@ -88,6 +88,15 @@ class Refused(refusals.Invalid, ValueError):
     pass
 
 
+class Draining(Refused):
+    status = 409
+    code = "invalid_state"
+
+    def __init__(self, message: str = "the instance is draining") -> None:
+        self.details = {"state": "draining"}
+        super().__init__(message)
+
+
 class KeptFailure(Refused):
     pass
 

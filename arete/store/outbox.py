@@ -488,6 +488,13 @@ def due_candidates(now_iso: str, connect=reader) -> list[tuple[int, int]]:
 def claim_due(
     c, numeric_id: int, expected_version: int, now_iso: str, *, allow_bypass_fifo: bool = False
 ) -> tuple[dict, int] | None:
+    if (
+        c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").fetchone()
+        and c.execute(
+            "SELECT 1 FROM schema_meta WHERE key = 'moved_to' AND value IS NOT NULL AND value != ''"
+        ).fetchone()
+    ):
+        return None
     if allow_bypass_fifo:
         fifo_clause = (
             "AND (object = '' OR NOT EXISTS ("

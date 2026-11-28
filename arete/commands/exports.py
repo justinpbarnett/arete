@@ -4,23 +4,54 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from urllib.parse import quote
 
-from .. import client, exports, util
+from .. import client, config, exports, install, util
+
+
+def _configured_server_url() -> str:
+    try:
+        data = config.read_data()
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as err:
+        raise ValueError(f"cannot read config.toml: {err}") from None
+    return config.server_url(data)
 
 
 def cmd_export(args) -> int:
     body: dict[str, str] = {}
-    if args.move:
-        body["moved_to"] = args.move
+    is_move = args.move is not None
+    target_server: client.Server | None = None
+    if is_move:
+        if args.move:
+            body["moved_to"] = args.move
+        else:
+            try:
+                configured_url = _configured_server_url()
+            except (TypeError, ValueError) as err:
+                print(f"arete export: {err}", file=sys.stderr)
+                return 1
+            if not configured_url:
+                print("arete export: set [server] url in config.toml before running export --move", file=sys.stderr)
+                return 1
+            body["moved_to"] = configured_url
+        if not os.environ.get(client.ENV, "").strip():
+            with_local = None
+            try:
+                with_local = client.local_server()[0]
+            except client.Down:
+                with_local = None
+            target_server = with_local
     if args.label:
         body["label"] = args.label
     if args.runs_since:
         body["runs_since"] = args.runs_since
 
-    created = client.call("POST", "/api/v1/exports", body)
+    created = client.call("POST", "/api/v1/exports", body, where=target_server)
     exp = client.field(created, "export")
     exp_id = client.field(exp, "id", "export.id", kind=str)
     subject = client.field(exp, "subject", "export.subject", kind=str)
@@ -28,15 +59,16 @@ def cmd_export(args) -> int:
     since = created.get("seq")
 
     path = f"/api/v1/exports/{quote(exp_id, safe='')}"
-    current = client.field(client.call("GET", path), "export")
+    current = client.field(client.call("GET", path, where=target_server), "export")
     if current.get("state") in ("queued", "running"):
         client.wait_ver(
             subject,
             after_ver=ver,
             since=since,
             done=lambda ev: (ev.get("data") or {}).get("state") in ("done", "failed"),
+            where=target_server,
         )
-        current = client.field(client.call("GET", path), "export")
+        current = client.field(client.call("GET", path, where=target_server), "export")
 
     if current.get("state") != "done":
         err = current.get("error") or f"export {exp_id} ended in state {current.get('state')}"
@@ -45,7 +77,7 @@ def cmd_export(args) -> int:
 
     blob_sha = client.field(current, "blob", "export.blob", kind=str)
     manifest = client.field(current, "manifest", "export.manifest")
-    blob_resp = client.call("GET", f"/api/v1/blobs/{quote(blob_sha, safe='')}")
+    blob_resp = client.call("GET", f"/api/v1/blobs/{quote(blob_sha, safe='')}", where=target_server)
     blob = client.field(blob_resp, "blob")
     data_str = client.field(blob, "data", "blob.data", kind=str)
     encoding = str(blob.get("encoding") or "utf-8")
@@ -57,6 +89,11 @@ def cmd_export(args) -> int:
     tag = manifest.get("instance_tag") or "instance"
     out_path = Path(args.out).expanduser() if args.out else Path.cwd() / f"arete-{tag}-{exp_id}.tar"
     util.write_bytes_atomic(out_path, raw)
+
+    if is_move:
+        if install.serve_installed():
+            install.uninstall()
+        print("rollback: until the new host passes its checks, run `arete serve --adopt` and then `arete install` here")
 
     summary = {k: v for k, v in manifest.items() if k != "parts"}
     print(json.dumps(summary, indent=2, ensure_ascii=False))
@@ -79,7 +116,8 @@ def cmd_import(args) -> int:
 
 def register(sub) -> None:
     p = sub.add_parser("export", help="export this instance to a scrubbed .tar bundle")
-    p.add_argument("--move", default="", metavar="URL", help="fence this instance as moved to URL")
+    p.add_argument("--move", nargs="?", const="", default=None, metavar="URL",
+                   help="fence this instance as moved to [server] url (or URL) and uninstall the local serve")
     p.add_argument("--label", default="", metavar="TEXT", help="optional label for this export")
     p.add_argument("--runs-since", default="", metavar="TIME", help="omit run folders started before TIME")
     p.add_argument("--out", default="", metavar="FILE", help="output bundle path")
