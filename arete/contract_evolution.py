@@ -450,7 +450,7 @@ def compare(old, new):
     additive_roles = bool(old_roles and new_roles and set(old_roles) <= set(new_roles))
     old_charts, new_charts = _insight_charts_enum(old["operations"]), _insight_charts_enum(new["operations"])
     additive_insight_charts = bool(old_charts and new_charts and set(old_charts) <= set(new_charts))
-    adds_insight_validation = old.get("minor", 0) < 38 <= new.get("minor", 0)
+    adds_insight_validation = old.get("minor", 0) < 39 <= new.get("minor", 0)
     for name, before in sorted(old["operations"].items()):
         after = new["operations"].get(name)
         identity = f"{name} ({route(before)})"
