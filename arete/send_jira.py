@@ -16,11 +16,23 @@ def _parse_key(obj: str) -> str:
 
 
 def _client_for(item: dict) -> jira.Client:
+    from . import connectors, outbox_config
+
     cfg = config.load()
-    client = jira.Client.from_env(cfg.jira)
+    connector_id = ""
+    target_name = str(item.get("target") or "").strip()
+    if target_name and target_name != "jira":
+        try:
+            connector_id = outbox_config.target_for(target_name).connector
+        except ValueError as error:
+            raise connectors.ConnectorError(str(error)) from error
+    if connector_id and connector_id != "jira":
+        client = jira.Client.from_connector(connector_id, cfg.jira)
+    else:
+        client = jira.Client.from_env(cfg.jira)
     task_id = str(item.get("task_id") or "")
     repo_name = task_id.split(" ", 1)[0] if " " in task_id else ""
-    if repo_name:
+    if repo_name and not (connector_id and connector_id != "jira"):
         for repo in cfg.repos:
             if repo.name == repo_name and repo.jira_site and client.base != repo.jira_site:
                 raise jira.JiraError(f"{repo.name}: connected Jira site differs from the enrolled site")

@@ -6,6 +6,7 @@ import { visit } from "./ui-data.js";
 import { live, connectivity, readFault, runView, screenReads } from "./ui-live.js";
 import { applyQueue } from "./ui-run.js";
 import { observePromptSignals, retryPrompts, syncPrompts } from "./ui-prompts.js";
+import { observeAdwSignals, retryAdws, syncAdws } from "./ui-adws.js";
 import { startKeys, marks, screenKeys, pending, sheet, mode, connection, readRetry, activatePane } from "./ui-keys.js";
 import { configurePalette, globalCommands } from "./ui-palette.js";
 import { actions, dispatch } from "./ui-actions.js";
@@ -24,6 +25,7 @@ import "./ui-incidents.js";
 import { observeBoardSignals } from "./ui-board.js";
 import { observeTaskSignals } from "./ui-task.js";
 import { observeActivitySignals } from "./ui-task-activity.js";
+import { observeIntakeSignals } from "./ui-intake.js";
 import "./ui-settings-credentials.js";
 
 initSettingsPrefs();
@@ -53,10 +55,12 @@ function finish() {
 const retry = () => {
   feed.retry();
   if (route.value.screen === "prompts") retryPrompts();
+  if (route.value.screen === "adws") retryAdws();
 };
 
 effect(() => applyQueue(runView.value));
 effect(() => syncPrompts(route.value));
+effect(() => syncAdws(route.value));
 
 effect(() => {
   const selected = route.value;
@@ -66,12 +70,15 @@ effect(() => {
   observeBoardSignals();
   observeTaskSignals();
   observeActivitySignals();
+  observeIntakeSignals();
   const prompts = observePromptSignals();
+  const adws = observeAdwSignals();
   consoleOpen.value;
   const runFault = selected.screen === "run" && (runs.queueError || runs.detailError);
   const promptFault = selected.screen === "prompts" && Boolean(prompts.listError || prompts.detailError);
+  const adwFault = selected.screen === "adws" && Boolean(adws.list.error || adws.detail.error);
   connection.value = connectivity(latest, now.value);
-  readRetry.value = readFault(selected.screen, latest) || runFault || promptFault ? retry : null;
+  readRetry.value = readFault(selected.screen, latest) || runFault || promptFault || adwFault ? retry : null;
   render(h(Shell, { route: selected, snapshot: latest, resources: screenReads.value, now: now.value, retry, runs, prompts }), document.getElementById("app"));
   marks();
   normalizePrimary();

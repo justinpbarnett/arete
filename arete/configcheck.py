@@ -218,6 +218,8 @@ def _is_reach_change(kind: str, dotted: str, old_val: object, new_val: object) -
         return True
     if kind == "connector" and parts[0] in ("service", "driver", "account", "endpoint", "secrets", "options"):
         return True
+    if kind == "source" and parts[0] == "connector":
+        return True
     return kind == "target" and parts[0] in ("audience", "posts_as", "connector", "kinds")
 
 
@@ -321,7 +323,7 @@ def _validate_schema(kind: str, name: str, path: str, parsed: object, raw_bytes:
             problems.append(f"{where}: {error}")
     elif kind == "target" and isinstance(parsed, dict):
         try:
-            outbox_config.validate_target(name, parsed, where=where)
+            outbox_config._safe_name("target", name)
         except ValueError as error:
             problems.append(str(error))
     elif kind == "retention":
@@ -390,6 +392,7 @@ def _validate_references(
     config_dir: Path,
     *,
     staged_targets: dict[str, object] | None = None,
+    staged_connectors: dict[str, object] | None = None,
     extra_adws: set[str] | None = None,
     caller: str | None = None,
 ) -> tuple[list[str], list[dict[str, str]]]:
@@ -407,6 +410,19 @@ def _validate_references(
         _, bind_problems = connectors.validate_account_binding(conn_obj, caller=caller)
         for prob in bind_problems:
             problems.append(f"{where}: {prob}")
+        return problems, warnings
+    if kind == "target" and isinstance(parsed, dict):
+        from . import connectors
+
+        try:
+            with connectors.target_validation_context(
+                config_dir=config_dir,
+                caller=caller,
+                staged_connectors=staged_connectors,
+            ):
+                outbox_config.validate_target(name, parsed, where=where, config_dir=config_dir, caller=caller)
+        except ValueError as error:
+            problems.append(str(error))
         return problems, warnings
     if kind == "rule" and isinstance(parsed, dict):
         from . import intake_rules
@@ -498,6 +514,7 @@ def _validate_references(
                             f"{where}: drops required field(s) {', '.join(dropped)} from engine schema {name}"
                         )
     elif kind == "source" and isinstance(parsed, dict):
+        from . import connectors
         from . import sources as sources_mod
         from .store import db as foundation
         from .store import projects as projects_store
@@ -507,7 +524,18 @@ def _validate_references(
         if stype not in sources_mod.SOURCES:
             problems.append(f"{where}: source type {stype!r} is not one of {', '.join(sources_mod.SOURCES)}")
         else:
-            problems.extend(f"{where}: {p}" for p in sources_mod.SOURCES[stype].problems(parsed, None, cfg))
+            src_without_conn = {k: v for k, v in parsed.items() if k != "connector"}
+            problems.extend(f"{where}: {p}" for p in sources_mod.SOURCES[stype].problems(src_without_conn, None, cfg))
+            problems.extend(
+                connectors.source_connector_problems(
+                    str(stype),
+                    parsed,
+                    where=where,
+                    caller=caller,
+                    config_dir=config_dir,
+                    staged_connectors=staged_connectors,
+                )
+            )
         raw_line = parsed.get("line")
         if isinstance(raw_line, str) and raw_line.strip() and paths.DB_FILE.exists():
             lid = raw_line.strip()
@@ -519,25 +547,43 @@ def _validate_references(
                     elif row["archived"]:
                         problems.append(f"{where}: line '{lid}' is archived")
     elif kind == "loop" and isinstance(parsed, dict):
+        from . import connectors
+        from . import sources as sources_mod
         from .store import db as foundation
         from .store import projects as projects_store
 
         raw_sources = parsed.get("source")
-        if isinstance(raw_sources, list) and paths.DB_FILE.exists():
-            line_ids = [
-                entry["line"].strip()
-                for entry in raw_sources
-                if isinstance(entry, dict) and isinstance(entry.get("line"), str) and entry["line"].strip()
-            ]
-            if line_ids:
-                with foundation.reader() as conn:
-                    if projects_store.available(conn):
-                        for lid in line_ids:
-                            row = projects_store.get_line(conn, lid)
-                            if row is None:
-                                problems.append(f"{where}: unknown line '{lid}'")
-                            elif row["archived"]:
-                                problems.append(f"{where}: line '{lid}' is archived")
+        line_ids: list[str] = []
+        if isinstance(parsed.get("line"), str) and parsed["line"].strip():
+            line_ids.append(parsed["line"].strip())
+        if isinstance(raw_sources, list):
+            for idx, entry in enumerate(raw_sources):
+                if not isinstance(entry, dict):
+                    continue
+                if isinstance(entry.get("line"), str) and entry["line"].strip():
+                    line_ids.append(entry["line"].strip())
+                if sources_mod.is_file_ref(entry):
+                    continue
+                if entry.get("connector") is not None:
+                    problems.extend(
+                        connectors.source_connector_problems(
+                            str(entry.get("type") or ""),
+                            entry,
+                            where=f"{where}.source[{idx}]",
+                            caller=caller,
+                            config_dir=config_dir,
+                            staged_connectors=staged_connectors,
+                        )
+                    )
+        if line_ids and paths.DB_FILE.exists():
+            with foundation.reader() as conn:
+                if projects_store.available(conn):
+                    for lid in line_ids:
+                        row = projects_store.get_line(conn, lid)
+                        if row is None:
+                            problems.append(f"{where}: unknown line '{lid}'")
+                        elif row["archived"]:
+                            problems.append(f"{where}: line '{lid}' is archived")
     elif kind == "prompt" and isinstance(parsed, str):
         if not name.endswith(".append") and not path.startswith("layers/"):
             cfg_file = config_dir / "config.toml"
@@ -888,9 +934,9 @@ def find_delete_references(kind: str, name: str, config_dir: Path | None = None)
             except (foundation.NoDatabase, foundation.IncompatibleSchema):
                 pass
     elif kind == "connector":
-        for target_name, parsed in _iter_target_tomls(root):
-            if parsed.get("connector") == name:
-                refs.add(f"target:{target_name}")
+        from . import connectors
+
+        refs.update(connectors.delete_references(name, config_dir=root))
     elif kind == "adw" and not (paths.ENGINE_ADWS_DIR / f"{name}.toml").is_file():
         for route_name, parsed in _iter_route_tomls(root):
             for rule in parsed.get("rule", ()) if isinstance(parsed.get("rule"), list) else ():
@@ -1166,6 +1212,7 @@ def check(
     old_bytes: bytes | None = None,
     stop_after: int = 6,
     staged_targets: dict[str, object] | None = None,
+    staged_connectors: dict[str, object] | None = None,
     extra_adws: set[str] | None = None,
 ) -> dict:
     """Run configcheck stages 1..stop_after in order, stopping at the first failure."""
@@ -1246,6 +1293,7 @@ def check(
         parsed,
         root,
         staged_targets=staged_targets,
+        staged_connectors=staged_connectors,
         extra_adws=extra_adws,
         caller=author if caller is None else caller,
     )
@@ -1303,20 +1351,37 @@ def check_staged_files(staged_blobs: dict[str, bytes], root: Path) -> tuple[bool
     max_gate = "A"
     all_problems: list[str] = []
     staged_targets: dict[str, object] = {}
+    staged_connectors: dict[str, object] = {}
     extra_adws: set[str] = {
         classified[1]
         for rel in staged_blobs
         if (classified := configkinds.classify(rel)) is not None and classified[0] == "adw"
     }
+    from . import connectors
+
+    # Pre-parse staged connectors so staged targets/sources/loops can reference them.
+    for rel, raw in sorted(staged_blobs.items()):
+        classified = configkinds.classify(rel)
+        if classified is not None and classified[0] == "connector":
+            try:
+                text = raw.decode("utf-8")
+                parsed = tomllib.loads(text)
+                if isinstance(parsed, dict):
+                    staged_connectors[classified[1]] = connectors.validate_structure(
+                        classified[1], parsed, where=rel, raw_text=text
+                    )
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+                pass
     # Pre-parse staged targets so staged rules can reference them.
     for rel, raw in sorted(staged_blobs.items()):
         classified = configkinds.classify(rel)
         if classified is not None and classified[0] == "target":
             try:
                 parsed = tomllib.loads(raw.decode("utf-8"))
-                staged_targets[classified[1]] = outbox_config._target_from_data(
-                    classified[1], parsed, level="config", raw=raw, where=rel
-                )
+                with connectors.target_validation_context(config_dir=root, staged_connectors=staged_connectors):
+                    staged_targets[classified[1]] = outbox_config._target_from_data(
+                        classified[1], parsed, level="config", raw=raw, where=rel, config_dir=root
+                    )
             except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
                 pass
 
@@ -1338,6 +1403,7 @@ def check_staged_files(staged_blobs: dict[str, bytes], root: Path) -> tuple[bool
             old_bytes=old_bytes,
             stop_after=4,
             staged_targets=staged_targets,
+            staged_connectors=staged_connectors,
             extra_adws=extra_adws,
         )
         if not report["ok"]:

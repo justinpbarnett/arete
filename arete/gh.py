@@ -1243,6 +1243,8 @@ class Client:
         self._token = token
         self._app = app
         self._app_key_bytes = app_key_bytes
+        self._install_token: str | None = None
+        self.rate: dict[str, int | None] = {"remaining": None, "retry_after": None}
 
     @classmethod
     def from_connector(
@@ -1257,15 +1259,47 @@ class Client:
 
         return connectors.github_client(connector_id, cfg, caller=caller, config_dir=config_dir)
 
-    def _auth_header(self) -> str:
+    def _mint_installation_token(self) -> str:
+        if self._install_token:
+            return self._install_token
+        if self._app is None or not self._app.installation_id:
+            raise GhError(f"connector {self.connector_id!r} has no GitHub App installation_id")
+        reply = self.request(
+            "POST",
+            f"/app/installations/{_safe_target(self._app.installation_id, 'installation id')}/access_tokens",
+            body={},
+            use_app_jwt=True,
+        )
+        token = str((reply or {}).get("token") or "") if isinstance(reply, dict) else ""
+        if not token:
+            raise GhError(f"connector {self.connector_id!r} failed to mint GitHub App installation token")
+        self._install_token = token
+        return token
+
+    def _auth_header(self, *, path: str = "", use_app_jwt: bool = False) -> str:
         if self.mode == "app":
             if self._app is None:
                 raise GhError(f"connector {self.connector_id!r} has no GitHub App configuration")
-            jwt = app_jwt(self._app, key=self._app_key_bytes)
-            return f"Bearer {jwt}"
+            if use_app_jwt or path == "/app" or path.startswith("/app/"):
+                jwt = app_jwt(self._app, key=self._app_key_bytes)
+                return f"Bearer {jwt}"
+            return f"Bearer {self._mint_installation_token()}"
         if not self._token:
             raise GhError(f"connector {self.connector_id!r} has no GitHub token")
         return f"Bearer {self._token}"
+
+    def _record_rate(self, headers) -> None:
+        if headers is None:
+            return
+        raw_rem = headers.get("X-RateLimit-Remaining")
+        raw_ra = headers.get("Retry-After")
+        rem = int(raw_rem) if isinstance(raw_rem, str) and raw_rem.strip().isdigit() else None
+        ra = int(raw_ra) if isinstance(raw_ra, str) and raw_ra.strip().isdigit() else None
+        if rem is not None or ra is not None:
+            self.rate = {
+                "remaining": rem if rem is not None else self.rate.get("remaining"),
+                "retry_after": ra,
+            }
 
     def clone_token(self, repo: str) -> str:
         if self.mode == "default":
@@ -1281,7 +1315,16 @@ class Client:
             record_account=False,
         )
 
-    def request(self, method: str, path: str, params: dict | None = None, body=None):
+    def request(
+        self,
+        method: str,
+        path: str,
+        params: dict | None = None,
+        body=None,
+        *,
+        write: bool = False,
+        use_app_jwt: bool = False,
+    ):
         if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
             raise GhError(f"invalid GitHub API path: {path!r}")
         from .store import factory
@@ -1292,7 +1335,7 @@ class Client:
         schemes = _schemes_for_endpoint(self.endpoint)
         data = json.dumps(body).encode() if body is not None else None
         headers = {
-            "Authorization": self._auth_header(),
+            "Authorization": self._auth_header(path=path, use_app_jwt=use_app_jwt),
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "arete",
@@ -1305,10 +1348,14 @@ class Client:
         try:
             with open_fn(req, timeout=30) as res:
                 raw = res.read()
+                self._record_rate(getattr(res, "headers", None))
         except urllib.error.HTTPError as e:
-            raise GhError(f"github {method} {path}: HTTP {e.code}: {http_message(e)}") from None
+            self._record_rate(e.headers)
+            err_cls = GhUnsure if (write and e.code >= 500) else GhError
+            raise err_cls(f"github {method} {path}: HTTP {e.code}: {http_message(e)}") from None
         except OSError as e:
-            raise GhError(f"github {method} {path}: {getattr(e, 'reason', None) or e}") from None
+            err_cls = GhUnsure if write else GhError
+            raise err_cls(f"github {method} {path}: {getattr(e, 'reason', None) or e}") from None
         return json.loads(raw) if raw.strip() else None
 
     def get(self, path: str, **params):
@@ -1321,11 +1368,133 @@ class Client:
             return self.get("/app") or {}
         return self.get("/user") or {}
 
+    def default_branch(self, repo: str) -> str:
+        slug = _safe_repo(repo)
+        if self.mode == "default":
+            return default_branch(slug)
+        res = self.get(f"/repos/{slug}")
+        branch = str((res or {}).get("default_branch") or "") if isinstance(res, dict) else ""
+        return branch or "main"
+
+    def workflow_runs(self, repo: str, *, branch: str = "", status: str = "failure", limit: int = 10) -> list[dict]:
+        slug = _safe_repo(repo)
+        params: dict[str, object] = {"per_page": max(1, min(100, int(limit)))}
+        if branch:
+            params["branch"] = branch
+        if status:
+            params["status"] = status
+        res = self.request("GET", f"/repos/{slug}/actions/runs", params)
+        if isinstance(res, dict) and isinstance(res.get("workflow_runs"), list):
+            return list(res["workflow_runs"])[:limit]
+        return list(res)[:limit] if isinstance(res, list) else []
+
+    def dependabot_alerts(self, repo: str, *, state: str = "open", limit: int = 100) -> list[dict]:
+        slug = _safe_repo(repo)
+        if self.mode == "default":
+            return open_dependabot_alerts(slug)
+        res = self.request("GET", f"/repos/{slug}/dependabot/alerts", {"state": state, "per_page": limit})
+        return res if isinstance(res, list) else []
+
     def issues(self, repo: str, **params) -> list[dict]:
         slug = _safe_repo(repo)
         if self.mode == "default":
             return api_list(f"repos/{slug}/issues", params or None, strict=True)
         res = self.request("GET", f"/repos/{slug}/issues", params or None)
+        return res if isinstance(res, list) else []
+
+    def get_issue(self, repo: str, number: int) -> dict:
+        slug = _safe_repo(repo)
+        res = self.get(f"/repos/{slug}/issues/{int(number)}")
+        return res if isinstance(res, dict) else {}
+
+    def create_comment(self, repo: str, number: int, body: str) -> tuple[str, str]:
+        slug = _safe_repo(repo)
+        res = self.request(
+            "POST",
+            f"/repos/{slug}/issues/{int(number)}/comments",
+            body={"body": str(outgoing(body))},
+            write=True,
+        )
+        if not isinstance(res, dict) or res.get("id") is None:
+            raise GhUnsure("GitHub comment creation returned no comment id")
+        return str(res["id"]), str(res.get("html_url") or "")
+
+    def list_comments(self, repo: str, number: int, *, since: str = "", per_page: int = 100) -> list[dict]:
+        slug = _safe_repo(repo)
+        params: dict[str, object] = {"per_page": per_page}
+        if since:
+            params["since"] = since
+        res = self.request("GET", f"/repos/{slug}/issues/{int(number)}/comments", params)
+        return res if isinstance(res, list) else []
+
+    def create_reply(self, repo: str, number: int, comment_id: int, body: str) -> tuple[str, str]:
+        slug = _safe_repo(repo)
+        res = self.request(
+            "POST",
+            f"/repos/{slug}/pulls/{int(number)}/comments/{int(comment_id)}/replies",
+            body={"body": str(outgoing(body))},
+            write=True,
+        )
+        if not isinstance(res, dict) or res.get("id") is None:
+            raise GhUnsure("GitHub reply creation returned no comment id")
+        return str(res["id"]), str(res.get("html_url") or "")
+
+    def list_pull_comments(self, repo: str, number: int, *, since: str = "", per_page: int = 100) -> list[dict]:
+        slug = _safe_repo(repo)
+        params: dict[str, object] = {"per_page": per_page}
+        if since:
+            params["since"] = since
+        res = self.request("GET", f"/repos/{slug}/pulls/{int(number)}/comments", params)
+        return res if isinstance(res, list) else []
+
+    def create_issue(self, repo: str, title: str, body: str, *, labels: list[str] | None = None) -> tuple[str, str]:
+        slug = _safe_repo(repo)
+        payload: dict[str, object] = {
+            "title": outbound.screen(title),
+            "body": str(outgoing(body)),
+        }
+        if labels:
+            payload["labels"] = list(labels)
+        res = self.request("POST", f"/repos/{slug}/issues", body=payload, write=True)
+        if not isinstance(res, dict) or res.get("number") is None:
+            raise GhUnsure("GitHub issue creation returned no issue number")
+        return str(res["number"]), str(res.get("html_url") or "")
+
+    def edit_issue(self, repo: str, number: int, *, body: str | None = None, state: str | None = None) -> dict:
+        slug = _safe_repo(repo)
+        payload: dict[str, object] = {}
+        if body is not None:
+            payload["body"] = str(outgoing(body))
+        if state is not None:
+            payload["state"] = state
+        res = self.request("PATCH", f"/repos/{slug}/issues/{int(number)}", body=payload, write=True)
+        return res if isinstance(res, dict) else {}
+
+    def add_labels(self, repo: str, number: int, labels: list[str]) -> list[dict]:
+        slug = _safe_repo(repo)
+        res = self.request(
+            "POST",
+            f"/repos/{slug}/issues/{int(number)}/labels",
+            body={"labels": list(labels)},
+            write=True,
+        )
+        return res if isinstance(res, list) else []
+
+    def remove_label(self, repo: str, number: int, label: str) -> None:
+        slug = _safe_repo(repo)
+        try:
+            self.request(
+                "DELETE",
+                f"/repos/{slug}/issues/{int(number)}/labels/{quote(label, safe='')}",
+                write=True,
+            )
+        except GhError as err:
+            if "HTTP 404" not in str(err):
+                raise
+
+    def list_labels(self, repo: str, number: int) -> list[dict]:
+        slug = _safe_repo(repo)
+        res = self.get(f"/repos/{slug}/issues/{int(number)}/labels")
         return res if isinstance(res, list) else []
 
 

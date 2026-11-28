@@ -1330,43 +1330,45 @@ def delete_item(
         previous_version = int(live_row["ver"]) if live_row and live_row.get("ver") is not None else 0
         previous_content_version = f"{kind}/{name}@{hashlib.sha256(old_bytes).hexdigest()[:12]}"
         if report["gate"] == "C" and not presence_passed:
-            draft, _ = create_and_check(
-                kind,
-                name,
-                None,
-                author=actor,
-                path=rel,
-                base_version=effective_base,
-                why=why or f"delete {kind}/{name}",
-                run_check=True,
-            )
-            raise PresenceRequired(draft, report)
-        draft, check_report = create_and_check(
-            kind,
-            name,
-            None,
-            author=actor,
+            raise PresenceRequired({"id": "", "kind": kind, "name": name, "path": rel, "gate": "C"}, report)
+        diff_text = _unified_diff(rel, old_bytes, None)
+        draft_num = add(
+            kind=kind,
+            name=name,
+            origin=configrepo.origin_of(rel),
             path=rel,
-            base_version=effective_base,
+            base_version=str(effective_base),
+            body=None,
+            diff=diff_text,
+            author=actor,
             why=why or f"delete {kind}/{name}",
-            run_check=True,
+            gate=report["gate"],
+            check_report=report,
+            validator=str(report.get("validator") or ""),
+            state="valid",
+            evidence=[],
         )
-        if not check_report or not check_report["ok"]:
-            problems = [p for st in (check_report or {}).get("stages", ()) for p in st.get("problems", ())]
-            raise contract.Problem("validation", "; ".join(problems) or f"Delete draft {draft['id']} failed check.")
-        activated = activate(
-            draft["id"],
-            actor,
-            effective_base,
-            idem=idem,
-            presence_passed=presence_passed,
+        del_id = format_id(draft_num)
+        live_blob = configrepo._live_blob(root, rel)
+        commit_sha = configrepo.commit(
+            {rel: None},
+            {rel: live_blob},
+            actor=actor,
             source="draft",
+            idem=idem,
+            note=why or f"delete {kind}/{name}",
+            draft_id=del_id,
+            activate_c=(report["gate"] == "C" and presence_passed),
             fence=owned,
         )
+        with foundation.tx() as c, principals.acting(actor):
+            finalize_activated_draft(c, del_id, commit_sha)
+        new_ver = _live_ver_for(kind, name, rel)
+        updated = get(draft_num)
     return {
-        "draft": activated["draft"],
-        "commit": activated["commit"],
-        "version": activated["version"],
+        "draft": public(updated),
+        "commit": commit_sha,
+        "version": new_ver,
         "tombstone": f"{kind}/{name}{config_store.DELETED_SUFFIX}",
         "previous_version": previous_version,
         "previous_content_version": previous_content_version,
@@ -1471,14 +1473,15 @@ def rollback(
             updated = get(draft_num)
         return {"draft": public(updated), "commit": commit_sha, "version": new_ver}
 
-    found = configitems.item_or_historical(kind, name)
-    if str(to).strip() in ("0", "absent"):
+    with configrepo.writer_lock(fence) as owned:
+        configrepo.ensure_repo(fence=owned)
+        configrepo.reconcile(fence=owned)
+        found = configitems.item_or_historical(kind, name)
         rel = found["path"]
-        with configrepo.writer_lock(fence) as owned:
-            configrepo.ensure_repo(fence=owned)
-            configrepo.reconcile(fence=owned)
-            lookup_kind = "step_settings" if kind == "attention" else kind
-            live_row = config_store.live_item(lookup_kind, name) or config_store.live_by_path(rel)
+        if str(to).strip() in ("0", "absent"):
+            from . import configcheck
+
+            live_row = _current_ver_row(kind, name, rel)
             live_ver = int(live_row["ver"]) if live_row and live_row.get("ver") is not None else 0
             if not _matches_base_version(base_version, live_ver, live_row):
                 raise contract.Problem(
@@ -1486,6 +1489,22 @@ def rollback(
                     f"Config item {kind}/{name} is at version {live_ver}, not {base_version}.",
                     current={"kind": kind, "name": name, "version": live_ver},
                 )
+            refs = configcheck.find_delete_references(kind, name, root)
+            if refs:
+                raise contract.Problem(
+                    "referenced",
+                    f"Config item {kind}/{name} is still referenced: {', '.join(refs)}.",
+                    references=refs,
+                )
+            old_bytes = configrepo.live_bytes(rel, root) if configrepo.is_repo(root) else None
+            del_report = configcheck.check(
+                kind, name, rel, None, author=actor, caller=actor, config_dir=root, old_bytes=old_bytes
+            )
+            if not del_report["ok"]:
+                problems = [p for st in del_report["stages"] for p in st.get("problems", ())]
+                raise contract.Problem("validation", "; ".join(problems) or f"Rollback delete check failed for {kind}/{name}.")
+            if del_report["gate"] == "C" and not presence_passed:
+                raise PresenceRequired({"id": "", "kind": kind, "name": name, "path": rel, "gate": "C"}, del_report)
             live_blob = configrepo._live_blob(root, rel)
             draft_num = add(
                 kind=kind,
@@ -1497,7 +1516,7 @@ def rollback(
                 diff="",
                 author=actor,
                 why=f"rollback to {to}",
-                gate="B",
+                gate=del_report["gate"],
                 state="valid",
             )
             revert_id = format_id(draft_num)
@@ -1509,46 +1528,85 @@ def rollback(
                 idem=idem,
                 note=f"rollback {kind}/{name} to {to}",
                 draft_id=revert_id,
-                activate_c=presence_passed,
+                activate_c=(del_report["gate"] == "C" and presence_passed),
                 fence=owned,
             )
             with foundation.tx() as c, principals.acting(actor):
                 finalize_activated_draft(c, revert_id, commit_sha)
             new_ver = _live_ver_for(kind, name, rel)
             updated = get(draft_num)
-        return {"draft": public(updated), "commit": commit_sha, "version": new_ver}
+            return {"draft": public(updated), "commit": commit_sha, "version": new_ver}
 
-    if configitems.is_tombstone_selector(found, str(to)):
-        raise contract.Problem(
-            "validation",
-            f"Version {to} of {kind}/{name} is a deletion tombstone and cannot be rolled back to as file bytes.",
+        if configitems.is_tombstone_selector(found, str(to)):
+            raise contract.Problem(
+                "validation",
+                f"Version {to} of {kind}/{name} is a deletion tombstone and cannot be rolled back to as file bytes.",
+            )
+        live_row = _current_ver_row(kind, name, rel)
+        live_ver = int(live_row["ver"]) if live_row and live_row.get("ver") is not None else 0
+        if not _matches_base_version(base_version, live_ver, live_row):
+            raise contract.Problem(
+                "version_conflict",
+                f"Config item {kind}/{name} is at version {live_ver}, not {base_version}.",
+                current={"kind": kind, "name": name, "version": live_ver},
+            )
+        target = configitems.read(found, version=str(to))
+        content = target["content"]
+        if not isinstance(content, str):
+            raise contract.Problem("validation", f"Cannot roll back non-text config item {kind}/{name}.")
+        from . import configcheck
+
+        old_bytes = configrepo.live_bytes(rel, root) if configrepo.is_repo(root) else None
+        pre_report = configcheck.check(
+            kind,
+            name,
+            rel,
+            content,
+            author=actor,
+            caller=actor,
+            config_dir=root,
+            old_bytes=old_bytes,
         )
-    target = configitems.read(found, version=str(to))
-    content = target["content"]
-    if not isinstance(content, str):
-        raise contract.Problem("validation", f"Cannot roll back non-text config item {kind}/{name}.")
-    draft, report = create_and_check(
-        kind,
-        name,
-        content,
-        author=actor,
-        path=found["path"],
-        base_version=base_version,
-        why=f"rollback to {to}",
-        run_check=True,
-    )
-    if not report or not report["ok"]:
-        problems = [p for st in (report or {}).get("stages", ()) for p in st.get("problems", ())]
-        raise contract.Problem("validation", "; ".join(problems) or f"Rollback draft {draft['id']} failed check.")
-    return activate(
-        draft["id"],
-        actor,
-        base_version,
-        idem=idem,
-        presence_passed=presence_passed,
-        source="revert",
-        fence=fence,
-    )
+        if not pre_report["ok"]:
+            problems = [p for st in pre_report["stages"] for p in st.get("problems", ())]
+            raise contract.Problem("validation", "; ".join(problems) or f"Rollback check failed for {kind}/{name}.")
+        if pre_report["gate"] == "C" and not presence_passed:
+            raise PresenceRequired({"id": "", "kind": kind, "name": name, "path": rel, "gate": "C"}, pre_report)
+        diff_text = _unified_diff(rel, old_bytes, content)
+        draft_num = add(
+            kind=kind,
+            name=name,
+            origin=configrepo.origin_of(rel),
+            path=rel,
+            base_version=str(base_version),
+            body=content,
+            diff=diff_text,
+            author=actor,
+            why=f"rollback to {to}",
+            gate=pre_report["gate"],
+            check_report=pre_report,
+            validator=str(pre_report.get("validator") or ""),
+            state="valid",
+            evidence=[],
+        )
+        revert_id = format_id(draft_num)
+        live_blob = configrepo._live_blob(root, rel)
+        commit_sha = configrepo.commit(
+            {rel: content.encode("utf-8")},
+            {rel: live_blob},
+            actor=actor,
+            source="revert",
+            idem=idem,
+            note=f"rollback {kind}/{name} to {to}",
+            draft_id=revert_id,
+            activate_c=(pre_report["gate"] == "C" and presence_passed),
+            fence=owned,
+        )
+        with foundation.tx() as c, principals.acting(actor):
+            finalize_activated_draft(c, revert_id, commit_sha)
+        new_ver = _live_ver_for(kind, name, rel)
+        updated = get(draft_num)
+        return {"draft": public(updated), "commit": commit_sha, "version": new_ver}
 
 
 def _resolve_try_step(spec: object) -> tuple[str, str, str, int | None]:

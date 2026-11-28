@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 
 from . import gh, outbound
@@ -95,6 +96,21 @@ def resolve(target: str, kind: str, obj: str = "") -> Sender:
     _ensure_builtins()
     connector = connector_of(target, obj)
     sender = REGISTRY.get((connector, kind))
+    if sender is None and isinstance(target, str) and target.strip():
+        from . import connectors, outbox_config
+
+        conn_id = target.strip()
+        with suppress(ValueError):
+            conn_id = outbox_config.target_for(conn_id).connector
+        if (conn_id, kind) in REGISTRY:
+            sender = REGISTRY.get((conn_id, kind))
+        else:
+            try:
+                conn_obj = connectors.load_connector(conn_id)
+            except connectors.ConnectorError:
+                conn_obj = None
+            if conn_obj is not None:
+                sender = REGISTRY.get((conn_obj.service, kind))
     if sender is None:
         raise ValueError(f"no outbox sender for {connector or target!r} kind {kind!r}")
     return sender

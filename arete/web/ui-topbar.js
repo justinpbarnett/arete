@@ -234,6 +234,9 @@ export function breadcrumbs(route, page, runs) {
   } else if (screen === "task") {
     crumbs.push(["Board", "#board"]);
     if (path[0]) crumbs.push([path[0], route.hash ?? "#board"]);
+  } else if (screen === "intake") {
+    crumbs.push(["Intake", "#intake"]);
+    if (path[0]) crumbs.push([path[0], route.hash ?? "#intake"]);
   } else if (screen === "settings") {
     crumbs.push(["Settings", "#settings"]);
     if (page?.focus) crumbs.push([page.focus, route.hash ?? "#settings"]);

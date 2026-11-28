@@ -5,17 +5,21 @@ import json
 import re
 import sqlite3
 import tomllib
+from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import config, configkinds, configschema, paths, secretstore, send_push, util
+from . import config, configkinds, configrepo, configschema, paths, secretstore, send_push, util
 from .store import config as config_store
 from .store import credentials as cred_store
 from .store import db as foundation
 
 SUPPORTED_SERVICES = frozenset(("github", "jira"))
 PROTECTED_CONNECTORS = frozenset(("github", "jira"))
+BUILTIN_TARGET_CONNECTORS = frozenset(("git", "loop", "email"))
 SERVICE_MODES: dict[str, frozenset[str]] = {
     "github": frozenset(("app", "api_key", "token", "pat", "oauth", "cli")),
     "jira": frozenset(("api_key", "token", "oauth")),
@@ -53,6 +57,30 @@ _FORBIDDEN_KEY_NAMES = frozenset((
 
 class ConnectorError(RuntimeError):
     pass
+
+
+class UnreadableReferencesError(ConnectorError):
+    """Raised when authoritative connector reference coverage cannot be read cleanly."""
+
+
+_TARGET_VALIDATION_CTX: ContextVar[
+    tuple[Path | None, str | None, Mapping[str, Connector] | None, bool] | None
+] = ContextVar("connector_target_validation_ctx", default=None)
+
+
+@contextmanager
+def target_validation_context(
+    *,
+    config_dir: Path | None = None,
+    caller: str | None = None,
+    staged_connectors: Mapping[str, Connector] | None = None,
+    allow_disabled: bool = False,
+):
+    tok = _TARGET_VALIDATION_CTX.set((config_dir, caller, staged_connectors, allow_disabled))
+    try:
+        yield
+    finally:
+        _TARGET_VALIDATION_CTX.reset(tok)
 
 
 @dataclass(frozen=True)
@@ -927,7 +955,296 @@ def _default_connector_status(connector: Connector, *, caller: str | None = None
     return "ready", True, [], acct_list[0] if acct_list else None
 
 
-def connector_view(connector: Connector, *, caller: str | None = None) -> dict:
+def _parse_authoritative_toml(raw: bytes, label: str) -> dict[str, object]:
+    try:
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise UnreadableReferencesError(f"unreadable authoritative config {label}: {error}") from error
+    if not isinstance(parsed, dict):
+        raise UnreadableReferencesError(f"unreadable authoritative config {label}: expected a TOML table")
+    return parsed
+
+
+def _read_disk_toml_bytes(file: Path, label: str) -> bytes:
+    try:
+        return file.read_bytes()
+    except OSError as error:
+        raise UnreadableReferencesError(f"unreadable authoritative config {label}: {error}") from error
+
+
+def _source_binding_connector(entry: dict[str, object]) -> str | None:
+    raw_conn = entry.get("connector")
+    if isinstance(raw_conn, str) and raw_conn.strip():
+        cid = raw_conn.strip()
+        if entry.get("type") == "log" and entry.get("feeds") == "miner" and cid == "file":
+            return None
+        return cid
+    stype = str(entry.get("type") or "").strip()
+    if stype in ("github", "jira"):
+        return stype
+    if stype == "closed-specs":
+        tracker_name = str(entry.get("tracker") or "").strip()
+        if tracker_name in ("github", "jira"):
+            return tracker_name
+    return None
+
+
+def _loop_name_from_rel(rel: str) -> str | None:
+    parts = rel.split("/")
+    if len(parts) == 3 and parts[0] == "loops" and parts[2] == "loop.toml":
+        return parts[1]
+    if len(parts) == 5 and parts[0] == "layers" and parts[2] == "loops" and parts[4] == "loop.toml":
+        return f"{parts[1]}/{parts[3]}"
+    return None
+
+
+def _is_ref_bearing_rel(rel: str) -> bool:
+    if rel == "config.toml":
+        return True
+    parts = rel.split("/")
+    if len(parts) == 2 and parts[0] in ("sources", "targets") and parts[1].endswith(".toml"):
+        return True
+    if len(parts) == 3 and parts[0] == "layers" and parts[2] == "config.toml":
+        return True
+    return _loop_name_from_rel(rel) is not None
+
+
+def _extract_config_connectors(parsed: dict[str, object]) -> set[str]:
+    found: set[str] = set()
+    if isinstance(parsed.get("connector"), str) and parsed["connector"].strip():
+        found.add(parsed["connector"].strip())
+    for key in ("repo", "triage", "sources", "targets"):
+        val = parsed.get(key)
+        if isinstance(val, list):
+            for entry in val:
+                if isinstance(entry, dict) and isinstance(entry.get("connector"), str) and entry["connector"].strip():
+                    found.add(entry["connector"].strip())
+        elif isinstance(val, dict):
+            if isinstance(val.get("connector"), str) and val["connector"].strip():
+                found.add(val["connector"].strip())
+            for sub in val.values():
+                if isinstance(sub, dict) and isinstance(sub.get("connector"), str) and sub["connector"].strip():
+                    found.add(sub["connector"].strip())
+    return found
+
+
+def scan_authoritative_references(
+    config_dir: Path | None = None,
+    *,
+    extra_files: Mapping[str, bytes | None] | None = None,
+) -> dict[str, dict[str, list[str]]]:
+    """Fail-closed authoritative reader bridge for connector references across sources, loops, targets, and configs."""
+    from . import sources as sources_mod
+
+    root = (config_dir or paths.CONFIG_DIR).resolve()
+    files: dict[str, bytes] = {}
+    if configrepo.is_repo(root):
+        try:
+            live_tree = configrepo.live_tree_files(root)
+        except Exception as error:
+            raise UnreadableReferencesError(f"cannot read live config tree: {error}") from error
+        for rel, raw in sorted(live_tree.items()):
+            if _is_ref_bearing_rel(rel):
+                files[rel] = raw
+
+    disk_candidates: list[tuple[str, Path]] = []
+    for folder_name in ("sources", "targets"):
+        folder = root / folder_name
+        if folder.is_dir():
+            for file in sorted(folder.glob("*.toml")):
+                if file.is_symlink():
+                    continue
+                disk_candidates.append((f"{folder_name}/{file.name}", file))
+    loops_dir = root / "loops"
+    if loops_dir.is_dir():
+        for file in sorted(loops_dir.glob("*/loop.toml")):
+            if file.is_symlink():
+                continue
+            disk_candidates.append((f"loops/{file.parent.name}/loop.toml", file))
+    layers_dir = root / "layers"
+    if layers_dir.is_dir():
+        for file in sorted(layers_dir.glob("*/loops/*/loop.toml")):
+            if file.is_symlink():
+                continue
+            repo_name = file.parents[2].name
+            disk_candidates.append((f"layers/{repo_name}/loops/{file.parent.name}/loop.toml", file))
+        for file in sorted(layers_dir.glob("*/config.toml")):
+            if file.is_symlink():
+                continue
+            disk_candidates.append((file.relative_to(root).as_posix(), file))
+    cfg_file = root / "config.toml"
+    if cfg_file.exists() and not cfg_file.is_symlink():
+        disk_candidates.append(("config.toml", cfg_file))
+
+    overlay = dict(extra_files or {})
+    for rel, file in disk_candidates:
+        if rel in overlay:
+            continue
+        raw = _read_disk_toml_bytes(file, rel)
+        _parse_authoritative_toml(raw, rel)
+        if rel not in files:
+            files[rel] = raw
+
+    for rel, maybe_raw in sorted(overlay.items()):
+        if not _is_ref_bearing_rel(rel):
+            continue
+        if maybe_raw is None:
+            files.pop(rel, None)
+        else:
+            files[rel] = maybe_raw
+
+    by_connector: dict[str, dict[str, set[str]]] = {}
+
+    def _bucket(cid: str) -> dict[str, set[str]]:
+        return by_connector.setdefault(
+            cid,
+            {"sources": set(), "loops": set(), "targets": set(), "configs": set()},
+        )
+
+    user_targets: set[str] = set()
+    for rel, raw in sorted(files.items()):
+        parsed = _parse_authoritative_toml(raw, rel)
+        if rel.startswith("sources/") and rel.endswith(".toml"):
+            sid = Path(rel).stem
+            cid = _source_binding_connector(parsed)
+            if cid:
+                _bucket(cid)["sources"].add(sid)
+        elif rel.startswith("targets/") and rel.endswith(".toml"):
+            tname = Path(rel).stem
+            user_targets.add(tname)
+            raw_conn = parsed.get("connector")
+            if isinstance(raw_conn, str) and raw_conn.strip():
+                _bucket(raw_conn.strip())["targets"].add(tname)
+        elif (loop_name := _loop_name_from_rel(rel)) is not None:
+            raw_sources = parsed.get("source")
+            if raw_sources is not None and not isinstance(raw_sources, list):
+                raise UnreadableReferencesError(f"unreadable authoritative config {rel}: source must be a list")
+            for entry in raw_sources or ():
+                if not isinstance(entry, dict):
+                    raise UnreadableReferencesError(f"unreadable authoritative config {rel}: source entry must be a table")
+                if sources_mod.is_file_ref(entry):
+                    continue
+                sid = sources_mod.table_source_id(loop_name, entry)
+                cid = _source_binding_connector(entry)
+                if cid:
+                    _bucket(cid)["sources"].add(sid)
+                    _bucket(cid)["loops"].add(loop_name)
+        elif rel == "config.toml" or rel.endswith("/config.toml"):
+            for cid in _extract_config_connectors(parsed):
+                _bucket(cid)["configs"].add(rel)
+
+    # Include non-overridden engine default targets (e.g. github, jira).
+    defaults_targets = paths.DEFAULTS_DIR / "targets"
+    if defaults_targets.is_dir():
+        for file in sorted(defaults_targets.glob("*.toml")):
+            if not file.is_file() or file.stem in user_targets:
+                continue
+            parsed = _parse_authoritative_toml(_read_disk_toml_bytes(file, f"defaults/targets/{file.name}"), file.name)
+            raw_conn = parsed.get("connector")
+            if isinstance(raw_conn, str) and raw_conn.strip():
+                _bucket(raw_conn.strip())["targets"].add(file.stem)
+
+    # Also scan configured external loop_dirs if present on disk.
+    seen_disk = {str((root / rel).resolve()) for rel in files}
+    cfg, _ = config.load_or_problem()
+    for loop_dir in cfg.loop_dirs:
+        if not loop_dir.is_dir():
+            continue
+        for file in sorted(loop_dir.rglob("loop.toml")):
+            if file.is_symlink():
+                continue
+            resolved = str(file.resolve())
+            if resolved in seen_disk:
+                continue
+            label = str(file)
+            parsed = _parse_authoritative_toml(_read_disk_toml_bytes(file, label), label)
+            loop_name = file.parent.name
+            raw_sources = parsed.get("source")
+            if raw_sources is not None and not isinstance(raw_sources, list):
+                raise UnreadableReferencesError(f"unreadable authoritative config {label}: source must be a list")
+            for entry in raw_sources or ():
+                if not isinstance(entry, dict):
+                    raise UnreadableReferencesError(f"unreadable authoritative config {label}: source entry must be a table")
+                if sources_mod.is_file_ref(entry):
+                    continue
+                sid = sources_mod.table_source_id(loop_name, entry)
+                cid = _source_binding_connector(entry)
+                if cid:
+                    _bucket(cid)["sources"].add(sid)
+                    _bucket(cid)["loops"].add(loop_name)
+
+    return {
+        cid: {k: sorted(v) for k, v in buckets.items()}
+        for cid, buckets in sorted(by_connector.items())
+    }
+
+
+def delete_references(
+    connector_id: str,
+    *,
+    config_dir: Path | None = None,
+    extra_files: Mapping[str, bytes | None] | None = None,
+) -> list[str]:
+    """Return authoritative blocker reference strings for deleting connector_id, failing closed if unreadable."""
+    try:
+        all_refs = scan_authoritative_references(config_dir=config_dir, extra_files=extra_files)
+    except UnreadableReferencesError as error:
+        return [f"unreadable:{error}"]
+    entry = all_refs.get(connector_id)
+    if not entry:
+        return []
+    refs: list[str] = []
+    refs.extend(f"source:{sid}" for sid in entry["sources"])
+    refs.extend(f"loop:{loop_name}" for loop_name in entry["loops"])
+    refs.extend(f"target:{tname}" for tname in entry["targets"])
+    refs.extend(f"config:{rel}" for rel in entry["configs"])
+    return sorted(dict.fromkeys(refs))
+
+
+def _resolve_ref_coverage(config_dir: Path | None) -> tuple[dict[str, dict[str, list[str]]] | None, str | None]:
+    try:
+        return scan_authoritative_references(config_dir=config_dir), None
+    except UnreadableReferencesError as error:
+        return None, str(error)
+
+
+def _apply_reference_fields(
+    view: dict,
+    connector_id: str,
+    ref_map: dict[str, dict[str, list[str]]] | None,
+    ref_error: str | None,
+) -> dict:
+    if ref_error is not None or ref_map is None:
+        problems = list(dict.fromkeys([*view["problems"], ref_error or "connector reference coverage is unreadable"]))
+        return {
+            **view,
+            "usable": False,
+            "problems": problems,
+            "references_ok": False,
+            "source_count": None,
+            "sources": None,
+            "targets": None,
+        }
+    bucket = ref_map.get(connector_id) or {"sources": [], "targets": []}
+    src_list = list(bucket.get("sources") or ())
+    tgt_list = list(bucket.get("targets") or ())
+    return {
+        **view,
+        "references_ok": True,
+        "source_count": len(src_list),
+        "sources": src_list,
+        "targets": tgt_list,
+    }
+
+
+def connector_view(
+    connector: Connector,
+    *,
+    caller: str | None = None,
+    config_dir: Path | None = None,
+    ref_map: dict[str, dict[str, list[str]]] | None = None,
+    ref_error: str | None = None,
+) -> dict:
     if connector.protected and not connector.account:
         status, usable, problems, acct_summary = _default_connector_status(connector, caller=caller)
     else:
@@ -944,7 +1261,9 @@ def connector_view(connector: Connector, *, caller: str | None = None) -> dict:
         else:
             status = acct_summary["status"] if acct_summary["status"] != "ready" else "invalid"
             usable = False
-    return {
+    if ref_map is None and ref_error is None:
+        ref_map, ref_error = _resolve_ref_coverage(config_dir)
+    base = {
         "id": connector.id,
         "name": connector.name,
         "service": connector.service,
@@ -964,13 +1283,15 @@ def connector_view(connector: Connector, *, caller: str | None = None) -> dict:
         "problems": problems,
         "account_status": acct_summary,
     }
+    return _apply_reference_fields(base, connector.id, ref_map, ref_error)
 
 
 def list_connector_views(*, caller: str | None = None, config_dir: Path | None = None) -> list[dict]:
+    root = (config_dir or paths.CONFIG_DIR).resolve()
+    ref_map, ref_error = _resolve_ref_coverage(root)
     found: dict[str, dict] = {}
     for cid, conn_obj in _load_default_connectors().items():
-        found[cid] = connector_view(conn_obj, caller=caller)
-    root = (config_dir or paths.CONFIG_DIR).resolve()
+        found[cid] = connector_view(conn_obj, caller=caller, config_dir=root, ref_map=ref_map, ref_error=ref_error)
     folder = root / "connectors"
     if folder.is_dir():
         for file in sorted(folder.glob("*.toml")):
@@ -982,11 +1303,13 @@ def list_connector_views(*, caller: str | None = None, config_dir: Path | None =
             rel = f"connectors/{file.name}"
             try:
                 conn_obj = load_connector(cid, config_dir=root)
-                found[cid] = connector_view(conn_obj, caller=caller)
+                found[cid] = connector_view(
+                    conn_obj, caller=caller, config_dir=root, ref_map=ref_map, ref_error=ref_error
+                )
             except ConnectorError as error:
                 raw = file.read_bytes() if file.is_file() else b""
                 ver, cv = _live_meta(cid, rel, raw, level="config")
-                found[cid] = {
+                invalid_view = {
                     "id": cid,
                     "name": cid,
                     "service": "",
@@ -1006,6 +1329,7 @@ def list_connector_views(*, caller: str | None = None, config_dir: Path | None =
                     "problems": [str(error)],
                     "account_status": None,
                 }
+                found[cid] = _apply_reference_fields(invalid_view, cid, ref_map, ref_error)
     return [found[key] for key in sorted(found)]
 
 
@@ -1018,12 +1342,15 @@ def get_connector_view(
     if not isinstance(connector_id, str) or not _NAME_RE.fullmatch(connector_id):
         return None
     root = (config_dir or paths.CONFIG_DIR).resolve()
+    ref_map, ref_error = _resolve_ref_coverage(root)
     user_file = root / "connectors" / f"{connector_id}.toml"
     if connector_id in PROTECTED_CONNECTORS:
         defaults = _load_default_connectors()
         if connector_id not in defaults:
             return None
-        return connector_view(defaults[connector_id], caller=caller)
+        return connector_view(
+            defaults[connector_id], caller=caller, config_dir=root, ref_map=ref_map, ref_error=ref_error
+        )
     if not user_file.is_file() or user_file.is_symlink():
         return None
     try:
@@ -1032,7 +1359,7 @@ def get_connector_view(
         raw = user_file.read_bytes()
         rel = f"connectors/{connector_id}.toml"
         ver, cv = _live_meta(connector_id, rel, raw, level="config")
-        return {
+        invalid_view = {
             "id": connector_id,
             "name": connector_id,
             "service": "",
@@ -1052,7 +1379,8 @@ def get_connector_view(
             "problems": [str(error)],
             "account_status": None,
         }
-    return connector_view(conn_obj, caller=caller)
+        return _apply_reference_fields(invalid_view, connector_id, ref_map, ref_error)
+    return connector_view(conn_obj, caller=caller, config_dir=root, ref_map=ref_map, ref_error=ref_error)
 
 
 def resolve_for_execution(
@@ -1205,23 +1533,295 @@ def github_client(
     )
 
 
-def effective_source_binding(source_type: str, definition: dict, cfg: config.Config) -> dict[str, object]:
-    """Project effective connector identity for source scope hashing without secret material."""
+def _expected_source_service(source_type: str, definition: Mapping[str, object]) -> str | None:
+    if source_type in ("github", "jira"):
+        return source_type
+    if source_type == "closed-specs":
+        tracker_name = str(definition.get("tracker") or "").strip()
+        if tracker_name in ("github", "jira"):
+            return tracker_name
+    return None
+
+
+def _resolve_connector_obj(
+    connector_id: str,
+    *,
+    config_dir: Path | None = None,
+    staged_connectors: Mapping[str, Connector] | None = None,
+) -> Connector:
+    if staged_connectors and connector_id in staged_connectors:
+        return staged_connectors[connector_id]
+    return load_connector(connector_id, config_dir=config_dir)
+
+
+def source_connector_problems(
+    source_type: str,
+    definition: Mapping[str, object],
+    *,
+    where: str = "",
+    caller: str | None = None,
+    config_dir: Path | None = None,
+    staged_connectors: Mapping[str, Connector] | None = None,
+) -> list[str]:
+    """Validate an explicit source/inline-loop connector reference without reading secret bytes."""
+    if "connector" not in definition or definition.get("connector") is None:
+        return []
+    prefix = f"{where}: " if where else ""
+    raw_conn = definition.get("connector")
+    if not isinstance(raw_conn, str) or not raw_conn.strip():
+        return [f"{prefix}connector must be a non-empty connector id"]
+    conn_id = raw_conn.strip()
+    if source_type == "log" and definition.get("feeds") == "miner" and conn_id == "file":
+        return []
+    expected_service = _expected_source_service(source_type, definition)
+    if expected_service is None:
+        return [f"{prefix}source type {source_type!r} does not accept connector {conn_id!r}"]
+    try:
+        conn = _resolve_connector_obj(conn_id, config_dir=config_dir, staged_connectors=staged_connectors)
+    except ConnectorError as error:
+        return [f"{prefix}{error}"]
+    problems: list[str] = []
+    if conn.service != expected_service:
+        problems.append(
+            f"{prefix}connector {conn.id!r} is for service {conn.service!r}, not {expected_service!r}"
+        )
+    if not conn.enabled:
+        problems.append(f"{prefix}connector {conn.id!r} is disabled")
+    if not (conn.protected and not conn.account):
+        _, acct_problems = validate_account_binding(conn, caller=caller)
+        problems.extend(f"{prefix}connector {conn.id!r}: {p}" for p in acct_problems)
+    return problems
+
+
+def validate_source_connector(
+    source_type: str,
+    definition: Mapping[str, object],
+    *,
+    where: str = "",
+    caller: str | None = None,
+    config_dir: Path | None = None,
+    staged_connectors: Mapping[str, Connector] | None = None,
+) -> None:
+    if problems := source_connector_problems(
+        source_type,
+        definition,
+        where=where,
+        caller=caller,
+        config_dir=config_dir,
+        staged_connectors=staged_connectors,
+    ):
+        raise ValueError("; ".join(problems))
+
+
+def validate_target_connector(
+    name: str,
+    data: Mapping[str, object],
+    *,
+    where: str | None = None,
+    caller: str | None = None,
+    config_dir: Path | None = None,
+    staged_connectors: Mapping[str, Connector] | None = None,
+    allow_disabled: bool = False,
+) -> None:
+    """Validate an outbox target's connector reference against protected defaults and configured connectors."""
+    from . import senders
+
+    label = where or f"target/{name}"
+    connector_id = str(data.get("connector") or "").strip()
+    if not connector_id:
+        raise ValueError(f"{label}.connector must be a non-empty connector id")
+    kinds = data.get("kinds") or ()
+    if connector_id in BUILTIN_TARGET_CONNECTORS:
+        supported = senders.supported_kinds(connector_id)
+        for kind in kinds:
+            if supported and kind not in supported:
+                raise ValueError(f"{label}.kinds: unsupported kind {kind!r} for connector {connector_id!r}")
+        return
+    try:
+        conn = _resolve_connector_obj(connector_id, config_dir=config_dir, staged_connectors=staged_connectors)
+    except ConnectorError as error:
+        raise ValueError(f"{label}.connector: {error}") from error
+    if not conn.enabled and not allow_disabled:
+        raise ValueError(f"{label}.connector {conn.id!r} is disabled")
+    supported = senders.supported_kinds(conn.service)
+    if not supported:
+        raise ValueError(f"{label}.connector {conn.id!r} service {conn.service!r} has no outbox sender")
+    for kind in kinds:
+        if kind not in supported:
+            raise ValueError(
+                f"{label}.kinds: unsupported kind {kind!r} for connector {conn.id!r} (service {conn.service!r})"
+            )
+    if not allow_disabled and not (conn.protected and not conn.account):
+        _, acct_problems = validate_account_binding(conn, caller=caller)
+        if acct_problems:
+            raise ValueError(f"{label}.connector {conn.id!r}: {'; '.join(acct_problems)}")
+
+
+def _outbox_connector_validator(name: str, data: dict[str, object]) -> None:
+    ctx = _TARGET_VALIDATION_CTX.get()
+    config_dir, caller, staged, allow_disabled = ctx if ctx is not None else (None, None, None, False)
+    validate_target_connector(
+        name,
+        data,
+        config_dir=config_dir,
+        caller=caller,
+        staged_connectors=staged,
+        allow_disabled=allow_disabled,
+    )
+
+
+def install_outbox_validator() -> None:
+    from . import outbox_config
+
+    outbox_config.register_connector_validator(_outbox_connector_validator)
+
+
+def validate_config_publication(changes: Mapping[str, bytes | None], root: Path) -> None:
+    """Enforce connector delete-reference and reference-validity invariants before Git publication."""
+    from . import sources as sources_mod
+
+    staged_connectors: dict[str, Connector] = {}
+    deleted_connectors: list[str] = []
+    for rel, raw in sorted(changes.items()):
+        classified = configkinds.classify(rel)
+        if classified is None or classified[0] != "connector":
+            continue
+        cid = classified[1]
+        if raw is None:
+            deleted_connectors.append(cid)
+            continue
+        try:
+            text = raw.decode("utf-8")
+            parsed = tomllib.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{rel} must be a TOML table")
+            staged_connectors[cid] = validate_structure(cid, parsed, where=rel, raw_text=text)
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError) as error:
+            raise configrepo.ConfigRepoError(str(error)) from error
+
+    for cid in deleted_connectors:
+        if cid in PROTECTED_CONNECTORS:
+            raise configrepo.ConfigRepoError(f"connector/{cid}: protected engine default cannot be deleted")
+        refs = delete_references(cid, config_dir=root, extra_files=changes)
+        if refs:
+            raise configrepo.ConfigRepoError(
+                f"connector/{cid} cannot be deleted while referenced: {', '.join(refs)}"
+            )
+
+    for rel, raw in sorted(changes.items()):
+        if raw is None or not rel.endswith(".toml"):
+            continue
+        classified = configkinds.classify(rel)
+        if classified is None:
+            continue
+        kind, item_name = classified
+        if kind not in ("source", "loop", "target"):
+            continue
+        try:
+            parsed = tomllib.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            raise configrepo.ConfigRepoError(f"{rel} is not valid TOML: {error}") from error
+        if not isinstance(parsed, dict):
+            raise configrepo.ConfigRepoError(f"{rel} must be a TOML table")
+        if kind == "source":
+            stype = str(parsed.get("type") or "")
+            try:
+                validate_source_connector(
+                    stype,
+                    parsed,
+                    where=rel,
+                    config_dir=root,
+                    staged_connectors=staged_connectors,
+                )
+            except ValueError as error:
+                raise configrepo.ConfigRepoError(str(error)) from error
+        elif kind == "loop":
+            raw_sources = parsed.get("source")
+            if isinstance(raw_sources, list):
+                for idx, entry in enumerate(raw_sources):
+                    if not isinstance(entry, dict) or sources_mod.is_file_ref(entry):
+                        continue
+                    stype = str(entry.get("type") or "")
+                    try:
+                        validate_source_connector(
+                            stype,
+                            entry,
+                            where=f"{rel}.source[{idx}]",
+                            config_dir=root,
+                            staged_connectors=staged_connectors,
+                        )
+                    except ValueError as error:
+                        raise configrepo.ConfigRepoError(str(error)) from error
+        elif kind == "target":
+            try:
+                validate_target_connector(
+                    item_name,
+                    parsed,
+                    where=rel,
+                    config_dir=root,
+                    staged_connectors=staged_connectors,
+                )
+            except ValueError as error:
+                raise configrepo.ConfigRepoError(str(error)) from error
+
+
+def effective_source_binding(
+    source_type: str,
+    definition: dict,
+    cfg: config.Config,
+    *,
+    config_dir: Path | None = None,
+) -> dict[str, object]:
+    """Project effective connector/service/endpoint/tenant/account identity without secret material."""
     from . import sources
 
     fallback = sources.default_effective_binding(source_type, definition, cfg)
     connector_id = str(definition.get("connector") or "").strip()
     if not connector_id:
         return fallback
+    if source_type == "log" and definition.get("feeds") == "miner" and connector_id == "file":
+        return {**fallback, "connector": "file"}
     try:
-        conn = load_connector(connector_id)
+        conn = load_connector(connector_id, config_dir=config_dir)
     except ConnectorError:
-        return fallback
+        return {**fallback, "connector": connector_id, "unavailable": True}
     if conn.protected and not conn.account:
-        return {**fallback, "connector": conn.id, "driver": conn.driver or conn.service}
+        return {
+            **fallback,
+            "connector": conn.id,
+            "service": conn.service,
+            "driver": conn.driver or conn.service,
+        }
+    acct_identity: str | None = None
+    acct_scope: str | None = None
+    acct_mode: str | None = None
+    if conn.account and paths.DB_FILE.exists():
+        try:
+            with foundation.reader() as c:
+                row = cred_store.account_detail(c, conn.account)
+                if row is not None:
+                    acct_identity = str(row.get("identity") or "") or None
+                    acct_scope = (row.get("usage_scope") or "").strip() or None
+                    acct_mode = str(row.get("mode") or "") or None
+        except (foundation.NoDatabase, sqlite3.Error, foundation.IncompatibleSchema):
+            pass
+    endpoint = (conn.endpoint or "").strip().rstrip("/").lower() or fallback.get("endpoint")
+    tenant_parts: dict[str, str] = {}
+    if acct_scope:
+        tenant_parts["scope"] = acct_scope.lower()
+    for opt_key in ("owner", "email", "project", "app_id", "installation_id"):
+        if opt_val := str(conn.options.get(opt_key) or "").strip():
+            tenant_parts[opt_key] = opt_val.lower() if opt_key in ("owner", "email") else opt_val
     return {
         "connector": conn.id,
+        "service": conn.service,
         "driver": conn.driver or conn.service,
-        "endpoint": (conn.endpoint or "").strip().rstrip("/").lower() or fallback.get("endpoint"),
+        "endpoint": endpoint,
         "account": (conn.account or "").strip() or fallback.get("account"),
+        "account_identity": acct_identity,
+        "account_mode": acct_mode,
+        "tenant": tenant_parts or None,
     }
+
+
+install_outbox_validator()

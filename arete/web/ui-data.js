@@ -164,7 +164,27 @@ export function taskActivity(id = "") {
       `/api/v1/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(node)}/${encodeURIComponent(String(attempt))}/turns`,
   };
 }
-export function intake() { return { title: "Intake", subtitle: "Incoming work", queue: "Intake", focus: "Focus" }; }
+export function intake(id = "") {
+  const raw = id && typeof id === "object" ? (id.path?.[0] ?? "") : String(id ?? "");
+  const slug = raw.trim();
+  const itemPath = (item) => `/api/v1/intake/${encodeURIComponent(item)}`;
+  return {
+    title: "Intake",
+    subtitle: "Incoming work",
+    queue: "Intake",
+    focus: "Focus",
+    list: "/api/v1/intake",
+    create: "/api/v1/intake",
+    item: itemPath,
+    detail: slug ? itemPath(slug) : "/api/v1/intake",
+    accept: (item) => `${itemPath(item)}/accept`,
+    dismiss: (item) => `${itemPath(item)}/dismiss`,
+    sources: "/api/v1/sources",
+    tasks: "/api/v1/tasks",
+    blob: (sha) => `/api/v1/blobs/${encodeURIComponent(sha)}`,
+    hash: (item = "") => item ? `#intake/${encodeURIComponent(item)}` : "#intake",
+  };
+}
 export function outbox() { return { title: "Outbox", subtitle: "Drafts and deliveries waiting for review", queue: "Delivery queue", focus: "Review" }; }
 export function prompts() {
   const promptBase = (name) => `/api/v1/config/prompt/${encodeURIComponent(name)}`;
@@ -207,7 +227,34 @@ export function prompts() {
     hash: (path = "") => `#prompts${path ? `/${String(path).split("/").filter(Boolean).map(encodeURIComponent).join("/")}` : ""}`,
   };
 }
-export function adws() { return { title: "ADWs", subtitle: "Agent development workflows", queue: "ADWs", focus: "Canvas", extra: "Properties" }; }
+export function adws() {
+  const base = (name) => `/api/v1/config/adw/${encodeURIComponent(name)}`;
+  return {
+    title: "ADWs",
+    subtitle: "Agent development workflows",
+    queue: "ADWs",
+    focus: "Canvas",
+    extra: "Properties",
+    list: "/api/v1/config/adw",
+    item: (name) => base(name),
+    library: "/api/v1/config/library/adw",
+    stats: (name) => `${base(name)}/stats`,
+    versions: (name) => `${base(name)}/versions`,
+    draft: (name) => `${base(name)}/draft`,
+    check: (name) => `${base(name)}/check`,
+    activate: (name) => `${base(name)}/activate`,
+    rollback: (name) => `${base(name)}/rollback`,
+    ask: (name) => `${base(name)}/ask`,
+    drafts: "/api/v1/drafts?kind=adw",
+    draftDiscard: (id) => `/api/v1/drafts/${encodeURIComponent(id)}/discard`,
+    prompts: "/api/v1/config/prompt",
+    prompt: (name) => `/api/v1/config/prompt/${encodeURIComponent(name)}`,
+    models: "/api/v1/config/models",
+    settings: "/api/v1/settings",
+    runs: "/api/v1/runs",
+    hash: (name = "", ...rest) => `#adws${name ? `/${[name, ...rest].filter(Boolean).map(encodeURIComponent).join("/")}` : ""}`,
+  };
+}
 export function insights() { return { title: "Insights", subtitle: "Work over time", queue: "Charts", focus: "Chart" }; }
 const settingsTitles = {
   health: "Health", credentials: "Credentials", connectors: "Connectors", devices: "Devices",

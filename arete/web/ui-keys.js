@@ -228,6 +228,8 @@ function openRow(row) {
 }
 
 function open() {
+  const ctx = actionContext();
+  if (ctx?.open) { ctx.open(); return; }
   const list = focusedList();
   const row = list && cursorRow(list);
   if (row) openRow(row);
@@ -274,11 +276,13 @@ function search() {
 }
 
 function insert() {
+  const ctx = actionContext();
+  if (ctx?.insert?.()) return;
   const list = focusedList();
   const scope = list && cursorRow(list);
   const fields = [...(scope?.querySelectorAll("textarea, input, [contenteditable]") ?? []),
-    ...paneElements(pane.value).flatMap((el) => [...el.querySelectorAll(".pr-editor [contenteditable], .ops-form textarea, .ops-form input, .tr-detail textarea, .tr-detail input")]),
-    ...paneElements("focus").flatMap((el) => [...el.querySelectorAll(".pr-editor [contenteditable], .tr-detail textarea, .tr-detail input, .ops-form textarea, .ops-form input")])];
+    ...paneElements(pane.value).flatMap((el) => [...el.querySelectorAll(".pr-editor [contenteditable], .ops-form textarea, .ops-form input, .tr-detail textarea, .tr-detail input, .adwside input, .adwside textarea")]),
+    ...paneElements("focus").flatMap((el) => [...el.querySelectorAll(".pr-editor [contenteditable], .tr-detail textarea, .tr-detail input, .ops-form textarea, .ops-form input, .adwside input, .adwside textarea")])];
   const box = fields.find((el) => writable(el) && usable(el));
   box?.focus();
 }
@@ -345,7 +349,8 @@ function chord(key) {
   }
   if (prefix === "g" && key === "x") { (actionContext()?.openLink ?? actionContext()?.run?.open)?.(); return true; }
   if (prefix === "d" && key === "d") { destructive(); return true; }
-  return prefix === "z" && key === "z";
+  if (prefix === "z" && key === "z") { actionContext()?.center?.(); return true; }
+  return false;
 }
 
 function normal(event) {
@@ -395,6 +400,10 @@ function normal(event) {
   if (key === "c") {
     const target = focusedList()?.uiCreate ? focusedList() : lists("focus").find((el) => el.uiCreate);
     if (target?.uiCreate) { target.uiCreate(); return true; }
+  }
+  if (key === "=") {
+    const ctx = actionContext();
+    if (ctx?.fit) { ctx.fit(); return true; }
   }
   if (key === "g" || key === "d" || key === "z") { pending.value = key; return true; }
   const screen = screenKeys.find(([letter]) => letter === key);

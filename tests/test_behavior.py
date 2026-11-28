@@ -30920,6 +30920,1047 @@ emit({"ok": True, "dst_tasks": dst_tasks, "src_tasks": src_tasks})
         self.assertEqual(res["src_tasks"], 101)
 
 
+class IntakeUiTests(unittest.TestCase):
+    def test_intake_assets_served_routes_and_csp_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        intake_js = (web / "ui-intake.js").read_text(encoding="utf-8")
+        cands_js = (web / "ui-intake-candidates.js").read_text(encoding="utf-8")
+        intake_css = (web / "ui-intake.css").read_text(encoding="utf-8")
+        ui_html = (web / "ui.html").read_text(encoding="utf-8")
+        shell_js = (web / "ui-shell.js").read_text(encoding="utf-8")
+        events_js = (web / "ui-events.js").read_text(encoding="utf-8")
+
+        _, served = dashboard.web_snapshot()
+        for name in ("ui-intake.js", "ui-intake-candidates.js", "ui-intake.css"):
+            self.assertIn(f"/{name}", served)
+            self.assertEqual(served[f"/{name}"][0], (web / name).read_bytes())
+
+        self.assertIn("/api/v1/intake", intake_js)
+        self.assertIn("/api/v1/sources", intake_js)
+        self.assertIn("/accept", cands_js)
+        self.assertIn("/dismiss", cands_js)
+        self.assertNotIn("/extract", intake_js)
+        self.assertNotIn("/extract", cands_js)
+
+        self.assertIn("/ui-intake.css", ui_html)
+        self.assertIn("/ui-intake.js", ui_html)
+        self.assertIn("/ui-intake-candidates.js", ui_html)
+        self.assertIn("./ui-intake.js", shell_js)
+        for ev in ("intake.created", "intake.extracted", "intake.changed"):
+            self.assertIn(ev, events_js)
+
+        for text in (intake_js, cands_js, intake_css):
+            for forbidden in (
+                "style=",
+                "innerHTML",
+                "insertAdjacentHTML",
+                "outerHTML",
+                "dangerouslySetInnerHTML",
+                "javascript:",
+            ):
+                self.assertNotIn(forbidden, text)
+
+    def test_intake_queue_grouping_filters_paste_and_live_updates(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import { intake as intakeRoutes } from "./arete/web/ui-data.js";
+            import {
+              IntakeFocus,
+              IntakeQueue,
+              IntakeSubtitle,
+              applyIntakeStreamEvent,
+              classifyIntakeItem,
+              closePasteBox,
+              computeIntakeView,
+              intakeState,
+              isSourceDegraded,
+              openPasteBox,
+              resetIntakeState,
+              resolveSelectedIntakeId,
+              setIntakeQuery,
+              setIntakeSort,
+              setPasteDraft,
+              submitPaste,
+              toggleIntakeKindFilter,
+              toggleIntakeSourceFilter,
+              toggleShowHandled,
+            } from "./arete/web/ui-intake.js";
+            import { clearCandidateOverrides } from "./arete/web/ui-intake-candidates.js";
+
+            function expand(node) {
+              if (node == null || typeof node !== "object") return node;
+              if (Array.isArray(node)) return node.map(expand);
+              if (typeof node.type === "function" && !node.type.prototype?.render) return expand(node.type(node.props || {}));
+              return node.props?.children !== undefined ? { ...node, props: { ...node.props, children: expand(node.props.children) } } : node;
+            }
+            function textOf(node) {
+              const cur = expand(node);
+              if (cur == null || typeof cur === "boolean") return "";
+              if (typeof cur === "string" || typeof cur === "number") return String(cur);
+              if (Array.isArray(cur)) return cur.map(textOf).join("");
+              return textOf(cur.props?.children);
+            }
+            function* walk(node) {
+              const cur = expand(node);
+              if (Array.isArray(cur)) { for (const c of cur) yield* walk(c); }
+              else if (cur && typeof cur === "object") { yield cur; yield* walk(cur.props?.children); }
+            }
+
+            const r = intakeRoutes("IN-401");
+            assert.equal(r.list, "/api/v1/intake");
+            assert.equal(r.create, "/api/v1/intake");
+            assert.equal(r.item("IN-401"), "/api/v1/intake/IN-401");
+            assert.equal(r.accept("IN-401"), "/api/v1/intake/IN-401/accept");
+            assert.equal(r.dismiss("IN-401"), "/api/v1/intake/IN-401/dismiss");
+            assert.equal(r.sources, "/api/v1/sources");
+            assert.equal(Object.values(r).some((v) => typeof v === "string" && v.includes("/extract")), false);
+
+            resetIntakeState();
+            clearCandidateOverrides();
+
+            const now = Date.parse("2026-11-28T15:00:00Z");
+            const sources = [
+              { id: "slack", kind: "unstructured", note: "ok", error_streak: 0 },
+              { id: "email", kind: "unstructured", note: "ok", error_streak: 0 },
+              { id: "meetings", kind: "unstructured", note: "ok", error_streak: 0 },
+              { id: "llm", kind: "unstructured", note: "ok", error_streak: 0 },
+              { id: "paste", kind: "unstructured", note: "ok", error_streak: 0 },
+              { id: "asana", kind: "unstructured", note: "401 token expired", error_streak: 3 },
+              { id: "github", kind: "github", note: "ok", error_streak: 0 },
+            ];
+            assert.equal(isSourceDegraded(sources[5], now), true);
+            assert.equal(isSourceDegraded(sources[0], now), false);
+
+            const items = [
+              { id: "IN-401", source: "slack", kind: "thread", title: "Stream turns", author: "Owen", received: "2026-11-28T14:40:00Z", status: "extracted", raw: "Safe <img onerror=1> raw text", version: 2, candidate_count: 1 },
+              { id: "IN-402", source: "email", kind: "email", title: "Weekly digest", author: "Tomas", received: "2026-11-28T13:00:00Z", status: "linked", raw: "Email body", version: 2, candidate_count: 1 },
+              { id: "IN-403", source: "llm", kind: "chat", title: "Watcher plan", author: "Justin", received: "2026-11-28T12:00:00Z", status: "linked", raw: "Chat body", version: 2, candidate_count: 1 },
+              { id: "IN-404", source: "meetings", kind: "transcript", title: "Planning sync", author: "Team", received: "2026-11-28T11:00:00Z", status: "dismissed", raw: "Meeting", version: 2, candidate_count: 0 },
+              { id: "IN-405", source: "asana", kind: "comment", title: "Degraded source note", author: "Pat", received: "2026-11-28T10:00:00Z", status: "new", raw: "From asana", version: 1, candidate_count: 0 },
+              { id: "IN-406", source: "paste", kind: "paste", title: "Traceback", author: "Justin", received: "2026-11-28T09:00:00Z", status: "refused", refuse_reason: "spam", raw: "trace", version: 1, candidate_count: 0 },
+            ];
+            const details = {
+              "IN-401": { item: items[0], candidates: [{ n: 1, action: "create", state: "proposed", title: "Turn stream", quote_start: 5, quote_end: 20, fields: {} }], rawText: items[0].raw, loaded: true, error: null },
+              "IN-402": { item: items[1], candidates: [{ n: 1, action: "create", state: "linked", task_id: "T-146", title: "Fix digest", fields: {} }], rawText: items[1].raw, loaded: true, error: null },
+              "IN-403": { item: items[2], candidates: [{ n: 1, action: "link", state: "linked", task_id: "T-104", title: "Watcher", fields: {} }], rawText: items[2].raw, loaded: true, error: null },
+              "IN-404": { item: items[3], candidates: [], rawText: items[3].raw, loaded: true, error: null },
+              "IN-405": { item: items[4], candidates: [], rawText: items[4].raw, loaded: true, error: null },
+              "IN-406": { item: items[5], candidates: [], rawText: items[5].raw, loaded: true, error: null },
+            };
+
+            assert.deepEqual(classifyIntakeItem(items[0], details["IN-401"].candidates), { group: "new", handledOnly: false });
+            assert.deepEqual(classifyIntakeItem(items[1], details["IN-402"].candidates), { group: "accepted", handledOnly: false });
+            assert.deepEqual(classifyIntakeItem(items[2], details["IN-403"].candidates), { group: "linked", handledOnly: false });
+            assert.deepEqual(classifyIntakeItem(items[3], []), { group: "accepted", handledOnly: true });
+            assert.deepEqual(classifyIntakeItem(items[4], []), { group: "new", handledOnly: false });
+            assert.deepEqual(classifyIntakeItem(items[5], []), { group: "accepted", handledOnly: true });
+
+            intakeState.value = { ...intakeState.peek(), items, sources, details, loaded: true };
+            const view = computeIntakeView(intakeState.value, now);
+            assert.deepEqual(view.groups.map((g) => [g.id, g.entries.length]), [["new", 2], ["accepted", 1], ["linked", 1]]);
+            assert.equal(view.sourceCounts.get("slack"), 1);
+            assert.equal(view.sourceCounts.get("asana"), 1);
+            assert.equal(view.sourceCounts.get("github") ?? 0, 0);
+            assert.equal(resolveSelectedIntakeId({ screen: "intake", path: [] }, intakeState.value, view), "IN-401");
+
+            const sub = IntakeSubtitle({ now });
+            assert.ok(sub.includes("2 new"));
+            assert.ok(sub.includes("1 source degraded"));
+
+            toggleShowHandled();
+            const withHandled = computeIntakeView(intakeState.value, now);
+            assert.deepEqual(withHandled.groups.map((g) => [g.id, g.entries.length]), [["new", 2], ["accepted", 3], ["linked", 1]]);
+            toggleShowHandled();
+
+            setIntakeSort("oldest");
+            const oldestView = computeIntakeView(intakeState.value, now);
+            assert.equal(oldestView.groups[0].entries[0].item.id, "IN-405");
+            setIntakeSort("source");
+            const srcSortView = computeIntakeView(intakeState.value, now);
+            assert.equal(srcSortView.groups[0].entries[0].item.source, "asana");
+            setIntakeSort("newest");
+
+            setIntakeQuery("digest");
+            assert.deepEqual(computeIntakeView(intakeState.value, now).filtered.map((e) => e.item.id), ["IN-402"]);
+            setIntakeQuery("");
+
+            toggleIntakeSourceFilter("github");
+            const ghView = computeIntakeView(intakeState.value, now);
+            assert.equal(ghView.onlyStructured, true);
+            assert.equal(ghView.filtered.length, 0);
+            const qComp = new IntakeQueue();
+            const qVnode = qComp.render({ route: { screen: "intake", path: [] }, now });
+            assert.ok(textOf(qVnode).includes("land as tasks on the board"));
+            assert.ok([...walk(qVnode)].some((n) => n.type === "a" && n.props?.href === "#board"));
+            toggleIntakeSourceFilter("github");
+
+            toggleIntakeKindFilter("structured");
+            assert.equal(computeIntakeView(intakeState.value, now).filtered.length, 0);
+            toggleIntakeKindFilter("structured");
+
+            const focus = new IntakeFocus();
+            const asanaVnode = focus.render({ route: { screen: "intake", path: ["IN-405"] }, now });
+            const asanaTxt = textOf(asanaVnode);
+            assert.ok(asanaTxt.includes("▲ asana degraded"));
+            assert.ok(asanaTxt.includes("401 token expired"));
+
+            const rawVnode = focus.render({ route: { screen: "intake", path: ["IN-401"] }, now });
+            assert.ok(textOf(rawVnode).includes("<img onerror=1>"));
+            assert.equal([...walk(rawVnode)].some((n) => n.type === "img"), false);
+
+            openPasteBox();
+            setPasteDraft("Traceback line 1\\nKeyError: x");
+            closePasteBox();
+            assert.equal(intakeState.value.pasteOpen, false);
+            assert.equal(intakeState.value.pasteDraft, "Traceback line 1\\nKeyError: x");
+
+            const calls = [];
+            globalThis.fetch = async (url, init = {}) => {
+              calls.push({ url: String(url), method: init.method || "GET", headers: init.headers, body: init.body });
+              if (String(url) === "/api/v1/intake" && init.method === "POST") {
+                return Response.json({
+                  item: { id: "IN-499", source: "paste", kind: "paste", title: "Traceback line 1", author: "owner", received: "2026-11-28T15:01:00Z", status: "new", raw: "Traceback line 1\\nKeyError: x", version: 1, candidate_count: 0 },
+                });
+              }
+              if (String(url).startsWith("/api/v1/intake?")) return Response.json({ items });
+              if (String(url) === "/api/v1/sources") return Response.json({ sources });
+              if (String(url).startsWith("/api/v1/intake/IN-")) return Response.json({ item: items[0], candidates: details["IN-401"].candidates });
+              return Response.json({});
+            };
+            const pasted = await submitPaste();
+            assert.equal(pasted.ok, true);
+            assert.equal(intakeState.value.selectedId, "IN-499");
+            assert.equal(intakeState.value.pasteDraft, "");
+            const post = calls.find((c) => c.url === "/api/v1/intake" && c.method === "POST");
+            assert.ok(post);
+            const postHeaders = new Headers(post.headers);
+            assert.match(postHeaders.get("Idempotency-Key"), /^[0-9a-f]{32}$/);
+            assert.equal(JSON.parse(post.body).source, "paste");
+
+            calls.length = 0;
+            applyIntakeStreamEvent({ kind: "intake.created", subject: "intake:IN-500", data: { item: "IN-500" } });
+            await new Promise((res) => setTimeout(res, 100));
+            assert.ok(calls.some((c) => c.url.startsWith("/api/v1/intake")));
+            calls.length = 0;
+            applyIntakeStreamEvent({ kind: "source.degraded", subject: "source:asana", data: { source: "asana" } });
+            await new Promise((res) => setTimeout(res, 100));
+            assert.ok(calls.some((c) => c.url === "/api/v1/sources"));
+        """], capture_output=True, text=True, timeout=15, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_intake_candidates_waitbox_tabs_actions_and_conflict(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import {
+              CandidateTabs,
+              CandidateWaitBox,
+              acceptCandidate,
+              clearCandidateOverrides,
+              dismissCandidate,
+              highlightQuoteSegments,
+              openIgnoreReason,
+              openLinkTaskPicker,
+            } from "./arete/web/ui-intake-candidates.js";
+            import { palette } from "./arete/web/ui-palette.js";
+            import { reasonBox } from "./arete/web/ui-actions.js";
+            import { notice, staleWrite } from "./arete/web/ui-notice.js";
+
+            function expand(node) {
+              if (node == null || typeof node !== "object") return node;
+              if (Array.isArray(node)) return node.map(expand);
+              if (typeof node.type === "function" && !node.type.prototype?.render) return expand(node.type(node.props || {}));
+              return node.props?.children !== undefined ? { ...node, props: { ...node.props, children: expand(node.props.children) } } : node;
+            }
+            function textOf(node) {
+              const cur = expand(node);
+              if (cur == null || typeof cur === "boolean") return "";
+              if (typeof cur === "string" || typeof cur === "number") return String(cur);
+              if (Array.isArray(cur)) return cur.map(textOf).join("");
+              return textOf(cur.props?.children);
+            }
+            function* walk(node) {
+              const cur = expand(node);
+              if (Array.isArray(cur)) { for (const c of cur) yield* walk(c); }
+              else if (cur && typeof cur === "object") { yield cur; yield* walk(cur.props?.children); }
+            }
+
+            clearCandidateOverrides();
+            globalThis.document = { activeElement: null };
+            const raw = "Owen: fix <b>widget</b> now and merge timeline check plus low score item";
+            const item = { id: "IN-401", source: "slack", kind: "thread", title: "Three items", version: 3, status: "extracted", raw };
+            const candidates = [
+              { n: 1, kind: "feat", action: "create", title: "Fix widget", quote_start: 6, quote_end: 27, fields: { project: "arete", priority: "P2" }, match: null, state: "proposed" },
+              { n: 2, kind: "feat", action: "link", title: "Merge timeline", quote_start: 32, quote_end: 52, fields: { project: "arete", priority: "P2" }, match: { task: "T-117", confidence: 0.82 }, state: "proposed" },
+              { n: 3, kind: "feat", action: "link", title: "Low match", quote_start: 58, quote_end: 72, fields: { project: "arete", priority: "P3" }, match: { task: "T-118", confidence: 0.55 }, state: "proposed" },
+            ];
+
+            const segs = highlightQuoteSegments(raw, candidates);
+            assert.equal(segs.map((s) => s.text).join(""), raw);
+            assert.equal(segs.filter((s) => s.mark).length, 3);
+
+            const wb = CandidateWaitBox({ item, candidates, busy: false, onAccept: () => {}, onLink: () => {}, onIgnore: () => {} });
+            const wbText = textOf(wb);
+            assert.ok(wbText.includes("◆ 3 PROPOSED"));
+            assert.ok(wbText.includes("nothing becomes a task until you accept"));
+            assert.ok(wbText.includes("Accept"));
+            assert.ok(wbText.includes("Link"));
+            assert.ok(wbText.includes("Ignore"));
+
+            const wbLink = CandidateWaitBox({ item, candidates: [candidates[1]], busy: false, onAccept: () => {}, onLink: () => {}, onIgnore: () => {} });
+            assert.ok(textOf(wbLink).includes("Accept as new"));
+            assert.ok(textOf(wbLink).includes("link to T-117 · 82% match"));
+
+            const srcTab = CandidateTabs({ item, candidates, rawText: raw, sourceLabel: "slack · thread", receivedLabel: "Nov 28 14:00", tab: "source", onTab: () => {} });
+            assert.ok(textOf(srcTab).includes("<b>widget</b>"));
+            assert.equal([...walk(srcTab)].some((n) => n.type === "b"), false);
+            assert.equal([...walk(srcTab)].filter((n) => n.type === "mark").length, 3);
+
+            const fieldsTab = CandidateTabs({ item, candidates, rawText: raw, sourceLabel: "slack · thread", receivedLabel: "Nov 28 14:00", tab: "fields", onTab: () => {} });
+            const fieldsTxt = textOf(fieldsTab);
+            assert.ok(fieldsTxt.includes("project"));
+            assert.ok(fieldsTxt.includes("P2"));
+            assert.ok(fieldsTxt.includes("P3"));
+
+            const matchesTab = CandidateTabs({ item, candidates, rawText: raw, sourceLabel: "slack · thread", receivedLabel: "Nov 28 14:00", tab: "matches", onTab: () => {} });
+            const matchesTxt = textOf(matchesTab);
+            assert.ok(matchesTxt.includes("82%"));
+            assert.ok(matchesTxt.includes("55%"));
+            assert.ok(matchesTxt.includes("Below 70% Arete asks you first"));
+            const bars = [...walk(matchesTab)].filter((n) => n.props?.class === "in-conf-bar");
+            assert.equal(bars.length, 2);
+            for (const bar of bars) {
+              const cells = [...walk(bar)].filter((n) => typeof n.props?.class === "string" && n.props.class.includes("in-conf-cell"));
+              assert.equal(cells.length, 10);
+              for (const cell of cells) assert.equal(cell.props.style, undefined);
+            }
+
+            const handledWb = CandidateWaitBox({
+              item: { ...item, status: "linked" },
+              candidates: candidates.map((c, idx) => ({ ...c, state: idx === 2 ? "dismissed" : "linked", task_id: idx === 2 ? null : `T-20${idx}` })),
+              busy: false, onAccept: () => {}, onLink: () => {}, onIgnore: () => {},
+            });
+            assert.ok(textOf(handledWb).includes("✓ ALL ITEMS HANDLED"));
+
+            const reqs = [];
+            let advanced = "";
+            let conflicted = "";
+            globalThis.fetch = async (url, init = {}) => {
+              reqs.push({ url: String(url), method: init.method || "GET", headers: init.headers, body: init.body });
+              if (String(url).endsWith("/accept")) {
+                const payload = JSON.parse(init.body);
+                if (payload.base_version === 99) {
+                  return Response.json({ code: "version_conflict", error: "changed", current: { ...item, version: 4 } }, { status: 409 });
+                }
+                const entry = payload.candidates[0];
+                const taskId = entry.action === "create" ? "T-301" : entry.task;
+                return Response.json({
+                  item: { ...item, version: item.version + 1, status: "linked" },
+                  candidates: [{ ...candidates[0], state: "linked", task_id: taskId }],
+                  tasks: [{ id: taskId }],
+                });
+              }
+              if (String(url).endsWith("/dismiss")) {
+                return Response.json({
+                  item: { ...item, version: item.version + 1 },
+                  candidates: [{ ...candidates[2], state: "dismissed" }],
+                });
+              }
+              return Response.json({});
+            };
+
+            const created = await acceptCandidate(item, candidates[0], {
+              action: "create",
+              onAdvance: (id) => { advanced = id; },
+            });
+            assert.equal(created.ok, true);
+            assert.equal(advanced, "IN-401");
+            assert.ok(textOf(notice.value).includes("T-301"));
+            assert.ok(textOf(notice.value).includes("created"));
+            const accReq = reqs.at(-1);
+            assert.equal(accReq.url, "/api/v1/intake/IN-401/accept");
+            assert.equal(JSON.parse(accReq.body).base_version, 3);
+            assert.match(new Headers(accReq.headers).get("Idempotency-Key"), /^[0-9a-f]{32}$/);
+
+            const opened = await openLinkTaskPicker(item, candidates[1], {
+              tasks: [
+                { id: "T-117", title: "Timeline", state: "ready", project: "arete" },
+                { id: "T-118", title: "Other", state: "ready", project: "arete" },
+              ],
+            });
+            assert.equal(opened, true);
+            assert.equal(palette.value.mode, "task");
+            assert.equal(palette.value.matches[0].id, "T-117");
+            palette.value = null;
+
+            const linked = await acceptCandidate(item, candidates[1], { action: "link", task: "T-117", role: "related" });
+            assert.equal(linked.ok, true);
+            const linkBody = JSON.parse(reqs.at(-1).body);
+            assert.equal(linkBody.candidates[0].action, "link");
+            assert.equal(linkBody.candidates[0].task, "T-117");
+            assert.equal(linkBody.candidates[0].role, "related");
+
+            const dismissed = await dismissCandidate(item, candidates[2], "not actionable");
+            assert.equal(dismissed.ok, true);
+            const disBody = JSON.parse(reqs.at(-1).body);
+            assert.deepEqual(disBody.candidates, [3]);
+            assert.equal(disBody.reason, "not actionable");
+
+            staleWrite.value = "";
+            const conflict = await acceptCandidate({ ...item, version: 99 }, candidates[0], {
+              action: "create",
+              onConflict: (id) => { conflicted = id; },
+            });
+            assert.equal(conflict.ok, false);
+            assert.equal(conflicted, "IN-401");
+            assert.ok(staleWrite.value.includes("changed"));
+
+            reasonBox.value = null;
+            openIgnoreReason(item, candidates[2], {});
+            assert.ok(reasonBox.value);
+            assert.ok(reasonBox.value.label.includes("IN-401-c3"));
+            reasonBox.value = null;
+        """], capture_output=True, text=True, timeout=15, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_intake_live_api_paste_accept_link_dismiss_idempotency_and_conflict(self):
+        cfg_file = paths.CONFIG_FILE
+        prev_cfg = cfg_file.read_text(encoding="utf-8") if cfg_file.exists() else None
+        repo_dir = Path(tempfile.mkdtemp(dir=paths.STATE_DIR))
+        self.addCleanup(lambda: cfg_file.write_text(prev_cfg, encoding="utf-8") if prev_cfg is not None else cfg_file.unlink(missing_ok=True))
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(
+            f'[[repo]]\nname = "demo"\npath = {json.dumps(str(repo_dir))}\ntracker = "local"\ngithub = "org/demo"\n',
+            encoding="utf-8",
+        )
+
+        db.migrate()
+        actor = principals.seed_owner("fixture@example.test")
+        auth = {"Authorization": fixture_bearer(actor), "Content-Type": "application/json"}
+
+        t_body = json.dumps({"repo": "demo", "title": "Existing task for link", "body": "Existing"}).encode()
+        st, _, raw = VersionedApiTests.wire_exchange(
+            "POST", "/api/v1/tasks", {**auth, "Idempotency-Key": "1" * 32, "Content-Length": str(len(t_body))}, t_body
+        )
+        self.assertEqual(st, 200, raw.decode())
+        existing_tid = json.loads(raw)["task"]["id"]
+
+        paste_body = json.dumps({
+            "source": "paste",
+            "kind": "paste",
+            "title": "Pasted thread",
+            "text": "Create a new task and link to existing task and ignore third item",
+        }).encode()
+        paste_key = "2" * 32
+        paste_headers = {**auth, "Idempotency-Key": paste_key, "Content-Length": str(len(paste_body))}
+        st1, _, r1 = VersionedApiTests.wire_exchange("POST", "/api/v1/intake", paste_headers, paste_body)
+        st2, _, r2 = VersionedApiTests.wire_exchange("POST", "/api/v1/intake", paste_headers, paste_body)
+        self.assertIn(st1, (200, 201), r1.decode())
+        self.assertIn(st2, (200, 201), r2.decode())
+        item_id = json.loads(r1)["item"]["id"]
+        self.assertEqual(item_id, json.loads(r2)["item"]["id"])
+
+        item_num = int(item_id.split("-")[1])
+        with db.tx() as c:
+            c.execute(
+                "INSERT INTO intake_candidates (item, n, kind, action, title, quote_start, quote_end, fields, match_task, match_confidence, state, task_id, extracted_by, version) "
+                "VALUES (?, 1, 'feat', 'create', 'New from intake', 0, 17, '{\"priority\":2}', NULL, NULL, 'proposed', NULL, NULL, 1)",
+                (item_num,),
+            )
+            c.execute(
+                "INSERT INTO intake_candidates (item, n, kind, action, title, quote_start, quote_end, fields, match_task, match_confidence, state, task_id, extracted_by, version) "
+                "VALUES (?, 2, 'feat', 'link', 'Link existing', 22, 43, '{\"priority\":2}', ?, 0.82, 'proposed', NULL, NULL, 1)",
+                (item_num, existing_tid),
+            )
+            c.execute(
+                "INSERT INTO intake_candidates (item, n, kind, action, title, quote_start, quote_end, fields, match_task, match_confidence, state, task_id, extracted_by, version) "
+                "VALUES (?, 3, 'feat', 'link', 'Low score', 48, 65, '{\"priority\":3}', ?, 0.55, 'proposed', NULL, NULL, 1)",
+                (item_num, existing_tid),
+            )
+            c.execute("UPDATE intake_items SET status = 'extracted', version = 2 WHERE id = ?", (item_num,))
+
+        accept1_body = json.dumps({"base_version": 2, "candidates": [{"n": 1, "action": "create"}]}).encode()
+        accept1_headers = {**auth, "Idempotency-Key": "3" * 32, "Content-Length": str(len(accept1_body))}
+        sa1, _, ra1 = VersionedApiTests.wire_exchange("POST", f"/api/v1/intake/{item_id}/accept", accept1_headers, accept1_body)
+        sa2, _, ra2 = VersionedApiTests.wire_exchange("POST", f"/api/v1/intake/{item_id}/accept", accept1_headers, accept1_body)
+        self.assertEqual(sa1, 200, ra1.decode())
+        self.assertEqual(sa2, 200, ra2.decode())
+        acc1 = json.loads(ra1)
+        created_tid = acc1["tasks"][0]["id"]
+        self.assertEqual(created_tid, json.loads(ra2)["tasks"][0]["id"])
+        self.assertEqual(acc1["candidates"][0]["state"], "linked")
+        self.assertEqual(acc1["candidates"][0]["task_id"], created_tid)
+
+        st_t, _, rt = VersionedApiTests.wire_exchange("GET", f"/api/v1/tasks/{created_tid}", auth, b"")
+        self.assertEqual(st_t, 200, rt.decode())
+        refs = json.loads(rt).get("sources") or []
+        self.assertTrue(any(ref.get("role") == "origin" for ref in refs))
+
+        st_b, _, rb = VersionedApiTests.wire_exchange("GET", "/api/v1/screens/board", auth, b"")
+        self.assertEqual(st_b, 200, rb.decode())
+        board_body = json.loads(rb)
+        board_tasks = board_body.get("tasks") or board_body.get("view", {}).get("tasks") or []
+        board_ids = {t["id"] for t in board_tasks}
+        self.assertIn(created_tid, board_ids)
+
+        stale_body = json.dumps({"base_version": 2, "candidates": [{"n": 2, "action": "link", "task": existing_tid, "role": "related"}]}).encode()
+        st_409, _, r_409 = VersionedApiTests.wire_exchange(
+            "POST", f"/api/v1/intake/{item_id}/accept", {**auth, "Idempotency-Key": "4" * 32, "Content-Length": str(len(stale_body))}, stale_body
+        )
+        self.assertEqual(st_409, 409, r_409.decode())
+
+        cur_ver = acc1["item"]["version"]
+        link_body = json.dumps({"base_version": cur_ver, "candidates": [{"n": 2, "action": "link", "task": existing_tid, "role": "related"}]}).encode()
+        st_l, _, rl = VersionedApiTests.wire_exchange(
+            "POST", f"/api/v1/intake/{item_id}/accept", {**auth, "Idempotency-Key": "5" * 32, "Content-Length": str(len(link_body))}, link_body
+        )
+        self.assertEqual(st_l, 200, rl.decode())
+        linked_res = json.loads(rl)
+        self.assertEqual(linked_res["candidates"][1]["state"], "linked")
+        self.assertEqual(linked_res["candidates"][1]["task_id"], existing_tid)
+
+        st_et, _, ret = VersionedApiTests.wire_exchange("GET", f"/api/v1/tasks/{existing_tid}", auth, b"")
+        self.assertEqual(st_et, 200, ret.decode())
+        ex_refs = json.loads(ret).get("sources") or []
+        self.assertTrue(any(ref.get("role") == "related" for ref in ex_refs))
+
+        dis_body = json.dumps({"base_version": linked_res["item"]["version"], "candidates": [3], "reason": "duplicate noise"}).encode()
+        st_d, _, rd = VersionedApiTests.wire_exchange(
+            "POST", f"/api/v1/intake/{item_id}/dismiss", {**auth, "Idempotency-Key": "6" * 32, "Content-Length": str(len(dis_body))}, dis_body
+        )
+        self.assertEqual(st_d, 200, rd.decode())
+        dis_res = json.loads(rd)
+        self.assertEqual(dis_res["candidates"][2]["state"], "dismissed")
+
+
+class AdwCanvasUiTests(unittest.TestCase):
+    def test_adw_canvas_assets_served_and_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        _, served = dashboard.web_snapshot()
+
+        expected_files = (
+            "ui-adws.js",
+            "ui-canvas.js",
+            "ui-canvas.css",
+            "ui-canvas-nodes.js",
+            "ui-canvas-wires.js",
+            "ui-minimap.js",
+            "ui-adws-panel.js",
+            "ui-adws-pickers.js",
+            "ui-canvas-edit.js",
+            "ui-adws-drafts.js",
+        )
+        texts: dict[str, str] = {}
+        for filename in expected_files:
+            raw = (web / filename).read_text(encoding="utf-8")
+            texts[filename] = raw
+            self.assertIn(f"/{filename}", served)
+            self.assertEqual(served[f"/{filename}"][0], raw.encode("utf-8"))
+            for forbidden in ("style=", "innerHTML", "insertAdjacentHTML"):
+                self.assertNotIn(forbidden, raw, f"{filename} must not contain {forbidden}")
+
+        # #411 checks
+        canvas_js = texts["ui-canvas.js"]
+        for token in ("0.4", "1.5", "0.25", "data-view"):
+            self.assertIn(token, canvas_js)
+        for name in ("ui-adws.js", "ui-canvas.js", "ui-canvas.css"):
+            self.assertNotIn("setPointerCapture", texts[name])
+            self.assertNotIn("loop", texts[name].lower(), f"{name} must not show the word loop")
+
+        # #412 checks
+        for name in ("ui-canvas-nodes.js", "ui-canvas-wires.js", "ui-minimap.js"):
+            self.assertIn("createElementNS", texts[name], f"{name} must use createElementNS")
+        self.assertIn("data-node", texts["ui-canvas-nodes.js"])
+        self.assertIn("data-pin", texts["ui-canvas-nodes.js"])
+        self.assertIn("data-wire", texts["ui-canvas-wires.js"])
+        self.assertIn("adwvf", texts["ui-minimap.js"])
+        self.assertIn("adwmini", texts["ui-canvas.css"])
+        self.assertNotIn("setPointerCapture", texts["ui-minimap.js"])
+
+        # #413 checks
+        panel_js = texts["ui-adws-panel.js"]
+        self.assertIn("base_version", panel_js)
+        self.assertIn("/draft", panel_js)
+        self.assertNotIn("onclick", panel_js.lower())
+
+        # #414 checks
+        pickers_js = texts["ui-adws-pickers.js"]
+        for mode in ("prompts", "roles", "steps", "triggers", "pins"):
+            self.assertIn(mode, pickers_js)
+
+        # #415 checks
+        edit_js = texts["ui-canvas-edit.js"]
+        for token in ("/draft", "/check"):
+            self.assertIn(token, edit_js)
+        for forbidden in ("setPointerCapture", "onclick"):
+            self.assertNotIn(forbidden, edit_js.lower())
+
+        drafts_js = texts["ui-adws-drafts.js"]
+        for token in ("/check", "/activate", "/discard"):
+            self.assertIn(token, drafts_js)
+        self.assertNotIn("setInterval", drafts_js)
+
+    def test_adw_canvas_ui_behavior_offline(self):
+        root = Path(__file__).resolve().parents[1]
+        from arete import adw_library
+        lib_json = json.dumps(adw_library.load())
+        script = f"""
+import assert from "node:assert/strict";
+import {{ createCanvasView, ZOOM_MIN, ZOOM_MAX, FIT_MIN }} from "./arete/web/ui-canvas.js";
+import {{ computeGraphLayout, nodePorts, pinText }} from "./arete/web/ui-canvas-nodes.js";
+import {{ WIRE_STYLES, retryLabelText }} from "./arete/web/ui-canvas-wires.js";
+import {{ pickerModes, openPalette, palette, closePalette }} from "./arete/web/ui-palette.js";
+import {{
+  openModelPicker, openNodePrompt, openPinPicker, openPromptPicker, openStepPicker, openTriggerPicker,
+  promptPickerRows, stepPickerRows,
+}} from "./arete/web/ui-adws-pickers.js";
+import {{
+  compatiblePinCandidates, edgeIdOf, extractCheckFindings, findFreeSpot, formatCheckNotice,
+  pinSide, pinsCompatible, whyIncompatible,
+}} from "./arete/web/ui-canvas-edit.js";
+import {{
+  acceptAdwProposal, buildLiveMarks, countGraphChanges, declineAdwProposal,
+  discardAdwDraft, draftSummaryText, publishAdwDraft,
+}} from "./arete/web/ui-adws-drafts.js";
+import {{ applyFieldEditToGraph, runTriggerControl, sendAdwFieldDraft }} from "./arete/web/ui-adws-panel.js";
+import {{ parseAdwGraph, parseAdwRoute, serializeAdwGraph }} from "./arete/web/ui-adws.js";
+import {{ adws as adwsMeta }} from "./arete/web/ui-data.js";
+import {{ notice, staleWrite }} from "./arete/web/ui-notice.js";
+import {{ undo }} from "./arete/web/ui-undo.js";
+
+const lib = {lib_json};
+
+// Minimal fake DOM element for canvas pan/zoom tests
+function makeEl(cls = "") {{
+  const attrs = new Map();
+  const listeners = new Map();
+  const classes = new Set(cls ? cls.split(" ") : []);
+  const el = {{
+    style: {{}},
+    textContent: "",
+    clientWidth: 900,
+    clientHeight: 600,
+    children: [],
+    classList: {{
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+    }},
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => attrs.get(k) ?? null,
+    contains: (t) => t === el || el.children.includes(t),
+    getBoundingClientRect: () => ({{ left: 0, top: 0, width: 900, height: 600 }}),
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: (type) => listeners.delete(type),
+    dispatch: (type, ev) => listeners.get(type)?.(ev),
+    querySelector: (sel) => {{
+      if (sel === ".adwlayer") return el._layer;
+      if (sel === ".adwzoom") return el._zoom;
+      if (sel === ".adwvf") return el._vf;
+      return null;
+    }},
+  }};
+  el._layer = {{ style: {{}} }};
+  el._zoom = {{ textContent: "" }};
+  el._vf = {{ attrs: new Map(), setAttribute(k, v) {{ this.attrs.set(k, String(v)); }} }};
+  return el;
+}}
+
+// 1. Route & metadata checks (#411)
+assert.equal(adwsMeta().list, "/api/v1/config/adw");
+assert.equal(adwsMeta().library, "/api/v1/config/library/adw");
+assert.equal(adwsMeta().stats("feature"), "/api/v1/config/adw/feature/stats");
+assert.deepEqual(parseAdwRoute({{ path: ["feature", "plan"] }}), {{ name: "feature", node: "plan", pin: null, wire: "" }});
+assert.deepEqual(parseAdwRoute({{ path: ["feature", "wire", "plan_done_implement"] }}), {{ name: "feature", node: "", pin: null, wire: "plan_done_implement" }});
+assert.deepEqual(parseAdwRoute({{ path: ["feature", "plan", "pin", "task"] }}), {{ name: "feature", node: "plan", pin: {{ node: "plan", port: "task", dir: "" }}, wire: "" }});
+
+// 2. Graph parse, layout, ports, pins, wires (#411, #412)
+const sampleToml = `
+schema = 1
+name = "feature"
+
+[[trigger]]
+id = "t_manual"
+kind = "manual"
+x = 0
+y = 0
+
+[[node]]
+id = "plan"
+step = "plan"
+name = "Plan"
+x = 160
+y = 0
+
+[[node]]
+id = "implement"
+step = "implement"
+name = "Implement"
+x = 320
+y = 0
+
+[[node]]
+id = "checks"
+step = "checks"
+name = "Checks"
+x = 480
+y = 0
+
+[[node]]
+id = "done"
+finish = "done"
+name = "Done"
+x = 640
+y = 0
+
+[[wire]]
+from = "t_manual.done"
+to = "plan.in"
+kind = "pass"
+
+[[wire]]
+from = "plan.pass"
+to = "implement.in"
+kind = "pass"
+
+[[wire]]
+from = "plan.plan"
+to = "implement.plan"
+kind = "data"
+
+[[wire]]
+from = "implement.pass"
+to = "checks.in"
+kind = "pass"
+
+[[wire]]
+from = "checks.fail"
+to = "implement.in"
+kind = "retry"
+tries = "setting:check_repair.tries"
+label = "up to 3 tries"
+
+[[wire]]
+from = "checks.pass"
+to = "done.in"
+kind = "pass"
+`;
+
+const graph = parseAdwGraph(sampleToml, "feature", lib);
+assert.equal(graph.nodes.length, 5);
+assert.equal(graph.edges.length, 6);
+assert.equal(edgeIdOf("plan", "done", "implement", "in"), "plan_done_implement");
+assert.equal(edgeIdOf("checks", "fail", "implement", "in"), "checks_fail_implement");
+assert.equal(edgeIdOf("plan", "plan", "implement", "plan"), "plan_plan_implement_plan");
+
+const planNode = graph.nodes.find((n) => n.id === "plan");
+const planPorts = nodePorts(planNode, graph, lib);
+assert.deepEqual(planPorts.ins, ["in", "task", "tree"]);
+assert.deepEqual(planPorts.outs, ["pass", "fail", "plan"]);
+assert.equal(pinText("in", "", true, lib, true), "▶ in");
+assert.equal(pinText("pass", "", true, lib, true), "✓ pass");
+assert.equal(pinText("fail", "", true, lib, true), "✕ fail");
+assert.ok(pinText("plan", "plan", false, lib, true).includes("●") && pinText("plan", "plan", false, lib, true).includes("≡"));
+assert.ok(pinText("tree", "tree", false, lib, false).includes("○") && pinText("tree", "tree", false, lib, false).includes("⋔"));
+
+const trigNode = graph.nodes.find((n) => n.id === "t_manual");
+const trigPorts = nodePorts(trigNode, graph, lib);
+assert.deepEqual(trigPorts.ins, []);
+assert.ok(trigPorts.outs.includes("done") && trigPorts.outs.includes("task"));
+
+assert.equal(new Set([WIRE_STYLES.pass.dash, WIRE_STYLES.fail.dash, WIRE_STYLES.retry.dash]).size, 3);
+assert.notEqual(WIRE_STYLES.pass.width, WIRE_STYLES.data.width);
+assert.equal(retryLabelText(graph.edges.find((e) => e.kind === "retry")), "up to 3 tries");
+
+// 3. Canvas viewport pan, Shift+wheel, Ctrl+wheel clamp, fit, centerNode (#411)
+const layout = computeGraphLayout(graph, lib, {{}}, 1600);
+const geo = {{
+  id: "feature",
+  W: layout.W,
+  H: layout.H,
+  left: Math.min(...Object.values(layout.pos).map((p) => p.x)),
+  top: Math.min(...Object.values(layout.pos).map((p) => p.y)),
+  bottom: Math.max(...Object.values(layout.pos).map((p) => p.y + p.h)),
+  nodes: Object.fromEntries(graph.nodes.map((n) => [n.id, [layout.pos[n.id].x, layout.pos[n.id].y, layout.K.NW, layout.pos[n.id].h]])),
+  wires: {{}},
+}};
+const vp = makeEl("adwvp");
+const view = createCanvasView();
+view.bind(vp);
+view.sync(vp, geo, {{}}, "");
+const openParts = vp.getAttribute("data-view").split(",").map(Number);
+assert.ok(openParts[2] >= 50 && openParts[2] <= 100, `opening zoom ${{openParts[2]}}`);
+
+// Wheel pan 150, 60
+const beforeX = view.state.x;
+const beforeY = view.state.y;
+vp.dispatch("wheel", {{ target: vp, deltaX: 150, deltaY: 60, ctrlKey: false, shiftKey: false, clientX: 450, clientY: 300, preventDefault() {{}} }});
+assert.equal(Math.round(view.state.x - beforeX), -150);
+assert.equal(Math.round(view.state.y - beforeY), -60);
+
+// Shift+wheel 0, 200
+const sx0 = view.state.x;
+vp.dispatch("wheel", {{ target: vp, deltaX: 0, deltaY: 200, ctrlKey: false, shiftKey: true, clientX: 450, clientY: 300, preventDefault() {{}} }});
+assert.equal(Math.round(view.state.x - sx0), -200);
+
+// Ctrl+wheel zoom clamp 0.4..1.5 and pointer stability
+vp.dispatch("wheel", {{ target: vp, deltaX: 0, deltaY: -300, ctrlKey: true, shiftKey: false, clientX: 400, clientY: 250, preventDefault() {{}} }});
+assert.equal(view.state.k, ZOOM_MAX);
+vp.dispatch("wheel", {{ target: vp, deltaX: 0, deltaY: 300, ctrlKey: true, shiftKey: false, clientX: 400, clientY: 250, preventDefault() {{}} }});
+assert.equal(view.state.k, ZOOM_MIN);
+
+view.fit();
+assert.ok(view.state.k >= FIT_MIN);
+view.centerNode("plan");
+assert.equal(Math.round(view.state.k * 100), 100);
+
+// 4. Pickers (#414)
+for (const mode of ["prompts", "roles", "steps", "triggers", "pins"]) {{
+  assert.ok(pickerModes[mode], `missing picker mode ${{mode}}`);
+}}
+const pRows = promptPickerRows({{
+  prompts: [
+    {{ name: "plan", path: "arete/prompts/plan.md", version: 3, description: "Plan work" }},
+    {{ name: "review", path: "arete/prompts/review.md", version: 2, description: "Review diff" }},
+    {{ name: "learn", path: "arete/prompts/learn.md", version: 1, description: "Distill lessons" }},
+  ],
+  adwName: "feature",
+  currentAdwPrompts: ["plan.md"],
+  otherAdwPrompts: ["review.md"],
+}});
+assert.deepEqual(pRows.map((r) => r.group), ["None", "This ADW", "Other ADWs", "Other"]);
+const sRows = stepPickerRows({{ steps: lib.steps }});
+const firstScript = sRows.findIndex((r) => r.group === "Script");
+const lastAgent = sRows.findLastIndex((r) => r.group === "Agent");
+assert.ok(lastAgent < firstScript, "Agent steps must come before Script steps");
+const diffSteps = stepPickerRows({{ steps: lib.steps, typeFilter: {{ flow: false, type: "diff" }} }});
+assert.ok(diffSteps.length > 0 && diffSteps.every((r) => r.step.in.some((p) => p.type === "diff")));
+
+globalThis.document = {{ activeElement: null }};
+globalThis.location = {{ hash: "#adws/feature/plan" }};
+openPromptPicker({{ prompts: [{{ name: "plan", path: "arete/prompts/plan.md" }}], current: "arete/prompts/plan.md", currentAdwPrompts: ["plan.md"] }});
+assert.equal(palette.value.mode, "prompts");
+closePalette();
+openModelPicker({{ roles: [{{ role: "plan", model: "opus" }}], defaultRole: "plan" }});
+assert.equal(palette.value.mode, "roles");
+assert.equal(palette.value.rows[0].title, "Default");
+closePalette();
+openStepPicker({{ steps: lib.steps }});
+assert.equal(palette.value.mode, "steps");
+closePalette();
+openTriggerPicker({{ triggers: lib.triggers }});
+assert.equal(palette.value.mode, "triggers");
+closePalette();
+const cands = compatiblePinCandidates(graph, lib, "t_manual:task:out");
+assert.ok(cands.some((c) => c.label === "plan.task"));
+openPinPicker({{ pins: cands }});
+assert.equal(palette.value.mode, "pins");
+closePalette();
+openNodePrompt("plan.md");
+assert.equal(globalThis.location.hash, "#prompts/arete/prompts/plan.md");
+
+// 5. Wire compatibility, wrong-type notice, free spot (#415)
+const diffOut = pinSide(graph, lib, "implement:diff:out");
+const treeIn = pinSide(graph, lib, "plan:tree:in");
+const taskOut = pinSide(graph, lib, "t_manual:task:out");
+const taskIn = pinSide(graph, lib, "plan:task:in");
+assert.equal(pinsCompatible(diffOut, treeIn), false);
+assert.equal(whyIncompatible(diffOut, treeIn), "tree does not take a diff");
+assert.equal(pinsCompatible(taskOut, taskIn), true);
+const spot = findFreeSpot(graph, planNode);
+assert.ok(!graph.nodes.some((n) => n.x === spot.x && n.y === spot.y));
+
+// 6. Field editing, draft counts, publish/check/rollback, discard, proposals, live marks (#413, #415)
+const e1 = applyFieldEditToGraph(graph, {{ kind: "node", targetId: "plan", field: "tries", rawValue: "5" }});
+assert.equal(e1.graph.nodes.find((n) => n.id === "plan").tries, 5);
+assert.equal(countGraphChanges(graph, e1.graph, true), 1);
+assert.equal(draftSummaryText(14, 1), "ADW live v14 · draft v15 · 1 change");
+const e2 = applyFieldEditToGraph(e1.graph, {{ kind: "node", targetId: "plan", field: "timeout", rawValue: "20" }});
+const e3 = applyFieldEditToGraph(e2.graph, {{ kind: "node", targetId: "plan", field: "when", rawValue: "documents" }});
+assert.equal(countGraphChanges(graph, e3.graph, true), 3);
+assert.equal(draftSummaryText(14, 3), "ADW live v14 · draft v15 · 3 changes");
+
+const calls = [];
+let checkOk = false;
+globalThis.fetch = async (url, opts = {{}}) => {{
+  const target = String(url);
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  calls.push({{ url: target, method: opts.method || "GET", body }});
+  if (target.endsWith("/draft") && opts.method === "PUT") {{
+    if (body.base_version === 99) {{
+      return Response.json({{ code: "version_conflict", error: "stale", current: {{ version: 15 }} }}, {{ status: 409 }});
+    }}
+    return Response.json({{ draft: {{ id: "CD-1", state: "valid" }}, report: {{ ok: true, stages: [] }} }}, {{ status: 201 }});
+  }}
+  if (target.endsWith("/check")) {{
+    if (!checkOk) {{
+      return Response.json({{
+        report: {{
+          ok: false,
+          stages: [{{ name: "graph", ok: false, problems: ["bad wire"], findings: [{{ code: "type_mismatch", node: "plan", pin: "tree", message: "bad wire" }}] }}],
+        }},
+      }});
+    }}
+    return Response.json({{ report: {{ ok: true, stages: [{{ name: "graph", ok: true, problems: [], findings: [] }}] }} }});
+  }}
+  if (target.endsWith("/activate")) {{
+    return Response.json({{ draft: {{ id: "CD-1", state: "active" }}, commit: "abc", version: 15 }});
+  }}
+  if (target.endsWith("/rollback")) {{
+    return Response.json({{ draft: {{ id: "CD-2", state: "active" }}, commit: "def", version: 16 }});
+  }}
+  if (target.endsWith("/discard")) {{
+    return Response.json({{ draft: {{ id: "CD-1", state: "discarded" }} }});
+  }}
+  if (target.includes("/api/loops/")) {{
+    return Response.json({{ ok: true }});
+  }}
+  return Response.json({{}});
+}};
+
+// 409 conflict handling
+let threwConflict = false;
+try {{
+  await sendAdwFieldDraft({{ adwName: "feature", body: serializeAdwGraph(e1.graph), baseVersion: 99 }});
+}} catch (err) {{
+  threwConflict = Boolean(err.conflict);
+}}
+assert.equal(threwConflict, true);
+assert.ok(staleWrite.value.length > 0);
+
+// Failing check blocks publish and marks failing node
+let failedNodes = [];
+const blocked = await publishAdwDraft({{
+  adwName: "feature",
+  draft: {{ id: "CD-1" }},
+  body: serializeAdwGraph(e3.graph),
+  liveVersion: 14,
+  previousTo: 14,
+  onCheckFailed: (_r, parsed) => {{ failedNodes = parsed.nodeIds; }},
+}});
+assert.equal(blocked.ok, false);
+assert.deepEqual(failedNodes, ["plan"]);
+assert.ok(notice.value.includes("plan.tree"));
+assert.equal(calls.filter((c) => c.url.endsWith("/activate")).length, 0);
+
+// Passing check activates and u rolls back
+checkOk = true;
+const published = await publishAdwDraft({{
+  adwName: "feature",
+  draft: {{ id: "CD-1" }},
+  body: serializeAdwGraph(e3.graph),
+  liveVersion: 14,
+  previousTo: 14,
+}});
+assert.equal(published.ok, true);
+assert.equal(notice.value, "Published feature v15 · u to undo");
+await undo();
+assert.equal(calls.filter((c) => c.url.endsWith("/rollback")).length, 1);
+
+// Discard draft
+await discardAdwDraft({{ adwName: "feature", draft: {{ id: "CD-1" }} }});
+assert.ok(calls.some((c) => c.url === "/api/v1/drafts/CD-1/discard"));
+
+// Proposal accept & decline
+await acceptAdwProposal({{
+  adwName: "feature",
+  proposal: {{ id: "CD-9", body: serializeAdwGraph(e3.graph), why: "add checks" }},
+  currentGraph: graph,
+  baseVersion: 14,
+  parseGraph: (t, n) => parseAdwGraph(t, n, lib),
+  serializeGraph: serializeAdwGraph,
+}});
+assert.ok(calls.some((c) => c.url === "/api/v1/drafts/CD-9/discard"));
+await declineAdwProposal({{ proposal: {{ id: "CD-10" }} }});
+assert.ok(calls.some((c) => c.url === "/api/v1/drafts/CD-10/discard"));
+
+// Trigger schedule controls
+await runTriggerControl("maintain", "enable");
+await runTriggerControl("maintain", "disable");
+await runTriggerControl("maintain", "start");
+assert.ok(calls.some((c) => c.url === "/api/loops/maintain/enable"));
+assert.ok(calls.some((c) => c.url === "/api/loops/maintain/disable"));
+assert.ok(calls.some((c) => c.url === "/api/loops/maintain/start"));
+
+// Live marks
+const marks = buildLiveMarks({{
+  graph,
+  adwName: "feature",
+  stats: {{ nodes: {{ plan: {{ runs: 7, passRate: 86, medianSeconds: 42 }} }} }},
+  runs: [
+    {{ id: "r1", adw: "feature", status: "running", step: "implement" }},
+    {{ id: "r2", adw: "feature", status: "needs-info", step: "plan", reason: "approval" }},
+    {{ id: "r3", adw: "feature", status: "failed", step: "checks", error_kind: "lint" }},
+  ],
+  checkFindings: extractCheckFindings({{ ok: false, stages: [{{ name: "graph", ok: false, findings: [{{ node: "checks", pin: "tree", code: "missing_input" }}] }}] }}),
+}});
+assert.equal(marks.plan.runs, 7);
+assert.equal(marks.plan.needsYou, "approval");
+assert.equal(marks.implement.running, "r1");
+assert.ok(marks.checks.fault);
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            capture_output=True, text=True, timeout=15, check=False, cwd=root,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_adw_config_ask_and_graph_check_api(self):
+        db.migrate()
+        actor = principals.seed_owner("adw-ui@example.test")
+        auth = {"Authorization": fixture_bearer(actor), "Content-Type": "application/json"}
+
+        bad_graph = """schema = 1
+name = "feature"
+
+[[trigger]]
+id = "t_manual"
+kind = "manual"
+x = 0
+y = 0
+
+[[node]]
+id = "plan"
+step = "plan"
+x = 160
+y = 0
+
+[[node]]
+id = "implement"
+step = "implement"
+x = 320
+y = 0
+
+[[wire]]
+from = "implement.diff"
+to = "plan.tree"
+kind = "data"
+"""
+        check_body = json.dumps({"body": bad_graph}).encode()
+        st, _, raw = VersionedApiTests.wire_exchange(
+            "POST", "/api/v1/config/adw/feature/check",
+            {**auth, "Idempotency-Key": "c" * 32, "Content-Length": str(len(check_body))},
+            check_body,
+        )
+        self.assertEqual(st, 200, raw.decode())
+        report = json.loads(raw)["report"]
+        self.assertFalse(report["ok"])
+        graph_stage = next(s for s in report["stages"] if s["name"] == "graph")
+        self.assertTrue(any(f["code"] == "type_mismatch" and f["node"] == "plan" and f["pin"] == "tree" for f in graph_stage["findings"]))
+
+        ask_body = json.dumps({"instruction": "Add a review step", "base_version": 0}).encode()
+        with mock.patch("arete.control.detach"):
+            st_ask, _, raw_ask = VersionedApiTests.wire_exchange(
+                "POST", "/api/v1/config/adw/feature/ask",
+                {**auth, "Idempotency-Key": "d" * 32, "Content-Length": str(len(ask_body))},
+                ask_body,
+            )
+        self.assertEqual(st_ask, 202, raw_ask.decode())
+        run_obj = json.loads(raw_ask)["run"]
+        self.assertIn("adw/feature", run_obj["summary"])
+
+
 class DeviceWorkerTests(unittest.TestCase):
     """End-to-end remote device worker, SSH forward supervisor, remote ask, and reach tests (#911)."""
 
