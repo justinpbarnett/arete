@@ -7,9 +7,12 @@ const retryDelay = 2000;
 const recoveryDelay = 60000;
 const leaseDuration = 40000;
 const kinds = new Set(["run.started", "run.changed", "run.ended", "step.started", "step.ended",
-  "turn.appended", "principal.changed", "task.created", "task.changed",
+  "turn.appended", "principal.changed", "task.created", "task.changed", "comment.changed",
   "project.changed", "line.changed", "view.changed", "ref.changed", "credential.changed",
-  "inbox.raised", "inbox.resolved", "inbox.snoozed", "inbox.shelved", "inbox.woken", "inbox.changed"]);
+  "outbox.drafted", "outbox.changed", "outbox.sent", "outbox.failed",
+  "inbox.raised", "inbox.resolved", "inbox.snoozed", "inbox.shelved", "inbox.woken", "inbox.changed",
+  "source.polled", "source.failed", "source.changed", "source.degraded", "device.changed",
+  "draft.changed", "config.prompt.changed"]);
 
 function taskSubjectMatches(subject, id) {
   return subject === `task:${id}` || (/^T-\d+$/i.test(id) && subject === `task:${id.slice(2)}`);

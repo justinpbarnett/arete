@@ -1,18 +1,20 @@
 # Vendored libraries
 
-The new dashboard at `/ui.html` loads three libraries from this folder. Each file is the upstream npm release, minified, with no build step and no package manager. Do not edit them; to move a version, replace the file from the new tarball and update this table.
+The new dashboard at `/ui.html` loads four libraries from this folder. Each file is the upstream npm release, minified, with no build step and no package manager. Do not edit them; to move a version, replace the file from the new tarball and update this table.
 
 | File | Package | Version | Licence | Source | npm integrity |
 |------|---------|---------|---------|--------|---------------|
 | `vendor-preact.js` | `preact` with `preact/hooks` | 10.25.4 | MIT | `dist/preact.module.js` and `hooks/dist/hooks.module.js` from `registry.npmjs.org/preact/-/preact-10.25.4.tgz`, joined into one module so hooks share Preact's `options` | `sha512-jLdZDb+Q+odkHJ+MpW/9U5cODzqnB+fy2EiHSZES7ldV5LK7yjlVzTp7R8Xy6W6y75kfK8iWYtFVH7lvjwrCMA==` |
 | `vendor-htm.js` | `htm` | 3.1.1 | Apache-2.0 | `dist/htm.module.js` from `registry.npmjs.org/htm/-/htm-3.1.1.tgz` | `sha512-983Vyg8NwUE7JkZ6NmOqpCZ+sh1bKv2iYTlUkzlWmA5JD2acKoxd4KVxbMmxX/85mtfdnDmTFoNKcg5DGAvxNQ==` |
 | `vendor-signals.js` | `@preact/signals-core` | 1.8.0 | MIT | `dist/signals-core.module.js` from `registry.npmjs.org/@preact/signals-core/-/signals-core-1.8.0.tgz` | `sha512-OBvUsRZqNmjzCZXWLxkZfhcgT+Fk8DDcT/8vD6a1xhDemodyy87UJRJfASMuSD8FaAIeGgGm85ydXhm7lr4fyA==` |
+| `vendor-codemirror.js` | `@codemirror/state`, `@codemirror/view`, `@codemirror/commands` (with MIT deps `style-mod` 4.1.5, `w3c-keyname` 2.2.8) | 6.4.1, 6.26.3, 6.5.0 | MIT | Bundled from `registry.npmjs.org/@codemirror/{state,view,commands}` into one ES module with `style-mod` adopting stylesheets via `adoptedStyleSheets` | `sha512-QkEyUiLhsJoZkbumGZlswmAhA7CBU02Wrz7zvH4SrcifbsqwlXShVXg65f3v/ts57W3dqyamEriMhij1Z3Zz4A==`, `sha512-gmqxkPALZjkgSxIeeweY/wGQXBfwTUaLs8h7OKtSwfbj9Ct3L11lD+u1sS7XHppxFQoMDiMDp07P9f3I2jWOHw==`, `sha512-rK+sj4fCAN/QfcY9BEzYMgp4wwL/q5aj/VfNSoH1RWPF9XS/dUwBkvlL3hpWgEjOqlpdN1uLC9UkjJ4tmyjJYg==` |
 
 Exports:
 
 - `vendor-preact.js`: `h`, `createElement`, `Fragment`, `Component`, `render`, `hydrate`, `cloneElement`, `createContext`, `createRef`, `toChildArray`, `isValidElement`, `options`, and the hooks `useState`, `useReducer`, `useEffect`, `useLayoutEffect`, `useRef`, `useImperativeHandle`, `useMemo`, `useCallback`, `useContext`, `useDebugValue`, `useErrorBoundary`, `useId`.
 - `vendor-htm.js`: the default export `htm`; bind it with `htm.bind(h)`.
 - `vendor-signals.js`: `signal`, `computed`, `effect`, `batch`, `untracked`, `Signal`.
+- `vendor-codemirror.js`: `EditorState`, `Compartment`, `Prec`, `EditorView`, `keymap`, `lineNumbers`, `drawSelection`, `defaultKeymap`, `history`, `historyKeymap`.
 
 The fonts in `ui-fonts.css` are IBM Plex Sans 400, 500 and 600 (latin subset, `@fontsource/ibm-plex-sans` 5.3.0, integrity `sha512-CbE4CbbEEZJX860XyUiRpsksXIQR8Rp2XDva2VO53NJox9tVNtusrysd2x5YkUEY3ErQ66W1IiiQL8/wihhw5w==`, licence in `OFL-IBMPlexSans.txt`) and JetBrains Mono Regular (`docs/ui/fonts/JetBrainsMono-Regular.woff2`, licence in `OFL-JetBrainsMono.txt`).
 
@@ -272,4 +274,30 @@ Apache License
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+```
+
+## @codemirror/state 6.4.1, @codemirror/view 6.26.3, @codemirror/commands 6.5.0
+
+```
+MIT License
+
+Copyright (C) 2018-2024 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ```

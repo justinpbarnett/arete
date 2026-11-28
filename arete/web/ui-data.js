@@ -92,7 +92,7 @@ export const outboxDetail = (id) => `/api/v1/outbox/${encodeURIComponent(id)}`;
 export const secretCheck = (scope, name) => `/api/v1/secrets/${encodeURIComponent(scope)}/${encodeURIComponent(name)}/check`;
 export const batchRoute = () => "/api/v1/batch";
 
-export function floor() { return { title: "Floor", subtitle: "The work in flight", queue: "Running work", focus: "Overview" }; }
+export function floor() { return { title: "Floor", subtitle: "The work in flight", queue: "Lines", focus: "Line detail" }; }
 export function triage() { return { title: "Triage", subtitle: "Work that needs you", queue: "Queue", focus: "Focus" }; }
 export function board(view = "") {
   const isRoute = Boolean(view && typeof view === "object");
@@ -129,18 +129,67 @@ export function projects() {
     board: "/api/v1/screens/board",
   };
 }
-export function task() { return { title: "Task", subtitle: "Work, activity and runs", queue: "Tasks", focus: "Overview" }; }
+export function task(id = "") {
+  const raw = id && typeof id === "object" ? (id.path?.[0] ?? "") : String(id ?? "");
+  const slug = raw.trim();
+  const encoded = encodeURIComponent(slug);
+  return {
+    title: "Task",
+    subtitle: "Work, activity and runs",
+    queue: "Tasks",
+    focus: "Overview",
+    screen: slug ? `/api/v1/screens/task?${new URLSearchParams({ task: slug })}` : "/api/v1/screens/task",
+    siblings: (project = "") => project ? `/api/v1/tasks?${new URLSearchParams({ project })}` : "/api/v1/tasks",
+    allTasks: "/api/v1/tasks",
+    runs: (taskId = slug) => `/api/v1/runs?${new URLSearchParams({ task: taskId })}`,
+    intake: (item) => `/api/v1/intake/${encodeURIComponent(item)}`,
+    outbox: (taskId = slug) => `/api/v1/outbox?${new URLSearchParams({ task: taskId })}`,
+    sync: (taskId = slug) => `/api/v1/tasks/${encodeURIComponent(taskId)}/sync`,
+    detail: slug ? `/api/v1/tasks/${encoded}` : "/api/v1/tasks",
+    settings: "/api/v1/settings",
+    insights: "/api/v1/screens/insights?days=7",
+    costByDay: "/api/v1/insights/cost?by=day&days=7",
+  };
+}
+export function taskActivity(id = "") {
+  const slug = String(id ?? "").trim();
+  const encoded = encodeURIComponent(slug);
+  return {
+    history: `/api/v1/tasks/${encoded}/history`,
+    events: `/api/v1/events?${new URLSearchParams({ task: slug })}`,
+    comments: `/api/v1/tasks/${encoded}/comments`,
+    run: (runId) => `/api/v1/runs/${encodeURIComponent(runId)}`,
+    runSteps: (runId) => `/api/v1/runs/${encodeURIComponent(runId)}/steps`,
+    stepTurns: (runId, node, attempt = 1) =>
+      `/api/v1/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(node)}/${encodeURIComponent(String(attempt))}/turns`,
+  };
+}
 export function intake() { return { title: "Intake", subtitle: "Incoming work", queue: "Intake", focus: "Focus" }; }
 export function outbox() { return { title: "Outbox", subtitle: "Drafts and deliveries waiting for review", queue: "Delivery queue", focus: "Review" }; }
 export function prompts() {
+  const promptBase = (name) => `/api/v1/config/prompt/${encodeURIComponent(name)}`;
   return {
     title: "Prompts",
     subtitle: "Prompt library",
     queue: "Prompts",
     focus: "Prompt",
-    extra: "Details",
+    extra: "History & Agent",
     list: "/api/v1/config/prompt",
-    item: (name, level = "") => `/api/v1/config/prompt/${encodeURIComponent(name)}${level ? `?${new URLSearchParams({ level })}` : ""}`,
+    item: (name, level = "") => `${promptBase(name)}${level ? `?${new URLSearchParams({ level })}` : ""}`,
+    draft: (name) => `${promptBase(name)}/draft`,
+    activate: (name) => `${promptBase(name)}/activate`,
+    rollback: (name) => `${promptBase(name)}/rollback`,
+    versions: (name) => `${promptBase(name)}/versions`,
+    diff: (name, from, to) => {
+      const params = new URLSearchParams();
+      if (from != null && from !== "") params.set("from", String(from));
+      if (to != null && to !== "") params.set("to", String(to));
+      const qs = params.toString();
+      return `${promptBase(name)}/diff${qs ? `?${qs}` : ""}`;
+    },
+    ask: (name) => `${promptBase(name)}/ask`,
+    tryDraft: (name) => `${promptBase(name)}/try`,
+    promote: (name) => `${promptBase(name)}/promote`,
     loops: "/api/v1/config/loop",
     loopFile: (name, file = "", level = "") => {
       const params = new URLSearchParams();
@@ -153,6 +202,8 @@ export function prompts() {
     adw: (name) => `/api/v1/config/adw/${encodeURIComponent(name)}`,
     library: "/api/v1/config/library/adw",
     drafts: "/api/v1/drafts",
+    draftItem: (id) => `/api/v1/drafts/${encodeURIComponent(id)}`,
+    draftDiscard: (id) => `/api/v1/drafts/${encodeURIComponent(id)}/discard`,
     hash: (path = "") => `#prompts${path ? `/${String(path).split("/").filter(Boolean).map(encodeURIComponent).join("/")}` : ""}`,
   };
 }
