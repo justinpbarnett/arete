@@ -29,6 +29,8 @@ import { observeTaskTabsSignals } from "./ui-task-tabs.js";
 import { observeIntakeSignals } from "./ui-intake.js";
 import { observeOutboxSignals, startOutboxSidebarSync } from "./ui-outbox.js";
 import "./ui-settings-credentials.js";
+import "./ui-settings-tables.js";
+import "./ui-settings-rules.js";
 
 initSettingsPrefs();
 startOutboxSidebarSync();

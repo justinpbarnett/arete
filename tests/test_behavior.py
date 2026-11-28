@@ -26830,6 +26830,468 @@ class SettingsTableAndCredentialsTests(unittest.TestCase):
                         self.assertNotIn(typed_secret.encode(), served[asset][0])
 
 
+class SettingsTablesRulesAndPickerTests(unittest.TestCase):
+    def test_settings_tables_and_rules_assets_served_and_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        web = root / "arete" / "web"
+        tables_path = web / "ui-settings-tables.js"
+        rules_path = web / "ui-settings-rules.js"
+        frame_path = web / "ui-settings-frame.js"
+        boot_path = web / "ui-boot.js"
+        html_path = web / "ui.html"
+        tables_text = tables_path.read_text(encoding="utf-8")
+        rules_text = rules_path.read_text(encoding="utf-8")
+        frame_text = frame_path.read_text(encoding="utf-8")
+        boot_text = boot_path.read_text(encoding="utf-8")
+        html_text = html_path.read_text(encoding="utf-8")
+        _, served = dashboard.web_snapshot()
+        self.assertIn("/ui-settings-tables.js", served)
+        self.assertIn("/ui-settings-rules.js", served)
+        self.assertEqual(served["/ui-settings-tables.js"][0], tables_path.read_bytes())
+        self.assertEqual(served["/ui-settings-rules.js"][0], rules_path.read_bytes())
+        self.assertIn("/ui-settings-tables.js", html_text)
+        self.assertIn("/ui-settings-rules.js", html_text)
+        self.assertIn("./ui-settings-tables.js", boot_text)
+        self.assertIn("./ui-settings-rules.js", boot_text)
+        for needle in ("/api/v1/settings", "/api/v1/devices", "/api/v1/lines", "/api/v1/sources", "base_version"):
+            self.assertIn(needle, tables_text)
+        for needle in ("/api/v1/config/attention", "/api/v1/config/rule", "/api/v1/config/target"):
+            self.assertIn(needle, rules_text)
+        for forbidden in ("style=", "innerHTML", "localStorage", "console.log"):
+            self.assertNotIn(forbidden, tables_text)
+            self.assertNotIn(forbidden, rules_text)
+        for forbidden in ("ui-settings-tables.js", "ui-settings-credentials.js"):
+            self.assertNotIn(forbidden, frame_text)
+
+    def test_settings_tables_models_lines_devices_sources_and_connectors_behavior(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import {
+              parseToml, encodeToml, buildConnectorRows, buildConnectorToml, validateConnectorInput,
+              buildDeviceRows, probeDevice, buildModelRows, buildRolePatch, cloneRoleOverrides,
+              clearRoleOverrideWithUndo, buildLineRows, createLineItem, updateLineItem, deleteLineWithUndo,
+              buildSourceRows, sourceHealth, saveConfigItem,
+            } from "./arete/web/ui-settings-tables.js";
+            import { createSettingsTable, runTableRemove } from "./arete/web/ui-settings-frame.js";
+            import { undo } from "./arete/web/ui-undo.js";
+
+            const parsed = parseToml('domain = "intake"\\nenabled = true\\nsources = ["slack", "email"]\\n[defaults]\\nproject = "arete"\\npriority = 2\\n');
+            assert.equal(parsed.domain, "intake");
+            assert.equal(parsed.enabled, true);
+            assert.deepEqual(parsed.sources, ["slack", "email"]);
+            assert.equal(parsed.defaults.project, "arete");
+            assert.equal(parsed.defaults.priority, 2);
+            const reencoded = parseToml(encodeToml(parsed));
+            assert.deepEqual(reencoded, parsed);
+
+            assert.notEqual(validateConnectorInput({ id: "gh-work", service: "github", secretRef: "ghp_raw_secret" }), "");
+            assert.equal(validateConnectorInput({ id: "gh-work", service: "github", secretRef: "secret:global/GITHUB_TOKEN" }), "");
+            const connToml = buildConnectorToml({ id: "gh-work", service: "github", account: "github:work", secretRef: "secret:global/GITHUB_TOKEN" });
+            const connParsed = parseToml(connToml);
+            assert.equal(connParsed.schema, 1);
+            assert.equal(connParsed.service, "github");
+            assert.equal(connParsed.secrets.api_token, "secret:global/GITHUB_TOKEN");
+
+            const connRows = buildConnectorRows([
+              { id: "github", name: "GitHub", service: "github", driver: "github", status: "connected", usable: true, enabled: true, protected: true, level: "engine", version: 0, account: "github:main", sources: ["gh-main"], source_count: 1, targets: ["github"], options: {}, secrets: {}, problems: [], account_status: { secret_name: "GITHUB_TOKEN", status: "ok" } },
+              { id: "jira-work", name: "Jira Work", service: "jira", driver: "jira", status: "missing_credential", usable: false, enabled: true, protected: false, level: "config", version: 2, account: "jira:work", sources: ["jira-a", "jira-b"], source_count: 2, targets: [], options: {}, secrets: {}, problems: ["missing secret"], account_status: { secret_name: "JIRA_API_TOKEN", status: "missing" } },
+            ]);
+            assert.equal(connRows[0].removable, false);
+            assert.equal(connRows[0].sourcesText, "gh-main");
+            assert.equal(connRows[1].removable, true);
+            assert.equal(connRows[1].rowClass, "set-row-ny");
+            assert.equal(connRows[1].sourceCount, 2);
+            assert.equal(connRows[1].credentialLabel, "JIRA_API_TOKEN");
+
+            const devRows = buildDeviceRows([
+              { id: "local", kind: "local", status: "up", spec: "M4", tools: ["claude"], leases: [{ id: 1 }], last_probe: { ok: true, at: "2026-11-28T10:00:00Z" }, note: "host", version: "device/local@aaa" },
+              { id: "pve-box", kind: "ssh", status: "stopped", spec: "8vCPU", tools: [], leases: [], last_probe: null, note: "remote", version: "device/pve-box@bbb" },
+            ], [{ name: "local", level: "engine", version: 0 }, { name: "pve-box", level: "config", version: 3 }]);
+            assert.equal(devRows[0].removable, false);
+            assert.equal(devRows[0].stateLabel, "up");
+            assert.equal(devRows[0].runCount, 1);
+            assert.equal(devRows[1].removable, true);
+            assert.equal(devRows[1].configVersion, 3);
+
+            const srcRows = buildSourceRows([
+              { id: "gh", kind: "github", enabled: true, every: "5m", error_streak: 0, polled: "2026-11-28T10:00:00Z", line: "arete", why: "issues" },
+              { id: "jira", kind: "jira", enabled: true, every: "10m", error_streak: 2, polled: "2026-11-28T10:00:00Z", line: "client", why: "tickets" },
+            ], [{ name: "gh", level: "config", version: 1 }]);
+            assert.equal(sourceHealth(srcRows[0]), "ok");
+            assert.equal(srcRows[0].rowClass, "");
+            assert.equal(sourceHealth(srcRows[1]), "degraded");
+            assert.equal(srcRows[1].rowClass, "set-row-warn");
+
+            const settingsPayload = {
+              version: 7,
+              values: {
+                max_parallel: 4,
+                parallel_max: 8,
+                aliases: ["opus", "sonnet", "haiku"],
+                roles: [
+                  { role: "build", runner: "claude", model: "sonnet", effort: "high", level: "config", overrides: { models: { build: "" }, steps: { implement: { model: "sonnet", effort: "high" } } } },
+                  { role: "review", runner: "codex", model: "gpt-5", effort: null, level: null, overrides: { models: {}, steps: { review: {} } } },
+                  { role: "plan", runner: "claude", model: "opus", effort: "medium", level: "engine", overrides: { models: {}, steps: {} } },
+                ],
+              },
+            };
+            const modelRows = buildModelRows(settingsPayload);
+            assert.deepEqual(modelRows.map((r) => r.role), ["build", "review", "plan"]);
+            assert.equal(modelRows[0].hasOverride, true);
+            assert.equal(modelRows[1].levelText, "null");
+            assert.equal(modelRows[1].sourceLabel, "inherited");
+            assert.deepEqual(cloneRoleOverrides(modelRows[0].overrides), { models: { build: "" }, steps: { implement: { model: "sonnet", effort: "high" } } });
+            assert.deepEqual(cloneRoleOverrides(modelRows[1].overrides), { models: {}, steps: { review: {} } });
+            assert.deepEqual(cloneRoleOverrides(modelRows[2].overrides), { models: {}, steps: {} });
+            const patch = buildRolePatch(modelRows[0], { model: "opus", level: "ignored" });
+            assert.deepEqual(patch, { role: "build", model: "opus" });
+            assert.equal(Object.hasOwn(patch, "level"), false);
+
+            const requests = [];
+            let settingsVersion = 7;
+            let staleUndo = false;
+            globalThis.fetch = async (url, init) => {
+              const req = { url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null };
+              requests.push(req);
+              if (url === "/api/v1/settings" && init.method === "PATCH") {
+                if (staleUndo || req.body.base_version !== settingsVersion) {
+                  return Response.json({ code: "version_conflict", error: "stale settings", current: { version: settingsVersion + 5 } }, { status: 409 });
+                }
+                settingsVersion += 1;
+                return Response.json({ settings: { ...settingsPayload, version: settingsVersion } });
+              }
+              if (url === "/api/v1/devices/pve-box/probe" && init.method === "POST") {
+                return Response.json({ device: { id: "pve-box", status: "up", last_probe: { ok: true, at: "2026-11-28T12:00:00Z" } }, probe: { ok: true } });
+              }
+              if (url === "/api/v1/lines" && init.method === "POST") {
+                return Response.json({ data: { id: req.body.id, version: 1, concurrency: req.body.concurrency }, ver: 1 });
+              }
+              if (url === "/api/v1/lines/ops" && init.method === "PATCH") {
+                return Response.json({ data: { id: "ops", version: 2, concurrency: req.body.concurrency }, ver: 2 });
+              }
+              if (url === "/api/v1/lines/ops" && init.method === "DELETE") {
+                return Response.json({ data: { id: "ops", archived: true, version: 3 }, ver: 3, pre_removal_seq: 42 });
+              }
+              if (url === "/api/v1/lines/ops/restore" && init.method === "POST") {
+                return Response.json({ data: { id: "ops", archived: false, version: 4 }, ver: 4 });
+              }
+              if (url === "/api/v1/lines/busy" && init.method === "DELETE") {
+                return Response.json({ code: "line_in_use", error: "Line busy is in use", blockers: [{ kind: "last_pipeline_line", detail: "last active pipeline line" }] }, { status: 409 });
+              }
+              if (url === "/api/v1/config/connector/gh-work/draft" && init.method === "PUT") {
+                return Response.json({ draft: { id: "D-1", state: "valid", base_version: "0" }, report: { ok: true, stages: [] } });
+              }
+              if (url === "/api/v1/config/connector/gh-work/activate" && init.method === "POST") {
+                return Response.json({ version: 1 });
+              }
+              return Response.json({ error: "unexpected" }, { status: 404 });
+            };
+
+            const probeRes = await probeDevice("pve-box");
+            assert.equal(probeRes.probe.ok, true);
+
+            const modelTable = createSettingsTable({ rows: modelRows });
+            const cleared = await runTableRemove(modelTable, modelRows[0], "", {
+              noun: "route",
+              onRemove: async (row) => clearRoleOverrideWithUndo(row, settingsVersion),
+            });
+            assert.equal(cleared.ok, true);
+            const clearReq = requests.at(-1);
+            assert.equal(clearReq.url, "/api/v1/settings");
+            assert.equal(clearReq.body.base_version, 7);
+            assert.deepEqual(clearReq.body.values.roles, [{ role: "build", runner: null, model: null, effort: null }]);
+
+            await undo();
+            const undoReq = requests.at(-1);
+            assert.equal(undoReq.url, "/api/v1/settings");
+            assert.equal(undoReq.body.base_version, 8);
+            assert.notEqual(undoReq.headers.get("Idempotency-Key"), clearReq.headers.get("Idempotency-Key"));
+            assert.deepEqual(undoReq.body.values.roles, [{
+              role: "build",
+              restore: { models: { build: "" }, steps: { implement: { model: "sonnet", effort: "high" } } },
+            }]);
+
+            await createLineItem({ id: "ops", repo: "arete", kind: "pipeline", concurrency: "2" }, "arete");
+            assert.equal(requests.at(-1).url, "/api/v1/lines");
+            await updateLineItem("ops", { concurrency: 3 }, 1);
+            assert.equal(requests.at(-1).url, "/api/v1/lines/ops");
+            assert.equal(requests.at(-1).body.base_version, 1);
+
+            let liveLines = buildLineRows([
+              { id: "ops", project: "arete", repo: "arete", kind: "pipeline", concurrency: 3, priority: 1, paused: false, archived: false, version: 2 },
+              { id: "busy", project: "arete", repo: "arete", kind: "pipeline", concurrency: 1, priority: 2, paused: false, archived: false, version: 1 },
+            ]);
+            const lineTable = createSettingsTable({ rows: liveLines });
+            const rmLine = await runTableRemove(lineTable, liveLines[0], "", {
+              noun: "line",
+              onRemove: async (row) => deleteLineWithUndo(row, {
+                onOptimisticRemove: (id) => { liveLines = liveLines.filter((l) => l.id !== id); },
+                onRestoreOptimistic: (r) => { liveLines = [...liveLines, r]; },
+              }),
+            });
+            assert.equal(rmLine.ok, true);
+            assert.equal(liveLines.length, 1);
+            const delLineReq = requests.at(-1);
+            assert.equal(delLineReq.url, "/api/v1/lines/ops");
+            assert.equal(delLineReq.method, "DELETE");
+            assert.equal(delLineReq.body.base_version, 2);
+
+            await undo();
+            const restoreLineReq = requests.at(-1);
+            assert.equal(restoreLineReq.url, "/api/v1/lines/ops/restore");
+            assert.equal(restoreLineReq.body.seq, 42);
+            assert.equal(restoreLineReq.body.base_version, 3);
+            assert.notEqual(restoreLineReq.headers.get("Idempotency-Key"), delLineReq.headers.get("Idempotency-Key"));
+
+            const blockedLine = await runTableRemove(lineTable, liveLines[0], "", {
+              noun: "line",
+              onRemove: async (row) => deleteLineWithUndo(row, {
+                onOptimisticRemove: (id) => { liveLines = liveLines.filter((l) => l.id !== id); },
+                onRestoreOptimistic: (r) => { liveLines = [...liveLines, r]; },
+              }),
+            });
+            assert.equal(blockedLine.ok, false);
+            assert.equal(liveLines.some((l) => l.id === "busy"), true);
+            assert.match(blockedLine.error.message, /last active pipeline line/);
+
+            await saveConfigItem("connector", "gh-work", connToml, { why: "create" });
+            assert.equal(requests.at(-2).url, "/api/v1/config/connector/gh-work/draft");
+            assert.equal(requests.at(-1).url, "/api/v1/config/connector/gh-work/activate");
+        """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_settings_rules_attention_and_create_six_picker_behavior(self):
+        result = subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from "node:assert/strict";
+            import "./arete/web/ui-settings-credentials.js";
+            import "./arete/web/ui-settings-tables.js";
+            import {
+              SETTINGS_CREATE_ITEMS, SETTINGS_CREATE_PROMPT, openSettingsCreatePicker,
+              buildOutboxRuleRows, buildOutboxRuleToml, validateOutboxRuleInput,
+              buildIntakeRuleRows, buildIntakeRuleToml, validateIntakeRuleInput,
+              buildAttentionRows, buildAttentionToml, validateAttentionInput,
+            } from "./arete/web/ui-settings-rules.js";
+            import { parseToml } from "./arete/web/ui-settings-tables.js";
+            import { getSettingsForm, openSettingsCreate } from "./arete/web/ui-settings-frame.js";
+            import { palette, paletteKey, pickerModes, closePalette } from "./arete/web/ui-palette.js";
+            import { pane } from "./arete/web/ui-keys.js";
+
+            const ruleDetails = [
+              { name: "github-own", level: "engine", version: 0, parsed: { domain: "outbox", target: "github", audience: "self", drafter: "non-person", action: "approve" } },
+              { name: "slack-labels", level: "config", version: 2, parsed: { domain: "outbox", target: "github", kinds: ["label"], audience: "team", drafter: "agent", action: "draft" } },
+              { name: "slack-intake", level: "config", version: 1, parsed: { domain: "intake", sources: ["slack"], match: { title_contains: "urgent" }, defaults: { project: "arete", action: "create" }, priority: 10 } },
+            ];
+            const targets = [
+              { name: "github", parsed: { connector: "github", kinds: ["issue", "comment", "label"], audience: "self", posts_as: "gh", send_window: 60 } },
+            ];
+            const outboxRows = buildOutboxRuleRows(ruleDetails, targets);
+            const intakeRows = buildIntakeRuleRows(ruleDetails);
+            assert.equal(outboxRows.length, 2);
+            assert.deepEqual(outboxRows.map((r) => r.name), ["github-own", "slack-labels"]);
+            assert.equal(outboxRows[0].removable, false);
+            assert.equal(outboxRows[1].removable, true);
+            assert.equal(outboxRows[1].targetConnector, "github");
+            assert.equal(intakeRows.length, 1);
+            assert.equal(intakeRows[0].name, "slack-intake");
+            assert.match(intakeRows[0].whenText, /slack/);
+            assert.match(intakeRows[0].thenText, /project arete/);
+
+            assert.notEqual(validateOutboxRuleInput({ name: "bad", target: "github", audience: "unknown", drafter: "agent", action: "approve" }), "");
+            assert.equal(validateOutboxRuleInput({ name: "gh-label", target: "github", kinds: "label, comment", audience: "self", drafter: "agent", action: "approve" }), "");
+            const obToml = parseToml(buildOutboxRuleToml({ target: "github", kinds: "label, comment", audience: "self", drafter: "agent", action: "approve" }));
+            assert.equal(obToml.domain, "outbox");
+            assert.deepEqual(obToml.kinds, ["label", "comment"]);
+
+            assert.notEqual(validateIntakeRuleInput({ name: "bad", sources: "INVALID SOURCE" }), "");
+            assert.equal(validateIntakeRuleInput({ name: "slack-triage", sources: "slack", default_project: "arete" }), "");
+            const inToml = parseToml(buildIntakeRuleToml({ sources: "slack", title_contains: "bug", default_project: "arete", guidance: "extract bugs" }));
+            assert.equal(inToml.domain, "intake");
+            assert.deepEqual(inToml.sources, ["slack"]);
+            assert.equal(inToml.match.title_contains, "bug");
+            assert.equal(inToml.defaults.project, "arete");
+
+            assert.notEqual(validateAttentionInput({ standingLimit: "0" }), "");
+            assert.equal(validateAttentionInput({ standingLimit: "12", standingAim: "6" }), "");
+            const attParsed = parseToml(buildAttentionToml({ standingLimit: "12", standingAim: "6" }));
+            assert.equal(attParsed.standingLimit, 12);
+            assert.equal(attParsed.standingAim, 6);
+            const attRows = buildAttentionRows([{ name: "defaults", path: "attention.toml", level: "config", version: 2, parsed: attParsed }]);
+            assert.equal(attRows.length, 1);
+            assert.equal(attRows[0].removable, true);
+
+            assert.equal(SETTINGS_CREATE_ITEMS.length, 6);
+            assert.deepEqual(SETTINGS_CREATE_ITEMS.map((i) => i.title), ["device", "credential", "intake rule", "outbox rule", "connector", "line"]);
+            for (const kind of ["device", "credential", "intake rule", "outbox rule", "connector", "line"]) {
+              assert.ok(getSettingsForm(kind), `missing registered form for ${kind}`);
+            }
+            assert.equal(getSettingsForm("credential").sensitive, true);
+
+            globalThis.document = { activeElement: null };
+            let picked = null;
+            openSettingsCreatePicker((row) => { picked = row; });
+            assert.equal(pickerModes.create[0], SETTINGS_CREATE_PROMPT);
+            assert.equal(palette.value.mode, "create");
+            assert.equal(palette.value.groups.length, 1);
+            assert.equal(palette.value.groups[0][0], "Create");
+            assert.equal(palette.value.groups[0][1].length, 6);
+            assert.equal(palette.value.index, 0);
+
+            paletteKey({ key: "n", ctrlKey: true, preventDefault() {} });
+            assert.equal(palette.value.index, 1);
+            paletteKey({ key: "p", ctrlKey: true, preventDefault() {} });
+            assert.equal(palette.value.index, 0);
+            paletteKey({ key: "n", ctrlKey: true, preventDefault() {} });
+            paletteKey({ key: "n", ctrlKey: true, preventDefault() {} });
+            paletteKey({ key: "n", ctrlKey: true, preventDefault() {} });
+            assert.equal(palette.value.matches[palette.value.index].title, "outbox rule");
+            paletteKey({ key: "Enter", preventDefault() {} });
+            assert.equal(picked?.title, "outbox rule");
+            assert.equal(palette.value, null);
+
+            pane.value = "queue";
+            let localOpened = 0;
+            openSettingsCreate({ kind: "device", section: "devices", fromKey: true, openLocal: () => { localOpened += 1; } });
+            assert.equal(palette.value?.mode, "create");
+            assert.equal(localOpened, 0);
+            paletteKey({ key: "Escape", preventDefault() {} });
+            assert.equal(palette.value, null);
+
+            pane.value = "focus";
+            openSettingsCreate({ kind: "device", section: "devices", fromKey: true, openLocal: () => { localOpened += 1; } });
+            assert.equal(palette.value, null);
+            assert.equal(localOpened, 1);
+            closePalette();
+        """], capture_output=True, text=True, timeout=10, check=False, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_settings_tables_and_rules_real_api_lifecycle(self):
+        from arete import configrepo
+
+        with tempfile.TemporaryDirectory(prefix="arete-set-420-") as tmp:
+            root = Path(tmp).resolve()
+            cfg_dir = root / "config"
+            cfg_dir.mkdir(mode=0o700)
+            repo_dir = root / "repo-demo"
+            repo_dir.mkdir()
+            (cfg_dir / "config.toml").write_text(
+                f'max_parallel = 4\n\n[[repo]]\nname = "demo"\npath = "{repo_dir}"\n\n'
+                '[steps.implement]\nmodel = "sonnet"\n\n[models]\nbuild = ""\n',
+                encoding="utf-8",
+            )
+            with (
+                support.workspace_state(root),
+                mock.patch.object(paths, "CONFIG_DIR", cfg_dir),
+                mock.patch.object(paths, "CONFIG_FILE", cfg_dir / "config.toml"),
+            ):
+                db.migrate()
+                actor = principals.seed_owner("owner@example.test")
+                counter = [0]
+
+                def make_handler():
+                    counter[0] += 1
+                    return SimpleNamespace(
+                        headers={"Idempotency-Key": f"{counter[0]:032x}"},
+                        credential=SimpleNamespace(kind="session", role="owner", actor=actor, principal=actor, allows=lambda _s: True),
+                        person=actor,
+                        write_receipt=None,
+                    )
+
+                with principals.acting(actor):
+                    configrepo.ensure_repo()
+                    configrepo.reconcile()
+
+                    settings_before = api.execute("settings.get", {})["settings"]
+                    build_before = next(r for r in settings_before["values"]["roles"] if r["role"] == "build")
+                    self.assertEqual(build_before["overrides"], {"models": {"build": ""}, "steps": {"implement": {"model": "sonnet"}}})
+                    cleared = api.mutation("settings.update", {
+                        "base_version": settings_before["version"],
+                        "values": {"roles": [{"role": "build", "runner": None, "model": None, "effort": None}]},
+                    }, make_handler())["settings"]
+                    build_cleared = next(r for r in cleared["values"]["roles"] if r["role"] == "build")
+                    self.assertEqual(build_cleared["overrides"]["models"], {})
+                    self.assertEqual(build_cleared["overrides"]["steps"].get("implement", {}), {})
+                    restored = api.mutation("settings.update", {
+                        "base_version": cleared["version"],
+                        "values": {"roles": [{"role": "build", "restore": build_before["overrides"]}]},
+                    }, make_handler())["settings"]
+                    build_restored = next(r for r in restored["values"]["roles"] if r["role"] == "build")
+                    self.assertEqual(build_restored["overrides"], build_before["overrides"])
+
+                    outbox_body = 'domain = "outbox"\ntarget = "github"\nkinds = ["label"]\naudience = "self"\ndrafter = "agent"\naction = "approve"\n'
+                    ob_draft = api.mutation("config.draft", {"kind": "rule", "name": "gh-label-auto", "body": outbox_body, "check": True}, make_handler())
+                    self.assertTrue(ob_draft["report"]["ok"])
+                    ob_act = api.mutation("config.activate", {"kind": "rule", "name": "gh-label-auto", "draft": ob_draft["draft"]["id"], "base_version": 0}, make_handler())
+                    ob_read = api.execute("config.read", {"kind": "rule", "name": "gh-label-auto"})["item"]
+                    self.assertIn('domain = "outbox"', ob_read["content"])
+                    ob_del = api.mutation("config.delete", {"kind": "rule", "name": "gh-label-auto", "base_version": ob_act["version"]}, make_handler())
+                    api.mutation("config.rollback", {
+                        "kind": "rule",
+                        "name": "gh-label-auto",
+                        "to": ob_del["previous_content_version"],
+                        "base_version": ob_del["version"],
+                    }, make_handler())
+                    ob_after = api.execute("config.read", {"kind": "rule", "name": "gh-label-auto"})["item"]
+                    self.assertEqual(ob_after["content"], outbox_body)
+
+                    bad_in_draft = api.mutation("config.draft", {
+                        "kind": "rule",
+                        "name": "bad-intake",
+                        "body": 'domain = "intake"\n[defaults]\nproject = "no-such-project"\n',
+                        "check": True,
+                    }, make_handler())
+                    self.assertFalse(bad_in_draft["report"]["ok"])
+
+                    intake_body = 'domain = "intake"\nenabled = true\nkinds = ["slack"]\n[match]\ntitle_contains = "urgent"\n[defaults]\nproject = "demo"\n'
+                    in_draft = api.mutation("config.draft", {"kind": "rule", "name": "slack-triage", "body": intake_body, "check": True}, make_handler())
+                    self.assertTrue(in_draft["report"]["ok"], in_draft["report"])
+                    in_act = api.mutation("config.activate", {"kind": "rule", "name": "slack-triage", "draft": in_draft["draft"]["id"], "base_version": 0}, make_handler())
+                    in_del = api.mutation("config.delete", {"kind": "rule", "name": "slack-triage", "base_version": in_act["version"]}, make_handler())
+                    api.mutation("config.rollback", {
+                        "kind": "rule",
+                        "name": "slack-triage",
+                        "to": in_del["previous_content_version"],
+                        "base_version": in_del["version"],
+                    }, make_handler())
+                    in_after = api.execute("config.read", {"kind": "rule", "name": "slack-triage"})["item"]
+                    self.assertEqual(in_after["content"], intake_body)
+
+                    att_body = "standingLimit = 12\nstandingAim = 6\nneedsYouPerDay = 8\nnewPer10Min = 2\nfloodBurst = 10\nhighOnScreen = 1\nshelvedLimit = 30\ndemoteAfterShelves = 3\n"
+                    att_draft = api.mutation("config.draft", {"kind": "attention", "name": "defaults", "body": att_body, "check": True}, make_handler())
+                    self.assertTrue(att_draft["report"]["ok"], att_draft["report"])
+                    api.mutation("config.activate", {"kind": "attention", "name": "defaults", "draft": att_draft["draft"]["id"], "base_version": 0}, make_handler())
+                    att_read = api.execute("config.read", {"kind": "attention", "name": "defaults"})["item"]
+                    self.assertIn("standingLimit = 12", att_read["content"])
+
+                    line_created = api.mutation("line.create", {
+                        "id": "demo-extra",
+                        "project": "demo",
+                        "name": "Demo Extra",
+                        "kind": "loops",
+                        "repo": "demo",
+                        "concurrency": 2,
+                        "priority": 3,
+                    }, make_handler())
+                    line_updated = api.mutation("line.update", {
+                        "line": "demo-extra",
+                        "base_version": line_created["ver"],
+                        "concurrency": 3,
+                    }, make_handler())
+                    self.assertEqual(line_updated["data"]["concurrency"], 3)
+                    line_deleted = api.mutation("line.delete", {
+                        "line": "demo-extra",
+                        "base_version": line_updated["ver"],
+                    }, make_handler())
+                    self.assertTrue(line_deleted["data"]["archived"])
+                    self.assertIsNotNone(line_deleted["pre_removal_seq"])
+                    line_restored = api.mutation("line.restore", {
+                        "line": "demo-extra",
+                        "seq": line_deleted["pre_removal_seq"],
+                        "base_version": line_deleted["ver"],
+                    }, make_handler())
+                    self.assertFalse(line_restored["data"]["archived"])
+                    self.assertEqual(line_restored["data"]["concurrency"], 3)
+
+
 class RunSteerAndSessionsTests(unittest.TestCase):
     def test_run_ui_assets_served_over_http_and_safe(self):
         root = Path(__file__).resolve().parents[1]
