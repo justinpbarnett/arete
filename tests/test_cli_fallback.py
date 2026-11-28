@@ -233,6 +233,7 @@ class CliRouteFallbackTests(unittest.TestCase):
         loop = "GET /api/loops/example"
         webhook = "GET /api/v1/loops/example"
         rotate = "POST /api/v1/loops/example/webhook/rotate"
+        export_create = "POST /api/v1/exports"
         source_list = "GET /api/v1/sources"
         source_poll = "POST /api/v1/sources/pipeline/poll"
         base = "https://serve.example.test:8796"
@@ -334,7 +335,7 @@ class CliRouteFallbackTests(unittest.TestCase):
                 if historical:
                     return 404, {"error": "Nothing at GET /api/v1/tasks."}, {}
                 return 404, {"code": "unknown_route", "error": "No such route."}, {}
-            if route == rotate:
+            if route in (rotate, export_create):
                 return 403, {"code": "forbidden", "reason": "presence_required", "error": "Owner presence required."}, {}
             if route == info:
                 return 200, {"run": {"kind": "session", "status": "done", "version": 7}}, {}
@@ -362,7 +363,7 @@ class CliRouteFallbackTests(unittest.TestCase):
                     old = False
                     seen.clear()
                     current = self.cli(command)
-                    if primary == rotate:
+                    if primary in (rotate, export_create):
                         code, lines, err = current
                         self.assertEqual((code, len(lines), err), (1, 1, ""), current)
                         problem = json.loads(lines[0])
@@ -385,7 +386,7 @@ class CliRouteFallbackTests(unittest.TestCase):
                         with self.subTest(historical=historical):
                             seen.clear()
                             result = self.cli(command)
-                            if primary in config_replies or primary in (webhook, rotate, source_list, source_poll, "POST /api/v1/derived/band/demo/recompute"):
+                            if primary in config_replies or primary in (webhook, rotate, export_create, source_list, source_poll, "POST /api/v1/derived/band/demo/recompute"):
                                 code, lines, err = result
                                 self.assertEqual((code, len(lines), err), (1, 1, ""), result)
                                 self.assertEqual(json.loads(lines[0])["code"], "unknown_route")

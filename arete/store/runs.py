@@ -201,6 +201,10 @@ TABLES = {
     "settings_snapshots": "kept",
     "turn_index": "derived from record files",
 }
+PATHS = [
+    ("runs", "log", "state"),
+    ("turn_index", "file", "state"),
+]
 
 
 WHOLE_RUN = "COALESCE(only_step, '') = ''"

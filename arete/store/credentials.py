@@ -57,7 +57,7 @@ def change_recorded(c, secret_id, operation_id):
 
 
 def has_fingerprints(c):
-    return bool(c.execute("SELECT EXISTS (SELECT 1 FROM accounts UNION ALL "
+    return bool(c.execute("SELECT EXISTS (SELECT 1 FROM accounts WHERE fingerprint IS NOT NULL UNION ALL "
                           "SELECT 1 FROM secrets WHERE fingerprint IS NOT NULL)").fetchone()[0])
 
 

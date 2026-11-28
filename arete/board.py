@@ -155,7 +155,13 @@ def log_lines(r: dict) -> list[str]:
 
 
 def log_file(r: dict) -> Path:
-    return paths.expand(r["log"]) if r.get("log") else paths.RUNS_DIR / r["id"] / "run.log"
+    raw = r.get("log")
+    if not raw:
+        return paths.RUNS_DIR / r["id"] / "run.log"
+    candidate = Path(raw)
+    if raw.startswith("~") or candidate.is_absolute():
+        return paths.expand(raw)
+    return paths.STATE_DIR / candidate
 
 
 def live(running: list[dict]) -> dict:

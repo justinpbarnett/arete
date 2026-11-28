@@ -15,6 +15,9 @@ from . import asks, events, runs, writes
 from .db import reader, require_workspace_contract
 
 TABLES = {"workspaces": "kept, including removed rows", "workspace_files": "with workspace"}
+PATHS = [
+    ("workspace_files", "name", "worktrees"),
+]
 
 JSON_FIELDS = ("checkouts", "held_by", "heads", "onto", "retained", "release_excluded")
 CHANGE_FIELDS = ("state", "kept_reason", "owner_run")

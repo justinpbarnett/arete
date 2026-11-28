@@ -1913,6 +1913,15 @@ def defer_presence(
                 redacted = {**result, "text": "[shown once]"}
                 claims_store.overwrite(actor, key, row["status"], api_http.json_bytes(redacted), row["last_seq"],
                                        expected_status=row["status"])
+            if (
+                row["status"] == 202
+                and isinstance(result, dict)
+                and isinstance(result.get("export"), dict)
+                and result["export"].get("id")
+            ):
+                from urllib.parse import quote
+
+                handler.location = f"/api/v1/exports/{quote(str(result['export']['id']), safe='')}"
             return result
         if row:
             raise idempotency.Unconfirmed("The earlier request did not record a result. Check its effect before trying again.")
@@ -2007,6 +2016,11 @@ def _execute_pending_command(req: dict, secret_value: str | None) -> tuple[int, 
     if op_name == "push.subscribe":
         sub = webpush.subscribe_v1(values, principals.contact(person))
         return 201, api.with_seq({"subscription": sub})
+    if op_name == "export.create":
+        from . import exports as exports_mod
+
+        created_export = exports_mod.create_and_start(values, actor=actor)
+        return 202, api.with_seq({"export": created_export})
     if op_name == "outbox.approve":
         from . import outbox
 

@@ -41,6 +41,8 @@ def cmd_release_journeys(args) -> int:
 def cmd_run(args) -> int:
     from .. import client, pipeline
 
+    if moved := foundation.read_moved_to():
+        raise foundation.Moved(moved)
     environment_retry = bool(args.continues or args.environment_release)
     if environment_retry and (not (args.local and args.force and args.continues and args.environment_release)
                               or args.dry_run):

@@ -7659,6 +7659,7 @@ class _CliThroughServeCase(unittest.TestCase):
         "poll": "POST /api/v1/sources/{source}/poll",
         "jira-check": "GET /api/v1/sources",
         "derived recompute band:demo --base-version 1": "POST /api/v1/derived/band/{line}/recompute",
+        "export": "POST /api/v1/exports",
     }
     ONLINE_VARIANTS = {
         "poll --dry-run": "POST /api/v1/sources/{source}/poll",
@@ -7674,6 +7675,7 @@ class _CliThroughServeCase(unittest.TestCase):
         "session --chat 1 list": "GET /api/chats/{chat}/sessions",
         "session --chat 1 report r1": "GET /api/chats/{chat}/sessions/{session}/report",
         "session --chat 1 stop r1": "POST /api/chats/{chat}/sessions/{session}/stop",
+        "export --move https://new.example.ts.net --label snap --out bundle.tar": "POST /api/v1/exports",
     }
     CREDENTIAL_COMMANDS = ("login --token-stdin", "logout", "pair")
     READS = (
@@ -7694,7 +7696,7 @@ class _CliThroughServeCase(unittest.TestCase):
         "codex-guard": "codex", "config ask-run": "drafts", "dashboard": "dashboard", "devices probe": "devices",
         "document": "document", "eval": "evals", "experiment optimize": "lab.optimize",
         "experiment promote": "lab.optimize", "experiment run": "lab.experiment", "experiment sample": "lab.experiment",
-        "guard": "guard", "heartbeat": "heartbeat", "hook": "tool_events", "init": "commands.setup",
+        "guard": "guard", "heartbeat": "heartbeat", "hook": "tool_events", "import": "exports", "init": "commands.setup",
         "install": "install", "jev compare": "lab.calibrate", "jev sample": "lab.calibrate",
         "loop exec": "loop_run", "loop new": "scaffold", "loop requeue": "store.loops", "loop try": "scaffold",
         "mcp": "mcp_stdio", "mcp-ask": "owner_asks", "mcp-config": "commands.api",
@@ -7733,6 +7735,8 @@ class _CliThroughServeCase(unittest.TestCase):
         "repo show fixture --json": "commands.setup",
         "repo staging-profile fixture --policy-file policy.json": "commands.setup",
         "repo standing-production fixture --after-issue 7 --promise-file smoke.json": "commands.setup",
+        "import bundle.tar --copy": "exports.import_bundle",
+        "import bundle.tar --move": "exports.import_bundle",
     }
 
     @classmethod
@@ -9739,8 +9743,8 @@ class VersionedApiTests(unittest.TestCase):
 
         registry, _ = request("/api/v1/contract")
         operations = registry["operations"]
-        self.assertEqual(len(operations), 205)
-        self.assertEqual(len({op["name"] for op in operations}), 205)
+        self.assertEqual(len(operations), 207)
+        self.assertEqual(len({op["name"] for op in operations}), 207)
         for op in operations:
             with self.subTest(op=op["name"]):
                 contract.validate(op["example"]["input"], op["input"])
@@ -29628,3 +29632,1282 @@ class TaskScreenAndActivityTests(unittest.TestCase):
         self.assertEqual(screen["task"]["id"], tid)
         self.assertEqual(len(screen["comments"]), 1)
         self.assertEqual(screen["comments"][0]["body"], "Keep this note once")
+
+
+class _ExportImportCase(unittest.TestCase):
+    """Shared isolated subprocess harness for #315, #908, and #909 behavior tests."""
+
+    def _run_export_child(self, body: str, *, with_keychain: bool = False) -> dict:
+        root, env = isolated_behavior_environment(self)
+        env["ARETE_DRIVE_FLUSH"] = "0"
+        if with_keychain:
+            bin_dir = root / "fake-bin"
+            bin_dir.mkdir(exist_ok=True)
+            sec = bin_dir / "security"
+            sec.write_text(f"#!{sys.executable}\n" + r"""
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+stdin = sys.stdin.read() if argv == ['-i'] else ''
+log_path = Path(os.environ['HOME']) / 'security-calls.jsonl'
+with log_path.open('a', encoding='utf-8') as log:
+    log.write(json.dumps([argv, stdin]) + '\n')
+args = shlex.split(stdin) if stdin else argv
+db_path = Path(os.environ['HOME']) / 'fake-keychain.json'
+items = json.loads(db_path.read_text(encoding='utf-8')) if db_path.exists() else {}
+item = args[args.index('-s') + 1] + '/' + args[args.index('-a') + 1]
+if args[0] == 'add-generic-password':
+    items[item] = args[args.index('-w') + 1]
+    db_path.write_text(json.dumps(items), encoding='utf-8')
+elif item not in items:
+    sys.exit(44)
+elif args[0] == 'find-generic-password':
+    if '-w' in args:
+        print(items[item])
+    else:
+        print('keychain: "fake"')
+else:
+    assert args[0] == 'delete-generic-password'
+    del items[item]
+    db_path.write_text(json.dumps(items), encoding='utf-8')
+""", encoding="utf-8")
+            sec.chmod(0o700)
+            env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", os.defpath)
+            env["ARETE_FAKE_KEYCHAIN_DB"] = str(root / "fake-keychain.json")
+            env["ARETE_FAKE_KEYCHAIN_LOG"] = str(root / "security-calls.jsonl")
+
+        prelude = r"""
+import base64
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+from urllib.parse import quote
+
+from arete import (
+    backup,
+    board,
+    client,
+    config,
+    configrepo,
+    control,
+    credential_http,
+    dashboard,
+    exports,
+    inbox,
+    leases,
+    loop_run,
+    outbox,
+    paths,
+    principals,
+    record,
+    replay,
+    secretstore,
+    serve,
+    sessions,
+    tailnet,
+    tasks,
+    util,
+)
+from arete.store import (
+    blobs as blob_store,
+    chats as chat_store,
+    config as config_store,
+    db,
+    exports as exports_store,
+    runs as run_store,
+    tasks as task_store,
+    tokens as token_store,
+)
+
+ROOT = Path(os.environ["ARETE_STATE_DIR"]).parent
+
+def seed_basic_repo_and_config(*, with_keychain=False, store_dir=None):
+    repo_dir = ROOT / "repos" / "sample"
+    replay.sample(repo_dir)
+    loop_dir = paths.CONFIG_DIR / "loops" / "watcher"
+    loop_dir.mkdir(parents=True, exist_ok=True)
+    (loop_dir / "loop.toml").write_text(
+        'name = "watcher"\nkind = "command"\nenabled = true\n[trigger]\nevery = "1m"\n'
+        '[run]\ncommand = "true"\n',
+        encoding="utf-8",
+    )
+    if with_keychain:
+        secrets_block = '\n[secrets]\nstore = "keychain"\n'
+    elif store_dir is not None:
+        store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(store_dir, 0o700)
+        secrets_block = f'\n[secrets]\nstore = "pve_store"\nstore_dir = "{store_dir.as_posix()}"\n'
+    else:
+        secrets_block = ""
+    paths.CONFIG_FILE.write_text(
+        '[replay]\nall = true\n\n'
+        f'[serve]\nloop_dirs = ["{(paths.CONFIG_DIR / "loops").as_posix()}"]\n'
+        f'{secrets_block}\n'
+        '[[repo]]\nname = "sample"\n'
+        f'path = "{repo_dir.as_posix()}"\n'
+        'pipeline = true\n',
+        encoding="utf-8",
+    )
+    return repo_dir
+
+@contextlib.contextmanager
+def live_dashboard(login="owner@example.test"):
+    logins = tailnet.Logins(mock.Mock())
+    logins.of = lambda _: login
+    with mock.patch("socket.getfqdn", return_value="127.0.0.1"):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
+    server.node = SimpleNamespace(names={"127.0.0.1"})
+    server.logins = logins
+    server.tls = object()
+    server.pending_secrets = {}
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield server, port
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+def http_req(port, method, path, body=None, *, token="", session="", headers=None):
+    hdrs = dict(headers or {})
+    if "Idempotency-Key" in hdrs and len(hdrs["Idempotency-Key"]) < 8:
+        hdrs["Idempotency-Key"] = f"idem-{hdrs['Idempotency-Key']}-key"
+    if token:
+        hdrs["Authorization"] = f"Bearer {token}"
+    if session:
+        hdrs["Cookie"] = f"{credential_http.COOKIE}={session}"
+        hdrs["X-Arete"] = "1"
+    raw = None
+    if body is not None:
+        raw = json.dumps(body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+    try:
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8", errors="replace")
+        res_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, res_headers, json.loads(data) if data else {}
+    finally:
+        conn.close()
+
+def emit(payload):
+    print("BEHAVIOR_RESULT=" + json.dumps(payload), flush=True)
+"""
+        command = api_check.child_command(api_check.SOURCE, prelude + "\n" + body)
+        done = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=CHILD_HANG_TIMEOUT)
+        self.assertEqual(
+            done.returncode, 0,
+            f"export/import child failed ({done.returncode}):\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}",
+        )
+        for line in reversed(done.stdout.splitlines()):
+            if line.startswith("BEHAVIOR_RESULT="):
+                return json.loads(line.removeprefix("BEHAVIOR_RESULT="))
+        self.fail(f"missing BEHAVIOR_RESULT in stdout:\n{done.stdout}\nSTDERR:\n{done.stderr}")
+
+
+class InstancePathsAndRegistryTests(_ExportImportCase):
+    def test_paths_registry_entries_name_real_columns(self):
+        res = self._run_export_child(r"""
+db.migrate()
+entries = exports_store.registered_paths()
+assert ("runs", "log", "state") in entries, entries
+assert ("turn_index", "file", "state") in entries, entries
+assert ("run_streams", "path", "state") in entries, entries
+assert ("config_index", "path", "config") in entries, entries
+with db.reader() as c:
+    ver = c.execute("PRAGMA user_version").fetchone()[0]
+    assert ver == db.LATEST and ver >= db.ACCOUNTS_NULLABLE_FP_SCHEMA
+    applied = {r[0] for r in c.execute("SELECT name FROM schema_migrations")}
+    assert "m0085_exports_table.py" in applied
+    assert "m0086_runs_log_relative.py" in applied
+    assert "m0087_credentials_account_nullable_fp.py" in applied
+    for table, column, root in entries:
+        assert root in exports_store.PATH_ROOTS, (table, column, root)
+        cols = {r[1] for r in c.execute(f"PRAGMA table_info({db.quoted(table)})")}
+        assert column in cols, f"{table}.{column} missing from schema"
+emit({"ok": True, "count": len(entries)})
+""")
+        self.assertTrue(res["ok"])
+        self.assertGreaterEqual(res["count"], 4)
+
+    def test_runs_log_relative_and_backfill_across_home(self):
+        res = self._run_export_child(r"""
+# Set up HOME/.local/share/arete as STATE_DIR so ~/... legacy rows normalize cleanly.
+home_a = ROOT / "home-a"
+state_a = home_a / ".local" / "share" / "arete"
+home_b = ROOT / "home-b"
+state_b = home_b / ".local" / "share" / "arete"
+state_a.mkdir(parents=True, exist_ok=True)
+orig_home = os.environ["HOME"]
+os.environ["HOME"] = str(home_a)
+with mock.patch.multiple(
+    paths,
+    HOME=home_a,
+    STATE_DIR=state_a,
+    DB_FILE=state_a / "arete.db",
+    RUNS_DIR=state_a / "runs",
+    LOCKS_DIR=state_a / "locks",
+    WORKTREES_DIR=state_a / "worktrees",
+    LOG_DIR=state_a / "logs",
+):
+    db.migrate(through=db.EXPORTS_SCHEMA)
+    with db.tx() as c:
+        now = util.iso()
+        c.execute(
+            "INSERT INTO runs (id, kind, status, started, finished, log) VALUES (?, 'loop', 'done', ?, ?, ?)",
+            ("legacy-in", now, now, "~/.local/share/arete/runs/legacy-in/run.log"),
+        )
+        c.execute(
+            "INSERT INTO runs (id, kind, status, started, finished, log) VALUES (?, 'loop', 'done', ?, ?, ?)",
+            ("legacy-out", now, now, "/elsewhere/outside/run.log"),
+        )
+    (state_a / "runs" / "legacy-in").mkdir(parents=True, exist_ok=True)
+    (state_a / "runs" / "legacy-in" / "run.log").write_text("hello legacy\n", encoding="utf-8")
+
+    # Apply m0083 backfill migration.
+    db.migrate()
+    with db.reader() as c:
+        in_log = c.execute("SELECT log FROM runs WHERE id = 'legacy-in'").fetchone()[0]
+        out_log = c.execute("SELECT log FROM runs WHERE id = 'legacy-out'").fetchone()[0]
+    assert in_log == "runs/legacy-in/run.log", in_log
+    assert out_log == "/elsewhere/outside/run.log", out_log
+
+    # Check writers store relative paths for loop runs and sessions.
+    loop_rel = paths.state_relative(paths.RUNS_DIR / "new-loop-1" / "run.log")
+    sess_rel = paths.state_relative(state_a / "sessions" / "sess-1" / "session.log")
+    assert loop_rel == "runs/new-loop-1/run.log", loop_rel
+    assert sess_rel == "sessions/sess-1/session.log", sess_rel
+
+# Move state folder under another HOME and confirm board.log_file still finds it.
+shutil.copytree(state_a, state_b)
+os.environ["HOME"] = str(home_b)
+with mock.patch.multiple(
+    paths,
+    HOME=home_b,
+    STATE_DIR=state_b,
+    DB_FILE=state_b / "arete.db",
+    RUNS_DIR=state_b / "runs",
+):
+    found = board.log_file({"id": "legacy-in", "log": in_log})
+    assert found == state_b / "runs" / "legacy-in" / "run.log", found
+    assert found.read_text(encoding="utf-8") == "hello legacy\n"
+    outside = board.log_file({"id": "legacy-out", "log": out_log})
+    assert outside == Path("/elsewhere/outside/run.log"), outside
+os.environ["HOME"] = orig_home
+emit({"ok": True, "in_log": in_log, "out_log": out_log})
+""")
+        self.assertTrue(res["ok"])
+
+
+class InstanceMoveFenceTests(_ExportImportCase):
+    def test_fence_while_moving(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config()
+db.migrate()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "cli", ["*"])
+    c.execute("INSERT INTO schema_meta (key, value) VALUES ('moving', 'EX-1')")
+    now = util.iso()
+    # Dead running row that Server.reap would otherwise reap.
+    c.execute(
+        "INSERT INTO runs (id, kind, status, started, pid, lock) VALUES ('dead-run-1', 'loop', 'running', ?, 999999, 'loop-watcher')",
+        (now,),
+    )
+
+srv = serve.Server()
+with live_dashboard() as (_, port):
+    st1, _, b1 = http_req(port, "POST", "/api/tasks", {"repo": "sample", "prompt": "do thing"}, token=owner_token)
+    assert st1 == 409 and "EX-1" in json.dumps(b1), (st1, b1)
+    st2, _, b2 = http_req(port, "POST", "/api/v1/loops/watcher/start", {}, token=owner_token, headers={"Idempotency-Key": "mv-1"})
+    assert st2 == 409 and "EX-1" in json.dumps(b2), (st2, b2)
+
+    assert srv.tick() is True
+    with db.reader() as c:
+        run_rows = [dict(r) for r in c.execute("SELECT id, status FROM runs ORDER BY id")]
+    assert run_rows == [{"id": "dead-run-1", "status": "running"}], run_rows
+
+    # Clear moving fence and dead row; launch now succeeds.
+    with db.tx() as c:
+        c.execute("DELETE FROM schema_meta WHERE key = 'moving'")
+        c.execute("UPDATE runs SET status = 'done', finished = ? WHERE id = 'dead-run-1'", (util.iso(),))
+    with mock.patch.object(control, "detach", return_value=SimpleNamespace(poll=lambda: None, pid=os.getpid())):
+        st3, _, b3 = http_req(port, "POST", "/api/v1/loops/watcher/start", {}, token=owner_token, headers={"Idempotency-Key": "mv-2"})
+    assert st3 == 201 and b3.get("run", {}).get("id"), (st3, b3)
+emit({"ok": True, "st1": st1, "st2": st2, "st3": st3})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_moved_copy_refuses_writers_and_cli_without_touching_db(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config()
+db.migrate()
+owner = principals.seed_owner("owner@example.test")
+moved_url = "http://new.invalid:8787"
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "cli", ["*"])
+    c.execute("INSERT INTO schema_meta (key, value) VALUES ('moved_to', ?)", (moved_url,))
+
+srv = serve.Server()
+with live_dashboard() as (_, port):
+    st, _, body = http_req(port, "POST", "/api/tasks", {"repo": "sample", "prompt": "blocked"}, token=owner_token)
+    assert st == 409 and moved_url in json.dumps(body), (st, body)
+    assert srv.tick() is True
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
+
+# Copy state folder to an isolated copy directory and verify all CLI commands exit 1 without touching arete.db.
+copy_root = ROOT / "moved-copy"
+copy_state = copy_root / "state"
+copy_cfg = copy_root / "config"
+shutil.copytree(paths.STATE_DIR, copy_state)
+shutil.copytree(paths.CONFIG_DIR, copy_cfg)
+for suffix in ("-wal", "-shm"):
+    (copy_state / f"arete.db{suffix}").unlink(missing_ok=True)
+copy_db = copy_state / "arete.db"
+sha_before = hashlib.sha256(copy_db.read_bytes()).hexdigest()
+
+copy_env = {
+    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    "HOME": str(copy_root / "home"),
+    "TMPDIR": str(copy_root / "tmp"),
+    "ARETE_STATE_DIR": str(copy_state),
+    "ARETE_CONFIG_DIR": str(copy_cfg),
+    "ARETE_LOG_DIR": str(copy_root / "logs"),
+    "ARETE_WORKTREES_DIR": str(copy_root / "worktrees"),
+    "ARETE_DRIVE_FLUSH": "0",
+}
+for d in (copy_root / "home", copy_root / "tmp", copy_root / "logs", copy_root / "worktrees"):
+    d.mkdir(parents=True, exist_ok=True)
+
+commands = [
+    ["approve", "1"],
+    ["task", "add", "--repo", "sample", "x"],
+    ["run", "--local", "sample", "1"],
+    ["loop", "start", "watcher"],
+    ["serve"],
+]
+outputs = {}
+for args in commands:
+    proc = subprocess.run(
+        paths.cli_command(*args),
+        cwd=copy_root,
+        env=copy_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 1, (args, proc.returncode, combined)
+    assert moved_url in combined, (args, combined)
+    outputs[" ".join(args)] = proc.returncode
+
+sha_after = hashlib.sha256(copy_db.read_bytes()).hexdigest()
+assert sha_after == sha_before, "arete.db modified on moved copy"
+wal_file = copy_state / "arete.db-wal"
+assert not wal_file.exists() or wal_file.stat().st_size == 0, "WAL holds frames on moved copy"
+emit({"ok": True, "commands": outputs})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_crash_recovery_fails_running_export_and_clears_moving(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config()
+db.migrate()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "cli", ["*"])
+    row = exports_store.create_row(c, label="crashed", created_by=owner)
+    exports_store.mark_running(c, int(row["id"]))
+
+# Constructing serve.Server() recovers the crashed export on start.
+serve.Server()
+exp = exports_store.get("EX-1")
+assert exp["state"] == "failed", exp
+assert exp["error"] == "serve stopped during the export", exp
+assert db.schema_metadata().get("moving") is None
+
+with live_dashboard() as (_, port), mock.patch.object(
+    control, "detach", return_value=SimpleNamespace(poll=lambda: None, pid=os.getpid())
+):
+    st, _, body = http_req(port, "POST", "/api/v1/loops/watcher/start", {}, token=owner_token, headers={"Idempotency-Key": "cr-1"})
+assert st == 201 and body.get("run", {}).get("id"), (st, body)
+emit({"ok": True, "state": exp["state"], "error": exp["error"]})
+""")
+        self.assertTrue(res["ok"])
+
+
+class InstanceExportRefusalsTests(_ExportImportCase):
+    def test_export_create_refusals_and_validation(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config()
+db.migrate()
+configrepo.init()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+
+with live_dashboard() as (_, port):
+    # 1. Validation: runs_since + moved_to -> 422 validation
+    st, _, body = http_req(
+        port, "POST", "/api/v1/exports",
+        {"runs_since": "2026-01-01T00:00:00Z", "moved_to": "http://new.invalid:8787"},
+        session=session_token, headers={"Idempotency-Key": "val-1"},
+    )
+    assert st == 422 and body.get("code") == "validation", (st, body)
+
+    # Own serve URL -> 422 validation
+    st_own, _, b_own = http_req(
+        port, "POST", "/api/v1/exports",
+        {"moved_to": f"https://127.0.0.1:{port}"},
+        session=session_token, headers={"Idempotency-Key": "val-2"},
+    )
+    assert st_own == 422 and b_own.get("code") == "validation", (st_own, b_own)
+
+    # 2. Running run -> 409 invalid_state naming run, no export row, no moving key
+    with db.tx() as c:
+        now = util.iso()
+        c.execute("INSERT INTO runs (id, kind, status, started) VALUES ('run-live-1', 'loop', 'running', ?)", (now,))
+    st, _, body = http_req(port, "POST", "/api/v1/exports", {}, session=session_token, headers={"Idempotency-Key": "ref-run"})
+    assert st == 409 and body.get("code") == "invalid_state" and "run-live-1" in json.dumps(body), (st, body)
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
+        assert "moving" not in db.metadata(c)
+    with db.tx() as c:
+        c.execute("UPDATE runs SET status = 'done', finished = ? WHERE id = 'run-live-1'", (util.iso(),))
+
+    # 3. Open lease -> 409 invalid_state naming lease
+    with db.tx() as c:
+        lid = leases.ensure_run_lease(c, "run-live-1", device="local")
+    st, _, body = http_req(port, "POST", "/api/v1/exports", {}, session=session_token, headers={"Idempotency-Key": "ref-lease"})
+    assert st == 409 and body.get("code") == "invalid_state" and f"L-{lid}" in json.dumps(body), (st, body)
+    with db.tx() as c:
+        c.execute("UPDATE leases SET released = ? WHERE id = ?", (util.iso(), lid))
+
+    # 4. Non-relative runs.log -> 409 naming runs.log of <run id>
+    with db.tx() as c:
+        c.execute("UPDATE runs SET log = '/elsewhere/run.log' WHERE id = 'run-live-1'")
+    st, _, body = http_req(port, "POST", "/api/v1/exports", {}, session=session_token, headers={"Idempotency-Key": "ref-path"})
+    assert st == 409 and "runs.log of run-live-1" in json.dumps(body), (st, body)
+    with db.tx() as c:
+        c.execute("UPDATE runs SET log = 'runs/run-live-1/run.log' WHERE id = 'run-live-1'")
+
+    # 5. Approved push outbox item refused; 49 sent push items with absolute workdirs allowed; once rejected -> 202 done
+    with db.tx() as c:
+        now = util.iso()
+        for i in range(49):
+            c.execute(
+                "INSERT INTO outbox (marker, target, kind, object, audience, drafted_by, slot, rev, state, sent_ref, created, updated) "
+                "VALUES (?, 'git', 'push', 'sample', 'self', ?, ?, 1, 'sent', ?, ?, ?)",
+                (f"m-sent-{i}", owner, f"slot-sent-{i}", f"ref-sent-{i}", now, now),
+            )
+            ob_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+            c.execute(
+                "INSERT INTO outbox_revisions (item, rev, by, body, at) VALUES (?, 1, ?, ?, ?)",
+                (ob_id, owner, json.dumps({"workdir": f"/abs/host/path/{i}"}), now),
+            )
+        c.execute(
+            "INSERT INTO outbox (marker, target, kind, object, audience, drafted_by, slot, rev, state, created, updated) "
+            "VALUES ('m-open', 'git', 'push', 'sample', 'self', ?, 'slot-open', 1, 'approved', ?, ?)",
+            (owner, now, now),
+        )
+        open_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    st, _, body = http_req(port, "POST", "/api/v1/exports", {}, session=session_token, headers={"Idempotency-Key": "ref-ob"})
+    assert st == 409 and body.get("code") == "invalid_state" and f"ob-{open_id}" in json.dumps(body), (st, body)
+
+    with db.tx() as c:
+        c.execute("UPDATE outbox SET state = 'rejected' WHERE id = ?", (open_id,))
+
+    st, hdrs, body = http_req(port, "POST", "/api/v1/exports", {"label": "after-reject"}, session=session_token, headers={"Idempotency-Key": "ok-1"})
+    assert st == 202 and hdrs.get("location") == "/api/v1/exports/EX-1", (st, hdrs, body)
+    exp_id = body["export"]["id"]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        gst, _, gbody = http_req(port, "GET", f"/api/v1/exports/{exp_id}", session=session_token)
+        assert gst == 200
+        if gbody["export"]["state"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert gbody["export"]["state"] == "done", gbody
+emit({"ok": True, "exp": gbody["export"]["id"]})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_cli_export_writes_default_bundle_and_prints_manifest_without_parts(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config()
+db.migrate()
+configrepo.init()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "owner-cli", ["*"])
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+tag = db.schema_metadata()["instance_tag"]
+from arete import credential_files
+credential_files.write_client(tag, owner_token)
+
+with live_dashboard() as (httpd, port):
+    # Auto-approve presence items from a paired session in the background to mimic faked presence gate.
+    stop_flag = threading.Event()
+    def auto_approve():
+        from arete.store import inbox as inbox_store
+        while not stop_flag.is_set():
+            with db.reader() as c:
+                rows = c.execute("SELECT id, kind, version FROM inbox WHERE state = 'open' AND subject LIKE 'presence:%'").fetchall()
+            for r in rows:
+                iid = inbox_store.format_id(int(r["id"]))
+                http_req(
+                    port, "POST", f"/api/v1/inbox/{iid}/resolve",
+                    {"base_version": int(r["version"]), "verb": "approve"},
+                    session=session_token, headers={"Idempotency-Key": f"approve-inb-{r['id']}-key"},
+                )
+            stop_flag.wait(0.05)
+    t = threading.Thread(target=auto_approve, daemon=True)
+    t.start()
+    try:
+        cli_env = {
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ["HOME"],
+            "TMPDIR": os.environ["TMPDIR"],
+            "ARETE_STATE_DIR": str(paths.STATE_DIR),
+            "ARETE_CONFIG_DIR": str(paths.CONFIG_DIR),
+            "ARETE_LOG_DIR": str(paths.LOG_DIR),
+            "ARETE_WORKTREES_DIR": str(paths.WORKTREES_DIR),
+            "ARETE_SERVER": f"http://127.0.0.1:{port}",
+            "ARETE_DRIVE_FLUSH": "0",
+            **({"XDG_STATE_HOME": os.environ["XDG_STATE_HOME"]} if "XDG_STATE_HOME" in os.environ else {}),
+        }
+        out_cwd = ROOT / "cli-export-out"
+        out_cwd.mkdir(exist_ok=True)
+        proc = subprocess.run(
+            paths.cli_command("export", "--label", "cli-test"),
+            cwd=out_cwd, env=cli_env, capture_output=True, text=True, timeout=30, check=False,
+        )
+    finally:
+        stop_flag.set()
+        t.join(timeout=5)
+assert proc.returncode == 0, proc.stdout + proc.stderr
+printed = json.loads(proc.stdout)
+assert printed["format"] == 1 and "parts" not in printed and printed["instance_tag"] == tag, printed
+default_bundle = out_cwd / f"arete-{tag}-EX-1.tar"
+assert default_bundle.is_file() and default_bundle.stat().st_size > 0
+emit({"ok": True, "file": default_bundle.name})
+""")
+        self.assertTrue(res["ok"])
+
+
+class InstanceExportBundleTests(_ExportImportCase):
+    def test_export_bundle_scrubbing_permissions_and_wait_ver(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config(with_keychain=True)
+mock.patch.object(config, "keychain_program", return_value=shutil.which("security")).start()
+db.migrate()
+configrepo.init()
+# Add a second commit to config repo.
+(paths.CONFIG_DIR / "notes.txt").write_text("second commit\n", encoding="utf-8")
+configrepo.commit_hand_edits()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "owner-cli", ["*"])
+    _, read_token = token_store.insert(c, owner, "reader", ["read"])
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+    tok_hashes = [r[0] for r in c.execute("SELECT hash FROM tokens")]
+
+sec_val_1 = "super-secret-alpha-value-998877"
+sec_val_2 = "super-secret-beta-value-112233"
+secretstore.put("global", "ALPHA_KEY", sec_val_1, "api_key", owner)
+secretstore.put("global", "BETA_KEY", sec_val_2, "api_key", owner)
+fp_key = secretstore.fingerprint_key()
+
+# Seed a finished loop run with record files, a blob, and a chat.
+run_id = "loop-fin-1"
+run_dir = paths.RUNS_DIR / run_id
+(run_dir / "record").mkdir(parents=True, exist_ok=True)
+(run_dir / "run.log").write_text("finished loop output\n", encoding="utf-8")
+(run_dir / "record" / "steps.jsonl.gz").write_bytes(b"\x1f\x8b\x08\x00" + b"rec")
+user_blob_sha = blob_store.put(b"hello user blob", "artifact")
+with db.tx() as c:
+    now = util.iso()
+    c.execute(
+        "INSERT INTO runs (id, kind, status, started, finished, log) VALUES (?, 'loop', 'done', ?, ?, ?)",
+        (run_id, now, now, f"runs/{run_id}/run.log"),
+    )
+    c.execute("INSERT INTO chats (title, created, updated) VALUES ('owner chat', ?, ?)", (now, now))
+    cid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    c.execute("INSERT INTO chat_messages (chat_id, sender, text, ts) VALUES (?, 'user', 'hi', ?)", (cid, now))
+
+with live_dashboard() as (_, port):
+    st, hdrs, created = http_req(
+        port, "POST", "/api/v1/exports", {"label": "full"},
+        session=session_token, headers={"Idempotency-Key": "exp-full-1"},
+    )
+    assert st == 202 and hdrs.get("location") == "/api/v1/exports/EX-1", (st, hdrs, created)
+    where = client.Server("http", "127.0.0.1", port, "127.0.0.1")
+    ev = client.wait_ver(
+        created["export"]["subject"],
+        after_ver=created["export"]["version"],
+        since=created["seq"],
+        timeout=15.0,
+        done=lambda e: (e.get("data") or {}).get("state") in ("done", "failed"),
+        where=where,
+        token=owner_token,
+    )
+    assert ev["data"]["state"] == "done", ev
+    gst, _, gbody = http_req(port, "GET", "/api/v1/exports/EX-1", token=owner_token)
+    assert gst == 200 and gbody["export"]["state"] == "done"
+    exp = gbody["export"]
+    blob_sha = exp["blob"]
+
+    # blob.get: 403 scope_missing for read token, 200 for owner.
+    rst, _, rbody = http_req(port, "GET", f"/api/v1/blobs/{blob_sha}", token=read_token)
+    assert rst == 403 and rbody.get("code") == "scope_missing", (rst, rbody)
+    ost, _, obody = http_req(port, "GET", f"/api/v1/blobs/{blob_sha}", token=owner_token)
+    assert ost == 200, (ost, obody)
+    bundle_bytes = base64.b64decode(obody["blob"]["data"]) if obody["blob"]["encoding"] == "base64" else obody["blob"]["data"].encode()
+    assert hashlib.sha256(bundle_bytes).hexdigest() == blob_sha
+
+# Inspect bundle bytes and unpacked parts for zero leaks and exact counts.
+forbidden_bytes = [
+    sec_val_1.encode(), sec_val_2.encode(),
+    owner_token.encode(), read_token.encode(), session_token.encode(),
+    fp_key, fp_key.hex().encode(),
+    *(h.encode() for h in tok_hashes),
+]
+for needle in forbidden_bytes:
+    assert needle not in bundle_bytes, f"leaked secret/token bytes in bundle: {needle[:16]!r}"
+
+unpack_dir = ROOT / "check-bundle"
+unpack_dir.mkdir()
+bundle_file = ROOT / "exported.tar"
+bundle_file.write_bytes(bundle_bytes)
+exports._safe_extract_tar(bundle_file, unpack_dir)
+manifest = json.loads((unpack_dir / "manifest.json").read_text(encoding="utf-8"))
+assert manifest["format"] == 1
+assert len(manifest["secrets"]) == 2
+for s in manifest["secrets"]:
+    assert set(s) == {"name", "scope", "fingerprint"}, s
+
+conn = db.connect_db(unpack_dir / "arete.db", readonly=True)
+try:
+    actual_counts = exports._user_table_counts(conn)
+    for t, cnt in actual_counts.items():
+        assert manifest["counts"][t] == cnt, (t, manifest["counts"][t], cnt)
+    unrevoked = conn.execute("SELECT COUNT(*) FROM tokens WHERE revoked_at IS NULL").fetchone()[0]
+    assert unrevoked == 0
+    bad_hashes = conn.execute("SELECT COUNT(*) FROM tokens WHERE hash NOT LIKE 'exported:%'").fetchone()[0]
+    assert bad_hashes == 0
+    assert conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0] == 1
+finally:
+    conn.close()
+emit({"ok": True, "blob": blob_sha, "secrets": len(manifest["secrets"])})
+""", with_keychain=True)
+        self.assertTrue(res["ok"])
+
+    def test_export_author_only_rows_multi_user(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config()
+db.migrate()
+configrepo.init()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+    now = util.iso()
+    c.execute("INSERT INTO chats (title, created, updated) VALUES ('private', ?, ?)", (now, now))
+    cid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    c.execute("INSERT INTO chat_messages (chat_id, sender, text, ts) VALUES (?, 'user', 'secret note', ?)", (cid, now))
+    c.execute("INSERT INTO runs (id, kind, status, started, finished) VALUES ('chat', 'chat', 'done', ?, ?)", (now, now))
+    c.execute("INSERT INTO chat_sessions (run_id, chat_id, linked) VALUES ('chat', ?, ?)", (cid, now))
+(paths.RUNS_DIR / "chat").mkdir(parents=True, exist_ok=True)
+(paths.RUNS_DIR / "chat" / "run.log").write_text("private chat log\n", encoding="utf-8")
+
+# Add second active human principal (multi_user ready).
+with db.tx() as c:
+    now = util.iso()
+    c.execute(
+        "INSERT INTO schema_meta (key, value) VALUES ('multi_user', 'ready') "
+        "ON CONFLICT(key) DO UPDATE SET value = 'ready'"
+    )
+    c.execute(
+        "INSERT INTO principals (id, kind, role, name, status, created) VALUES ('u:second01', 'human', 'member', 'Second', 'active', ?)",
+        (now,),
+    )
+
+with live_dashboard() as (_, port):
+    st, _, created = http_req(
+        port, "POST", "/api/v1/exports", {},
+        session=session_token, headers={"Idempotency-Key": "mu-1"},
+    )
+    assert st == 202
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        _, _, gbody = http_req(port, "GET", f"/api/v1/exports/{created['export']['id']}", session=session_token)
+        if gbody["export"]["state"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    exp = gbody["export"]
+    assert exp["state"] == "done", exp
+
+manifest = exp["manifest"]
+assert manifest["counts"]["chats"] == 0
+assert manifest["counts"]["chat_messages"] == 0
+assert manifest["counts"]["chat_sessions"] == 0
+
+bundle_bytes = blob_store.read(exp["blob"])
+bfile = ROOT / "mu.tar"
+bfile.write_bytes(bundle_bytes)
+out = ROOT / "mu-unpack"
+exports._safe_extract_tar(bfile, out)
+conn = db.connect_db(out / "arete.db", readonly=True)
+try:
+    for tbl in ("chats", "chat_messages", "chat_sessions"):
+        assert conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] == 0
+finally:
+    conn.close()
+with tarfile.open(out / "runs.tar", "r") as tf:
+    names = tf.getnames()
+    assert not any(n == "chat" or n.startswith("chat/") for n in names), names
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_export_fence_during_snapshot_and_moved_to(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config()
+db.migrate()
+configrepo.init()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "owner-cli", ["*"])
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+
+srv = serve.Server()
+real_snapshot = backup.snapshot
+observed = {}
+
+with live_dashboard() as (_, port):
+    def hooked_snapshot(reason, *, target=None):
+        st_task, _, b_task = http_req(port, "POST", "/api/tasks", {"repo": "sample", "prompt": "blocked"}, token=owner_token)
+        st_loop, _, b_loop = http_req(port, "POST", "/api/v1/loops/watcher/start", {}, token=owner_token, headers={"Idempotency-Key": "mid-1"})
+        tick_ok = srv.tick()
+        observed["task"] = (st_task, b_task)
+        observed["loop"] = (st_loop, b_loop)
+        observed["tick"] = tick_ok
+        with db.reader() as c:
+            observed["runs_during"] = c.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+        return real_snapshot(reason, target=target)
+
+    with mock.patch.object(backup, "snapshot", side_effect=hooked_snapshot):
+        st, _, created = http_req(
+            port, "POST", "/api/v1/exports", {},
+            session=session_token, headers={"Idempotency-Key": "fence-1"},
+        )
+        assert st == 202
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            _, _, gbody = http_req(port, "GET", f"/api/v1/exports/{created['export']['id']}", session=session_token)
+            if gbody["export"]["state"] in ("done", "failed"):
+                break
+            time.sleep(0.05)
+    assert gbody["export"]["state"] == "done", gbody
+    assert observed["task"][0] == 409 and "EX-1" in json.dumps(observed["task"][1]), observed["task"]
+    assert observed["loop"][0] == 409 and "EX-1" in json.dumps(observed["loop"][1]), observed["loop"]
+    assert observed["runs_during"] == 0
+    assert db.schema_metadata().get("moving") is None
+
+    # Now take a --move export and confirm moved_to fences subsequent POST /api/tasks.
+    moved_url = "http://new.invalid:8787"
+    st2, _, created2 = http_req(
+        port, "POST", "/api/v1/exports", {"moved_to": moved_url},
+        session=session_token, headers={"Idempotency-Key": "move-1"},
+    )
+    assert st2 == 202
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        _, _, gbody2 = http_req(port, "GET", f"/api/v1/exports/{created2['export']['id']}", session=session_token)
+        if gbody2["export"]["state"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert gbody2["export"]["state"] == "done", gbody2
+    st_after, _, b_after = http_req(port, "POST", "/api/tasks", {"repo": "sample", "prompt": "after move"}, token=owner_token)
+    assert st_after == 409 and moved_url in json.dumps(b_after), (st_after, b_after)
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
+
+
+class InstanceImportTests(_ExportImportCase):
+    def test_import_copy_round_trip(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config(with_keychain=True)
+mock.patch.object(config, "keychain_program", return_value=shutil.which("security")).start()
+db.migrate()
+configrepo.init()
+(paths.CONFIG_DIR / "extra.txt").write_text("commit two\n", encoding="utf-8")
+configrepo.commit_hand_edits()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, owner_token = token_store.insert(c, owner, "owner-cli", ["*"])
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+    tok_hashes = [r[0] for r in c.execute("SELECT hash FROM tokens")]
+
+sec_val_1 = "copy-secret-one-987654321"
+sec_val_2 = "copy-secret-two-123456789"
+secretstore.put("global", "SECRET_ONE", sec_val_1, "api_key", owner)
+secretstore.put("global", "SECRET_TWO", sec_val_2, "api_key", owner)
+fp_key = secretstore.fingerprint_key()
+with db.tx() as c:
+    c.execute(
+        "INSERT INTO accounts (id, provider, identity, mode, holder, usage, fingerprint, created) "
+        "VALUES ('demo:api_key', 'demo', 'ident-1', 'api_key', ?, 'personal', 'old-acct-fp', ?)",
+        (owner, util.iso()),
+    )
+
+run_id = "loop-rt-1"
+run_dir = paths.RUNS_DIR / run_id
+run_dir.mkdir(parents=True, exist_ok=True)
+(run_dir / "run.log").write_text("round trip log\n", encoding="utf-8")
+with db.tx() as c:
+    now = util.iso()
+    c.execute(
+        "INSERT INTO runs (id, kind, status, started, finished, log) VALUES (?, 'loop', 'done', ?, ?, ?)",
+        (run_id, now, now, f"runs/{run_id}/run.log"),
+    )
+
+src_meta = db.schema_metadata()
+with live_dashboard() as (_, port):
+    st, _, created = http_req(port, "POST", "/api/v1/exports", {}, session=session_token, headers={"Idempotency-Key": "rt-1"})
+    assert st == 202
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        _, _, gbody = http_req(port, "GET", f"/api/v1/exports/{created['export']['id']}", session=session_token)
+        if gbody["export"]["state"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    exp = gbody["export"]
+    assert exp["state"] == "done", exp
+
+bundle_file = ROOT / "roundtrip.tar"
+bundle_file.write_bytes(blob_store.read(exp["blob"]))
+manifest = exp["manifest"]
+
+# Import into an empty target under a DIFFERENT HOME via CLI `arete import BUNDLE --copy`.
+target_root = ROOT / "target-copy"
+target_home = target_root / "home-other"
+target_state = target_root / "state"
+target_cfg = target_root / "config"
+target_home.mkdir(parents=True, exist_ok=True)
+(target_root / "tmp").mkdir(parents=True, exist_ok=True)
+target_env = {
+    "PATH": os.environ["PATH"],
+    "HOME": str(target_home),
+    "TMPDIR": str(target_root / "tmp"),
+    "ARETE_STATE_DIR": str(target_state),
+    "ARETE_CONFIG_DIR": str(target_cfg),
+    "ARETE_LOG_DIR": str(target_root / "logs"),
+    "ARETE_WORKTREES_DIR": str(target_root / "worktrees"),
+    "ARETE_DRIVE_FLUSH": "0",
+    "ARETE_FAKE_KEYCHAIN_DB": str(target_root / "target-keychain.json"),
+    "ARETE_FAKE_KEYCHAIN_LOG": str(target_root / "target-security-calls.jsonl"),
+}
+proc = subprocess.run(
+    paths.cli_command("import", str(bundle_file), "--copy"),
+    cwd=target_root,
+    env=target_env,
+    capture_output=True,
+    text=True,
+    timeout=30,
+    check=False,
+)
+assert proc.returncode == 0, proc.stdout + proc.stderr
+
+# Verify target state in-process with paths patched to target.
+with mock.patch.multiple(
+    paths,
+    HOME=target_home,
+    STATE_DIR=target_state,
+    DB_FILE=target_state / "arete.db",
+    RUNS_DIR=target_state / "runs",
+    CONFIG_DIR=target_cfg,
+    CONFIG_FILE=target_cfg / "config.toml",
+    LOCKS_DIR=target_state / "locks",
+    FINGERPRINT_KEY_FILE=target_state / "fingerprint.key",
+):
+    dst_meta = db.schema_metadata()
+    assert dst_meta["instance_id"] != src_meta["instance_id"]
+    assert dst_meta["instance_tag"] != src_meta["instance_tag"]
+    assert "moving" not in dst_meta and "moved_to" not in dst_meta and "token_key_ref" not in dst_meta
+    assert dst_meta["fingerprint_key_ref"].startswith(f"keychain:arete/{dst_meta['instance_tag']}/")
+
+    with db.reader() as c:
+        sec_rows = [dict(r) for r in c.execute("SELECT * FROM secrets ORDER BY name")]
+        assert len(sec_rows) == 2
+        for sr in sec_rows:
+            assert sr["status"] == "missing" and sr["missing_since"] and sr["fingerprint"] is None
+            assert f":arete/{dst_meta['instance_tag']}/" in sr["reference"], sr
+        imp_events = c.execute("SELECT COUNT(*) FROM secret_events WHERE event = 'imported'").fetchone()[0]
+        assert imp_events == 2
+        acct_fp = c.execute("SELECT fingerprint FROM accounts WHERE id = 'demo:api_key'").fetchone()[0]
+        assert acct_fp is None
+
+        # Compare config_index against a fresh rebuild_index.
+        before_idx = [dict(r) for r in c.execute("SELECT kind, name, path, sha256, commit_sha FROM config_index ORDER BY kind, name")]
+        dst_counts = exports._user_table_counts(c)
+        for tbl, expected in manifest["counts"].items():
+            if tbl in ("run_folders", "schema_meta", "secret_events", "schema_migrations"):
+                continue
+            assert dst_counts[tbl] == expected, (tbl, dst_counts[tbl], expected)
+        run_row = dict(c.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone())
+    log_path = board.log_file(run_row)
+    assert log_path.is_file() and log_path.is_relative_to(target_state), log_path
+
+    db.mark_writer(True)
+    configrepo.rebuild_index()
+    with db.reader() as c:
+        after_idx = [dict(r) for r in c.execute("SELECT kind, name, path, sha256, commit_sha FROM config_index ORDER BY kind, name")]
+    assert before_idx == after_idx and len(after_idx) >= 2
+
+    # First secretstore.put on the copied instance mints a fresh fingerprint key cleanly.
+    orig_home = os.environ["HOME"]
+    os.environ["HOME"] = str(target_home)
+    try:
+        secretstore.put("global", "SECRET_ONE", "new-host-secret-value-11111", "api_key", owner)
+    finally:
+        os.environ["HOME"] = orig_home
+
+# Scan every imported file for zero leaked bytes.
+forbidden = [
+    sec_val_1.encode(), sec_val_2.encode(),
+    owner_token.encode(), session_token.encode(),
+    fp_key, fp_key.hex().encode(),
+    *(h.encode() for h in tok_hashes),
+]
+for base in (target_state, target_cfg):
+    for p in base.rglob("*"):
+        if p.is_file():
+            data = p.read_bytes()
+            for needle in forbidden:
+                assert needle not in data, f"leaked bytes in {p}"
+
+emit({"ok": True, "old_tag": src_meta["instance_tag"], "new_tag": dst_meta["instance_tag"]})
+""", with_keychain=True)
+        self.assertTrue(res["ok"])
+        self.assertNotEqual(res["old_tag"], res["new_tag"])
+
+    def test_import_move_and_refusals(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config(with_keychain=True)
+mock.patch.object(config, "keychain_program", return_value=shutil.which("security")).start()
+db.migrate()
+configrepo.init()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+
+secretstore.put("global", "PRESENT_KEY", "present-secret-value-12345", "api_key", owner)
+secretstore.put("global", "ABSENT_KEY", "absent-secret-value-67890", "api_key", owner)
+src_meta = db.schema_metadata()
+src_tag = src_meta["instance_tag"]
+
+with live_dashboard() as (_, port):
+    # 1. Export WITHOUT --move
+    st1, _, c1 = http_req(port, "POST", "/api/v1/exports", {}, session=session_token, headers={"Idempotency-Key": "nomove-1"})
+    assert st1 == 202
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        _, _, g1 = http_req(port, "GET", f"/api/v1/exports/{c1['export']['id']}", session=session_token)
+        if g1["export"]["state"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    nomove_bundle = ROOT / "nomove.tar"
+    nomove_bundle.write_bytes(blob_store.read(g1["export"]["blob"]))
+
+    # 2. Export WITH --move
+    st2, _, c2 = http_req(
+        port, "POST", "/api/v1/exports", {"moved_to": "http://new.invalid:8787"},
+        session=session_token, headers={"Idempotency-Key": "withmove-1"},
+    )
+    assert st2 == 202
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        _, _, g2 = http_req(port, "GET", f"/api/v1/exports/{c2['export']['id']}", session=session_token)
+        if g2["export"]["state"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    move_bundle = ROOT / "move.tar"
+    move_bundle.write_bytes(blob_store.read(g2["export"]["blob"]))
+
+# Prepare target keychain holding ONLY PRESENT_KEY (and NOT ABSENT_KEY).
+target_root = ROOT / "target-move"
+target_state = target_root / "state"
+target_cfg = target_root / "config"
+target_home = target_root / "home"
+target_home.mkdir(parents=True, exist_ok=True)
+(target_root / "tmp").mkdir(parents=True, exist_ok=True)
+src_kc = json.loads((Path(os.environ["HOME"]) / "fake-keychain.json").read_text(encoding="utf-8"))
+dst_kc = {k: v for k, v in src_kc.items() if k.endswith("/PRESENT_KEY") or k.endswith("/FINGERPRINT_KEY")}
+dst_kc_file = target_home / "fake-keychain.json"
+dst_kc_file.write_text(json.dumps(dst_kc), encoding="utf-8")
+dst_kc_log = target_home / "security-calls.jsonl"
+
+target_env = {
+    "PATH": os.environ["PATH"],
+    "HOME": str(target_home),
+    "TMPDIR": str(target_root / "tmp"),
+    "ARETE_STATE_DIR": str(target_state),
+    "ARETE_CONFIG_DIR": str(target_cfg),
+    "ARETE_LOG_DIR": str(target_root / "logs"),
+    "ARETE_WORKTREES_DIR": str(target_root / "worktrees"),
+    "ARETE_DRIVE_FLUSH": "0",
+    "ARETE_FAKE_KEYCHAIN_DB": str(dst_kc_file),
+    "ARETE_FAKE_KEYCHAIN_LOG": str(dst_kc_log),
+}
+
+# Refusal 1: importing non-move bundle with --move must fail and leave target empty.
+r_bad = subprocess.run(
+    paths.cli_command("import", str(nomove_bundle), "--move"),
+    cwd=target_root, env=target_env, capture_output=True, text=True, timeout=20, check=False,
+)
+assert r_bad.returncode == 1 and "moved_to" in (r_bad.stdout + r_bad.stderr)
+assert not target_state.exists() and not target_cfg.exists()
+
+# Refusal 2: path-traversal tar member refused and leaves target empty.
+evil_tar = ROOT / "evil.tar"
+with tarfile.open(evil_tar, "w") as tf:
+    info = tarfile.TarInfo(name="../escape.txt")
+    data = b"pwn"
+    info.size = len(data)
+    tf.addfile(info, __import__("io").BytesIO(data))
+r_evil = subprocess.run(
+    paths.cli_command("import", str(evil_tar), "--copy"),
+    cwd=target_root, env=target_env, capture_output=True, text=True, timeout=20, check=False,
+)
+assert r_evil.returncode == 1 and not target_state.exists()
+
+# Valid --move import succeeds, preserves instance_id/tag, checks keychain without -w.
+orig_home = os.environ["HOME"]
+os.environ["HOME"] = str(target_home)
+try:
+    with mock.patch.multiple(
+        paths,
+        HOME=target_home,
+        STATE_DIR=target_state,
+        DB_FILE=target_state / "arete.db",
+        RUNS_DIR=target_state / "runs",
+        CONFIG_DIR=target_cfg,
+        CONFIG_FILE=target_cfg / "config.toml",
+        LOCKS_DIR=target_state / "locks",
+        FINGERPRINT_KEY_FILE=target_state / "fingerprint.key",
+    ):
+        exports.import_bundle(move_bundle, mode="move")
+finally:
+    os.environ["HOME"] = orig_home
+
+calls = [json.loads(line) for line in dst_kc_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+# The first two calls are import_bundle's existence checks for PRESENT_KEY and ABSENT_KEY (no -w).
+lookup_calls = [argv for argv, _ in calls[:2]]
+assert len(lookup_calls) == 2 and all(argv[0] == "find-generic-password" and "-w" not in argv for argv in lookup_calls), calls
+
+conn = db.connect_db(target_state / "arete.db", readonly=True)
+conn.row_factory = sqlite3.Row
+try:
+    dst_meta = db.metadata(conn)
+    assert dst_meta["instance_id"] == src_meta["instance_id"]
+    assert dst_meta["instance_tag"] == src_tag
+    assert "moving" not in dst_meta and "moved_to" not in dst_meta and "token_key_ref" not in dst_meta
+    statuses = {r["name"]: r["status"] for r in conn.execute("SELECT name, status FROM secrets")}
+    assert statuses == {"PRESENT_KEY": "set", "ABSENT_KEY": "missing"}, statuses
+finally:
+    conn.close()
+
+# Refusal 3: target already holding arete.db is refused.
+r_exists = subprocess.run(
+    paths.cli_command("import", str(move_bundle), "--move"),
+    cwd=target_root, env=target_env, capture_output=True, text=True, timeout=20, check=False,
+)
+assert r_exists.returncode == 1 and "arete.db" in (r_exists.stdout + r_exists.stderr)
+emit({"ok": True, "statuses": statuses})
+""", with_keychain=True)
+        self.assertTrue(res["ok"])
+
+    def test_wal_snapshot_isolation_on_export_and_import(self):
+        res = self._run_export_child(r"""
+seed_basic_repo_and_config()
+db.migrate()
+db.enable_wal()
+configrepo.init()
+owner = principals.seed_owner("owner@example.test")
+with db.tx() as c:
+    token_store.ensure_key(c)
+    _, session_token = token_store.insert(
+        c, owner, "browser", ["*"], kind="session", expires=token_store.session_lifetime(util.now())
+    )
+
+# Disable autocheckpoint and commit 100 tasks so committed frames sit in -wal.
+# Keep a read connection open so closing the writer does not trigger last-connection WAL checkpoint.
+wal_holder = db.connect_db(paths.DB_FILE, readonly=True)
+wal_holder.execute("BEGIN")
+wal_holder.execute("SELECT COUNT(*) FROM tasks").fetchone()
+conn = db.connect_db(paths.DB_FILE)
+try:
+    conn.execute("PRAGMA wal_autocheckpoint = 0")
+    conn.execute("BEGIN IMMEDIATE")
+    now = util.iso()
+    for i in range(100):
+        conn.execute(
+            "INSERT INTO tasks (repo, title, body, kind, state, owner, origin, created, updated) VALUES ('sample', ?, ?, 'feat', 'ready', ?, 'hand', ?, ?)",
+            (f"wal-task-{i}", f"body-{i}", owner, now, now),
+        )
+    conn.execute("COMMIT")
+finally:
+    conn.close()
+
+wal_path = Path(str(paths.DB_FILE) + "-wal")
+assert wal_path.is_file() and wal_path.stat().st_size > 0, "expected uncheckpointed WAL frames"
+
+child_script = f'''
+import sqlite3, sys
+c = sqlite3.connect({str(paths.DB_FILE)!r}, timeout=30)
+c.execute("PRAGMA wal_autocheckpoint = 0")
+c.execute("BEGIN IMMEDIATE")
+c.execute(
+    "INSERT INTO tasks (repo, title, body, kind, state, owner, origin, created, updated) "
+    "VALUES ('sample', 'uncommitted-child', 'body', 'feat', 'ready', {owner!r}, 'hand', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+)
+print("READY", flush=True)
+line = sys.stdin.readline().strip()
+if line == "COMMIT":
+    c.execute("COMMIT")
+else:
+    c.execute("ROLLBACK")
+c.close()
+print("DONE", flush=True)
+'''
+
+real_snapshot = backup.snapshot
+child_proc = [None]
+
+snapshot_done = threading.Event()
+
+def wal_hook_snapshot(reason, *, target=None):
+    p = subprocess.Popen(
+        [sys.executable, "-c", child_script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    child_proc[0] = p
+    ready = p.stdout.readline().strip()
+    assert ready == "READY", (ready, p.stderr.read())
+    try:
+        return real_snapshot(reason, target=target)
+    finally:
+        snapshot_done.set()
+
+with live_dashboard() as (_, port), mock.patch.object(backup, "snapshot", side_effect=wal_hook_snapshot):
+    st, _, created = http_req(port, "POST", "/api/v1/exports", {}, session=session_token, headers={"Idempotency-Key": "wal-1"})
+    assert st == 202
+    assert snapshot_done.wait(timeout=15), "backup.snapshot did not finish in time"
+    assert child_proc[0] is not None
+    child_proc[0].stdin.write("COMMIT\n")
+    child_proc[0].stdin.flush()
+    done_line = child_proc[0].stdout.readline().strip()
+    child_proc[0].wait(timeout=10)
+    assert done_line == "DONE", done_line
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        _, _, gbody = http_req(port, "GET", f"/api/v1/exports/{created['export']['id']}", session=session_token)
+        if gbody["export"]["state"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert gbody["export"]["state"] == "done", gbody
+
+bundle_file = ROOT / "wal.tar"
+bundle_file.write_bytes(blob_store.read(gbody["export"]["blob"]))
+
+# Import bundle into target and verify 100 rows (NOT child's 101st row), while source holds 101.
+target_root = ROOT / "target-wal"
+target_state = target_root / "state"
+target_cfg = target_root / "config"
+(target_root / "home").mkdir(parents=True, exist_ok=True)
+(target_root / "tmp").mkdir(parents=True, exist_ok=True)
+target_env = {
+    "PATH": os.environ["PATH"],
+    "HOME": str(target_root / "home"),
+    "TMPDIR": str(target_root / "tmp"),
+    "ARETE_STATE_DIR": str(target_state),
+    "ARETE_CONFIG_DIR": str(target_cfg),
+    "ARETE_LOG_DIR": str(target_root / "logs"),
+    "ARETE_WORKTREES_DIR": str(target_root / "worktrees"),
+    "ARETE_DRIVE_FLUSH": "0",
+}
+proc = subprocess.run(
+    paths.cli_command("import", str(bundle_file), "--copy"),
+    cwd=target_root, env=target_env, capture_output=True, text=True, timeout=30, check=False,
+)
+assert proc.returncode == 0, proc.stdout + proc.stderr
+
+with db.reader() as c:
+    src_tasks = c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+dst_conn = db.connect_db(target_state / "arete.db", readonly=True)
+try:
+    dst_tasks = dst_conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+finally:
+    dst_conn.close()
+
+assert dst_tasks == 100, dst_tasks
+assert src_tasks == 101, src_tasks
+wal_holder.close()
+emit({"ok": True, "dst_tasks": dst_tasks, "src_tasks": src_tasks})
+""")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["dst_tasks"], 100)
+        self.assertEqual(res["src_tasks"], 101)

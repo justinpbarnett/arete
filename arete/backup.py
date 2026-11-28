@@ -109,7 +109,27 @@ def inspect(p: Path, check: bool = True) -> dict:
     return found
 
 
-def snapshot(reason: str) -> Path | None:
+def snapshot(reason: str, *, target: Path | None = None) -> Path | None:
+    if target is not None:
+        if not paths.DB_FILE.exists():
+            return None
+        if paths.DB_FILE.stat().st_size == 0:
+            raise RuntimeError(f"{paths.DB_FILE} is empty, so it is not a snapshot source")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        draft = target.parent / f".{target.name}.tmp"
+        try:
+            copy_database(draft)
+            util.flush_file(draft)
+            os.rename(draft, target)
+            util.flush_folder(target.parent)
+        except BaseException:
+            draft.unlink(missing_ok=True)
+            raise
+        found = inspect(target)
+        if found["quick_check"] != "ok":
+            target.unlink(missing_ok=True)
+            raise RuntimeError(f"snapshot {target.name} failed its check: {found['quick_check']}")
+        return target
     if paths.ISOLATED or not paths.DB_FILE.exists():
         return None
     if not REASON.match(reason):

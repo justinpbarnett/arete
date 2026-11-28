@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
-from .. import check_process, dbstats, paths, util
+from .. import check_process, dbstats, paths, refusals, util
 from . import migrations
 from .migrations import m0002_foundation_time_shape as time_shape
 from .migrations import m0028_workspaces_contract as workspace_contract
@@ -232,6 +232,9 @@ RUN_STREAMS_SCHEMA = 81
 RUNS_ARM_SCHEMA = 82
 SOURCES_CUTOVER_SCHEMA = 83
 INTAKE_FILES_MINER_SCHEMA = 84
+EXPORTS_SCHEMA = 85
+RUNS_LOG_RELATIVE_SCHEMA = 86
+ACCOUNTS_NULLABLE_FP_SCHEMA = 87
 TASK_ADMISSION_CAPABILITY = "task_admission_v1"
 ACTIVE_LINE_VALIDATOR_CAPABILITY = "active_line_validator_v1"
 MONEY_INTEGER_READERS_CAPABILITY = "money_integer_readers_v1"
@@ -266,7 +269,8 @@ NEEDED = max(m.n for m in _CHAIN if m.phase != "contract"
                              RUNS_FOREIGN_KEYS_SCHEMA, RUN_LEASES_SCHEMA,
                              INTAKE_EXPAND_SCHEMA, INTAKE_BACKFILL_SCHEMA,
                              RUN_STREAMS_SCHEMA, RUNS_ARM_SCHEMA,
-                             SOURCES_CUTOVER_SCHEMA, INTAKE_FILES_MINER_SCHEMA))
+                             SOURCES_CUTOVER_SCHEMA, INTAKE_FILES_MINER_SCHEMA,
+                             EXPORTS_SCHEMA, RUNS_LOG_RELATIVE_SCHEMA, ACCOUNTS_NULLABLE_FP_SCHEMA))
 MIGRATE_WAIT_SECONDS = 60
 _CHECKED = set()
 _OWNER = threading.local()
@@ -376,6 +380,56 @@ class IncompatibleSchema(RuntimeError):
 
 class WorkspaceHandoffPending(RuntimeError):
     pass
+
+
+class Moved(refusals.Conflict, RuntimeError):
+    def __init__(self, url: str) -> None:
+        self.url = url
+        super().__init__(f"this instance moved to {url}")
+
+
+_EXPORT_WRITE: ContextVar[bool] = ContextVar("export_write", default=False)
+
+
+@contextmanager
+def export_write_scope():
+    token = _EXPORT_WRITE.set(True)
+    try:
+        yield
+    finally:
+        _EXPORT_WRITE.reset(token)
+
+
+def read_move_fence(db_path: Path | None = None) -> tuple[str | None, str | None]:
+    """Read schema_meta moving and moved_to strictly read-only without modifying arete.db or WAL."""
+    target = paths.DB_FILE if db_path is None else db_path
+    try:
+        if not target.is_file() or target.stat().st_size == 0:
+            return None, None
+    except OSError:
+        return None, None
+    conn = None
+    try:
+        wal = Path(str(target) + "-wal")
+        has_wal = wal.is_file() and wal.stat().st_size > 0
+        if not paths.ISOLATED and not has_wal and not util.lock_is_held("serve"):
+            conn = sqlite3.connect(f"{target.absolute().as_uri()}?mode=ro&immutable=1", uri=True, timeout=5)
+        else:
+            conn = connect_db(target, readonly=True, timeout=5)
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").fetchone():
+            return None, None
+        found = dict(conn.execute("SELECT key, value FROM schema_meta WHERE key IN ('moving', 'moved_to')"))
+        return (found.get("moving") or None), (found.get("moved_to") or None)
+    except (sqlite3.Error, OSError, PermissionError):
+        return None, None
+    finally:
+        if conn is not None:
+            with suppress(BaseException):
+                conn.close()
+
+
+def read_moved_to(db_path: Path | None = None) -> str | None:
+    return read_move_fence(db_path)[1]
 
 
 def refuse_empty_file() -> None:
@@ -854,6 +908,8 @@ def workspace_store_is_new():
 def migrate(contracts=True, *, workspace_snapshots: Path | None = None, through: int | None = None):
     from .. import backup, config
 
+    if moved := read_moved_to(paths.DB_FILE):
+        raise Moved(moved)
     pid = os.getpid()
     if _is_forbidden_worker(pid):
         raise NotWriter("worker processes may not migrate or open arete.db for writing")
@@ -1137,6 +1193,30 @@ def owned(mode, timeout, before_commit=None, *, fenced=True):
     try:
         with owning_transaction(lambda: connect(timeout=timeout), "BEGIN IMMEDIATE" if mode == "write" else "BEGIN", timing,
                                 commit=mode == "write", before_commit=guarded_commit if bounded else before_commit) as conn:
+            if mode == "write" and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+            ).fetchone():
+                fence_rows = dict(
+                    conn.execute("SELECT key, value FROM schema_meta WHERE key IN ('moving', 'moved_to')")
+                )
+                if moved_url := fence_rows.get("moved_to"):
+                    raise Moved(moved_url)
+                if (moving_id := fence_rows.get("moving")) and not _EXPORT_WRITE.get():
+                    if conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exports'"
+                    ).fetchone():
+                        from . import exports as exports_store
+
+                        with suppress(ValueError):
+                            exp_num = exports_store.parse_id(moving_id)
+                            exp_row = conn.execute(
+                                "SELECT moved_to FROM exports WHERE id = ? AND state IN ('queued', 'running')",
+                                (exp_num,),
+                            ).fetchone()
+                            if exp_row is not None and exp_row["moved_to"]:
+                                from .. import control
+
+                                raise control.Busy("export", message=f"export {moving_id} is moving this instance")
             if mode == "write" and fenced and (fence := current_lease_fence()) is not None:
                 lease_id, expected_epoch, run_id = fence
                 row = conn.execute("SELECT epoch, released, expires FROM leases WHERE id = ?", (lease_id,)).fetchone()

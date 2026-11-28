@@ -680,6 +680,9 @@ class Handler(BaseHTTPRequestHandler):
                 if (row["status"] == 201 and isinstance(result, dict) and isinstance(result.get("run"), dict)
                         and result["run"].get("id")):
                     self.location = f"/api/v1/runs/{quote(str(result['run']['id']), safe='')}"
+                if (row["status"] == 202 and isinstance(result, dict) and isinstance(result.get("export"), dict)
+                        and result["export"].get("id")):
+                    self.location = f"/api/v1/exports/{quote(str(result['export']['id']), safe='')}"
             elif row:
                 raise idempotency.Unconfirmed("The earlier request did not record a result. Check its effect before trying again.")
             elif read_only:

@@ -28,14 +28,30 @@ class ShowVersion(argparse.Action):
 
 def parser() -> argparse.ArgumentParser:
     from . import mcp_stdio, pilot, zte
-    from .commands import api, cohorts, costs, credentials, hooks, lab, loops, records, research, runs, sessions, setup, tasks, verify_fault
+    from .commands import (
+        api,
+        cohorts,
+        costs,
+        credentials,
+        exports,
+        hooks,
+        lab,
+        loops,
+        records,
+        research,
+        runs,
+        sessions,
+        setup,
+        tasks,
+        verify_fault,
+    )
     from .commands.arguments import Parser
 
     ap = argparse.ArgumentParser(prog="arete", description="arete: agents that keep running and keep getting better", formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action=ShowVersion)
     sub = ap.add_subparsers(dest="cmd", required=True, parser_class=Parser)
-    for group in (api, cohorts, runs, tasks, loops, sessions, credentials, hooks, costs, records, research, lab, setup,
-                  mcp_stdio, pilot, zte, verify_fault):
+    for group in (api, cohorts, runs, tasks, loops, sessions, credentials, exports, hooks, costs, records, research,
+                  lab, setup, mcp_stdio, pilot, zte, verify_fault):
         group.register(sub)
     return ap
 
@@ -96,8 +112,8 @@ def main(argv: list[str] | None = None) -> int:
         local_read = getattr(args, "local_read", False)
         if (local_read(args) if callable(local_read) else local_read) and not paths.DB_FILE.is_file():
             raise foundation.NoDatabase
-        recovery = args.cmd in ("init", "migrate") or (args.cmd == "backup" and args.restore)
-        upload_on_write = args.cmd not in ("doctor", "install") and not getattr(args, "dry_run", False)
+        recovery = args.cmd in ("init", "migrate", "import") or (args.cmd == "backup" and args.restore)
+        upload_on_write = args.cmd not in ("doctor", "install", "import") and not getattr(args, "dry_run", False)
         with client.invocation(upload_on_write=upload_on_write), principals.acting(
                 "hand" if recovery else principals.cli_actor):
             from . import worker_lease
@@ -118,6 +134,9 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         print(line.strip(), file=sys.stderr)
         return 3
+    except foundation.Moved as e:
+        client.emit({"error": f"this instance moved to {e.url}", "reason": "moved"})
+        return 1
     except client.Down as e:
         client.emit(e.answer)
         return 1
