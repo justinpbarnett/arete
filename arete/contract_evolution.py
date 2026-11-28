@@ -416,6 +416,29 @@ def settings_result(name, op, operations):
     return result
 
 
+def _insight_charts_enum(operations):
+    charts = (
+        operations.get("insight.get", {})
+        .get("input", {})
+        .get("properties", {})
+        .get("chart", {})
+        .get("enum")
+    )
+    return list(charts) if isinstance(charts, list) else None
+
+
+def insight_result(op, operations):
+    result = op["result"]
+    charts = _insight_charts_enum(operations)
+    if not charts:
+        return result
+    result = deepcopy(result)
+    chart_schema = result.get("properties", {}).get("chart", {})
+    if chart_schema.get("enum") == charts:
+        chart_schema.pop("enum")
+    return result
+
+
 def compare(old, new):
     old_kinds, new_kinds = _config_kinds_enum(old["operations"]), _config_kinds_enum(new["operations"])
     additive_config_kinds = bool(old_kinds and new_kinds and set(old_kinds) <= set(new_kinds))
@@ -425,6 +448,9 @@ def compare(old, new):
     )
     old_roles, new_roles = _roles_enum(old["operations"]), _roles_enum(new["operations"])
     additive_roles = bool(old_roles and new_roles and set(old_roles) <= set(new_roles))
+    old_charts, new_charts = _insight_charts_enum(old["operations"]), _insight_charts_enum(new["operations"])
+    additive_insight_charts = bool(old_charts and new_charts and set(old_charts) <= set(new_charts))
+    adds_insight_validation = old.get("minor", 0) < 38 <= new.get("minor", 0)
     for name, before in sorted(old["operations"].items()):
         after = new["operations"].get(name)
         identity = f"{name} ({route(before)})"
@@ -442,6 +468,9 @@ def compare(old, new):
         elif additive_roles and name in ("settings.get", "settings.resolved", "settings.update"):
             old_result = settings_result(name, before, old["operations"])
             new_result = settings_result(name, after, new["operations"])
+        elif additive_insight_charts and name == "insight.get":
+            old_result = insight_result(before, old["operations"])
+            new_result = insight_result(after, new["operations"])
         if retires_repo_limit and name in ("settings.get", "settings.update"):
             old_input = _strip_retired_repo_limit(old_input)
             old_result = _strip_retired_repo_limit(old_result)
@@ -452,7 +481,9 @@ def compare(old, new):
         for code in sorted(set(before["errors"]) | set(after["errors"])):
             error = f"errors.{code}"
             if code not in before["errors"]:
-                if code in after["errors"] and code in new["errors"] and code not in old["errors"]:
+                if code in after["errors"] and code in new["errors"] and (
+                    code not in old["errors"] or (adds_insight_validation and name == "insight.get" and code == "validation")
+                ):
                     continue
                 changes.append(f"{error} declaration changed")
                 continue
