@@ -11,6 +11,7 @@ import { FloorFocus, FloorQueue, TaskFocus, TaskQueue } from "./ui-work.js";
 import { BoardFocus, BoardHead, BoardQueue } from "./ui-board.js";
 import { SidebarGroups, activateMyWork, allBoardState, isHumanOwner, isMyWorkSelected, isOpenTask } from "./ui-board-projects.js";
 import { SettingsFocus, SettingsQueue } from "./ui-settings.js";
+import { InsightsFocus, InsightsQueue, InsightsRangeControl, insightsSubtitle } from "./ui-insights.js";
 import { Palette, openPalette } from "./ui-palette.js";
 import { ReasonBox, fixture, fixtureRevision, replayLast } from "./ui-actions.js";
 import { SessionBox } from "./ui-sessions.js";
@@ -33,15 +34,13 @@ function duration(seconds) {
 
 const classic = {
   intake: ["/#triage", "Open ticket intake in classic"],
-  insights: ["/#outcomes", "Open outcomes in classic"],
 };
 
 function NotPorted({ screen }) {
   const link = classic[screen];
   return html`<div class="ops-detail"><h3>Not yet in the new dashboard</h3>
     ${link ? html`<a href=${link[0]}>${link[1]}</a>` : html`<p>Edit ADWs in your checkout. Loop operations are available in classic.</p>`}
-    ${screen === "adws" ? html`<a href="/#loops">Open loops in classic</a>` : null}
-    ${screen === "insights" ? html`<a href="/#usage">Open usage in classic</a>` : null}</div>`;
+    ${screen === "adws" ? html`<a href="/#loops">Open loops in classic</a>` : null}</div>`;
 }
 
 export function Sidebar({ route, snapshot, now }) {
@@ -121,6 +120,7 @@ function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
       <${RunFocus} key=${runs.id} view=${runs} now=${now} retry=${retry} />`];
     case "prompts": return [html`<${PromptQueue} route=${route} view=${prompts} retry=${retry} />`,
       html`<${PromptFocus} route=${route} view=${prompts} retry=${retry} />`];
+    case "insights": return [html`<${InsightsQueue} route=${route} />`, html`<${InsightsFocus} route=${route} />`];
     case "settings": return [html`<${SettingsQueue} route=${route} />`, html`<${SettingsFocus} route=${route} resources=${resources} now=${now} retry=${retry} />`];
     default: return [html`<${NotPorted} screen=${route.screen} />`, null];
   }
@@ -130,7 +130,11 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
   fixtureRevision.value;
   const actionList = fixture.value;
   const counts = actionList?.counts();
-  const page = route.screen === "run" ? runPage() : route.screen === "triage" ? triagePage() : route.screen === "prompts" ? promptsPage(prompts) : data[route.screen](route);
+  const page = route.screen === "run" ? runPage()
+    : route.screen === "triage" ? triagePage()
+      : route.screen === "prompts" ? promptsPage(prompts)
+        : route.screen === "insights" ? { ...data.insights(route), subtitle: insightsSubtitle() }
+          : data[route.screen](route);
   const [queue, focus] = panels({ route, snapshot, resources, now, retry, runs, prompts });
   const parent = route.screen === "triage" && route.path[0]
     ? ["#triage", "Back to triage"]
@@ -149,6 +153,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs, prompts })
             </div></div>`
           : html`<div class="head-row"><h1>${page.title}</h1><div class="head-tools">
               ${route.screen === "triage" ? html`<${TriageAndon} />` : null}
+              ${route.screen === "insights" ? html`<${InsightsRangeControl} />` : null}
               <factory-switch></factory-switch>
               ${browserPaired.value ? html`<a class="ops-back" href="/pair">Pair</a>` : null}
               ${parent ? html`<a class="ops-back" href=${parent[0]}>← ${parent[1]}</a>` : null}

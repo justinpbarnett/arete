@@ -10,7 +10,7 @@ from functools import cache
 
 from . import configkinds, refusals
 
-MINOR = 39
+MINOR = 40
 VERSION = f"1.{MINOR}"
 OLDEST_CLIENT = dict.fromkeys(("cli", "mcp", "web"), "1.0")
 STRING = {"type": "string"}
@@ -688,7 +688,7 @@ NODE_STATS = obj({
     "passRate": NULL_INT,
     "medianSeconds": NULL_NUM,
 })
-INSIGHT_CHART = {**STRING, "enum": ["shipped", "flow", "needs-you", "cost", "grid", "burnup", "evals", "jev"]}
+INSIGHT_CHART = {**STRING, "enum": ["shipped", "flow", "needs-you", "cost", "grid", "burnup", "evals", "jev", "cycle", "faults"]}
 INSIGHT_FIELDS = {
     "chart": INSIGHT_CHART,
     "series": JSON,
@@ -808,10 +808,12 @@ OPERATIONS += [
                 "price_version": STRING,
                 "run_id": STRING,
                 "step": STRING,
+                "adw": STRING,
             },
             ["chart"],
         ),
         {"chart": "cost"},
+        errors=("validation",),
     ), "scope": "read"},
     operation("config.versions", "config/{kind}/{name}/versions",
               envelope({"versions": array(STRING), "entries": array(CONFIG_VERSION)}, required=["seq", "versions"]),
@@ -1555,8 +1557,36 @@ OPERATIONS += [
             "handledWithoutYouPct": NULL_INT,
             "lines": array(FLOOR_LINE),
             "live": array(FLOOR_LIVE_RUN),
-        }),
+            "series": JSON,
+        }, ["seq", "now", "andon", "zone", "handledWithoutYouPct", "lines", "live"]),
         obj({"project": STRING, "include_archived": {**BOOLEAN, "default": False}}, []),
+    ),
+    operation(
+        "insights_screen.get", "screens/insights",
+        envelope({
+            "now": STRING,
+            "days": NUMBER,
+            "dates": array(STRING),
+            "handledWithoutYouPct": NULL_INT,
+            "monthToDateNusd": INTEGER,
+            "monthToDateUsd": NUMBER,
+            "budgetDailyUsd": NUMBER,
+            "budgetMonthUsd": NUMBER,
+            "needsYou": obj({
+                "budgetPerDay": INTEGER,
+                "standingLimit": INTEGER,
+                "standingAim": INTEGER,
+                "raisedToday": INTEGER,
+                "standingToday": INTEGER,
+                "dates": array(STRING),
+                "raisedPerDay": array(INTEGER),
+                "standingEndOfDay": array(INTEGER),
+            }),
+            "flow": array(obj({"stage": STRING, "count": INTEGER})),
+            "adws": array(STRING),
+            "defaultAdw": STRING,
+        }),
+        obj({"days": STRING}, []),
     ),
     operation(
         "board_screen.get", "screens/board",

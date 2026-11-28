@@ -1,0 +1,193 @@
+.ui-chart-svg {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow: visible;
+}
+.ui-chart-svg .grid {
+  stroke: var(--rule);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+.ui-chart-svg .ax {
+  fill: var(--muted);
+  font-family: var(--font-data);
+  font-size: 10px;
+}
+.ui-chart-svg .band {
+  fill: rgba(231, 229, 223, 0.07);
+}
+.ui-chart-svg .m {
+  fill: var(--ink-2);
+}
+.ui-chart-svg .m2 {
+  fill: var(--muted);
+}
+.ui-chart-svg .mny {
+  fill: var(--accent);
+}
+.ui-chart-svg .mf {
+  fill: var(--fault);
+}
+.ui-chart-svg .hit {
+  fill: transparent;
+}
+.ui-chart-svg g:hover .m,
+.ui-chart-svg g:hover .m2 {
+  fill: var(--ink);
+}
+.ui-chart-svg .ref {
+  stroke: var(--ink-2);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+.ui-chart-svg .reflbl {
+  fill: var(--ink-2);
+  font-family: var(--font-data);
+  font-size: 10px;
+}
+.ui-chart-svg .ln {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+.ui-chart-svg .ln2 {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+.ui-chart-svg .ln-pt {
+  fill: var(--ink);
+}
+.ui-chart-svg .ln2-pt {
+  fill: var(--muted);
+}
+.ui-chart-svg .dl {
+  fill: var(--ink-2);
+  font-family: var(--font-data);
+  font-size: 10px;
+}
+.ui-chart-svg .dot {
+  fill: var(--accent);
+  stroke: var(--canvas);
+  stroke-width: 2;
+}
+.ui-chart-svg .sub-title {
+  fill: var(--ink-2);
+  font-family: var(--font-data);
+  font-size: 11px;
+}
+.ui-chart-svg .sub-val {
+  fill: var(--muted);
+  font-family: var(--font-data);
+  font-size: 11px;
+}
+.ui-chart-svg .sub-head {
+  fill: var(--muted);
+  font-family: var(--font-data);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.ui-chart-svg .empty-msg {
+  fill: var(--muted);
+  font-family: var(--font-data);
+  font-size: 11px;
+}
+.ui-chart-svg .funnel-lbl {
+  fill: var(--muted);
+  font-family: var(--font-data);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.ui-chart-svg .funnel-bar {
+  fill: var(--ink-2);
+}
+.ui-chart-svg .funnel-val {
+  fill: var(--ink);
+  font-family: var(--font-data);
+  font-size: 12px;
+}
+.ui-chart-svg .funnel-pct {
+  fill: var(--muted);
+  font-family: var(--font-data);
+  font-size: 11px;
+}
+.ui-chart-svg .sg-head {
+  fill: var(--muted);
+  font-family: var(--font-data);
+  font-size: 10px;
+}
+.ui-chart-svg .sg-run {
+  fill: var(--muted);
+  font-family: var(--font-data);
+  font-size: 10px;
+}
+.ui-chart-svg .sg-cell-ok {
+  fill: var(--raised);
+  stroke: var(--canvas);
+  stroke-width: 1;
+}
+.ui-chart-svg .sg-cell-fault {
+  fill: var(--raised);
+  stroke: var(--canvas);
+  stroke-width: 1;
+}
+.ui-chart-svg .sg-cell-ny {
+  fill: var(--accent);
+  stroke: var(--canvas);
+  stroke-width: 1;
+}
+.ui-chart-svg .sg-cell-skip {
+  fill: var(--panel);
+  stroke: var(--canvas);
+  stroke-width: 1;
+}
+.ui-chart-svg .sg-glyph-ok {
+  fill: var(--muted);
+  font-family: var(--font-data);
+  font-size: 11px;
+}
+.ui-chart-svg .sg-glyph-fault {
+  fill: var(--fault);
+  font-family: var(--font-data);
+  font-size: 11px;
+}
+.ui-chart-svg .sg-glyph-ny {
+  fill: var(--on-accent);
+  font-family: var(--font-data);
+  font-size: 11px;
+}
+.ui-chart-svg .sg-glyph-skip {
+  fill: var(--faint);
+  font-family: var(--font-data);
+  font-size: 11px;
+}
+.ui-chart-svg .pat-bg {
+  fill: var(--raised);
+}
+.ui-chart-svg .pat-solid {
+  fill: var(--ink-2);
+}
+.ui-chart-svg .pat-stroke {
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+.ui-chart-svg .pat-stroke-thin {
+  stroke: var(--ink-2);
+  stroke-width: 1;
+}
+.ui-chart-svg .pat-dot {
+  fill: var(--ink);
+}
+.ui-chart-svg .pat-swatch {
+  stroke: var(--rule-strong);
+  stroke-width: 1;
+}
+.ui-chart-svg .pat-bar {
+  stroke: var(--canvas);
+  stroke-width: 0.5;
+}
