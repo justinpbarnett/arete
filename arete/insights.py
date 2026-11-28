@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from datetime import UTC, datetime, time, timedelta
 
 from . import config, control, derived, jev_verdicts, prices, principals, run_lines, util
+from . import derived_stores as _derived_stores  # noqa: F401
 from .store import db as foundation
 from .store import events as events_store
 
@@ -50,6 +51,10 @@ def _parse_seq(mark: str | None) -> int | None:
     return None
 
 
+def _has_money_contract(conn: sqlite3.Connection) -> bool:
+    return foundation.migration_applied(foundation.MONEY_CONTRACT_SCHEMA, conn)
+
+
 def _has_money_backfill(conn: sqlite3.Connection) -> bool:
     return foundation.migration_applied(foundation.MONEY_BACKFILL_SCHEMA, conn)
 
@@ -87,6 +92,9 @@ def _coverage_state(
     stores = CHART_STORES.get(chart, ("runs.cost_nusd",))
     reg = derived.REGISTRY
     stale = False
+    cov = reg.coverage(conn, "charts")
+    if not cov.complete:
+        stale = True
     recorded_seqs: list[int] = []
     for store_name in stores:
         st = reg.store_status(conn, store_name)
@@ -105,14 +113,14 @@ def _coverage_state(
     return derived_seq, stale
 
 
-def _billing_class(row: dict, local_providers: tuple[str, ...]) -> str:
-    return control.billing_of(row, local_providers)
+def _billing_class(row: dict) -> str:
+    return control.billing_of(row)
 
 
-def _route_info(row: dict, local_providers: tuple[str, ...]) -> dict[str, str]:
+def _route_info(row: dict) -> dict[str, str]:
     which = str(row.get("runner") or "")
     model = str(row.get("model") or "")
-    billing = _billing_class(row, local_providers)
+    billing = _billing_class(row)
     fallback = {
         "claude": "anthropic",
         "codex": "openai" if row.get("auth_mode") == "api_key" else "chatgpt",
@@ -203,15 +211,14 @@ def _query_cost(
 
     backfill = _has_money_backfill(conn)
     expand = _has_money_expand(conn)
-    local_providers: tuple[str, ...] = ()
-    if not backfill:
-        local_providers = tuple(config.load_or_problem()[0].local_providers)
+    contracted = _has_money_contract(conn)
 
-    cost_col = (
-        "COALESCE(s.cost_nusd, CAST(round(COALESCE(s.cost_usd, 0.0) * 1e9) AS INTEGER))"
-        if expand
-        else "CAST(round(COALESCE(s.cost_usd, 0.0) * 1e9) AS INTEGER)"
-    )
+    if contracted:
+        cost_col = "COALESCE(s.cost_nusd, 0)"
+    elif expand:
+        cost_col = "COALESCE(s.cost_nusd, CAST(round(COALESCE(s.cost_usd, 0.0) * 1e9) AS INTEGER))"
+    else:
+        cost_col = "CAST(round(COALESCE(s.cost_usd, 0.0) * 1e9) AS INTEGER)"
     paid_col = "s.paid_nusd" if expand else "NULL"
     pv_col = "s.price_version" if expand else "NULL"
 
@@ -232,7 +239,7 @@ def _query_cost(
         for r in conn.execute(
             f"SELECT s.id, s.run_id, s.step, s.kind AS task_kind, s.runner, s.provider, s.model, s.auth_mode, "  # noqa: S608
             f"{cost_col} AS cost_nusd, {paid_col} AS paid_nusd, {pv_col} AS price_version, "
-            f"s.cost_usd, s.tokens_in, s.tokens_out, s.cache_read, s.cache_write, s.turns, "
+            f"s.tokens_in, s.tokens_out, s.cache_read, s.cache_write, s.turns, "
             f"s.seconds, s.api_seconds, s.ts, r.loop, r.kind AS run_kind, r.repo "
             f"FROM steps s LEFT JOIN runs r ON r.id = s.run_id "
             f"WHERE {' AND '.join(where)} ORDER BY s.ts, s.id",
@@ -250,7 +257,7 @@ def _query_cost(
     step_items: list[dict[str, object]] = []
 
     for r in rows:
-        route = _route_info(r, local_providers)
+        route = _route_info(r)
         billing = route["billing"]
         rec_cost_nusd = int(r["cost_nusd"] or 0)
         if backfill and r.get("paid_nusd") is not None:
@@ -631,12 +638,12 @@ def _query_needs_you(
 
 def _query_grid(conn: sqlite3.Connection, *, days: float | None = None) -> dict[str, object]:
     win_days, since = _window(days)
-    expand = _has_money_expand(conn)
-    cost_expr = (
-        "COALESCE(cost_nusd, CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER))"
-        if expand
-        else "CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER)"
-    )
+    if _has_money_contract(conn):
+        cost_expr = "COALESCE(cost_nusd, 0)"
+    elif _has_money_expand(conn):
+        cost_expr = "COALESCE(cost_nusd, CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER))"
+    else:
+        cost_expr = "CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER)"
     paid_expr = "COALESCE(paid_nusd, 0)" if _has_money_backfill(conn) else "0"
     days_map: dict[str, dict[str, int]] = {}
     for r in conn.execute(
@@ -717,11 +724,12 @@ def _query_evals(
         since = since_override
     else:
         win_days, since = _window(14.0 if days is None else days)
-    cost_expr = (
-        "COALESCE(cost_nusd, CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER))"
-        if _has_money_expand(conn)
-        else "CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER)"
-    )
+    if _has_money_contract(conn):
+        cost_expr = "COALESCE(cost_nusd, 0)"
+    elif _has_money_expand(conn):
+        cost_expr = "COALESCE(cost_nusd, CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER))"
+    else:
+        cost_expr = "CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER)"
     rows = conn.execute(
         f"SELECT repo, COUNT(*) AS tasks, COALESCE(SUM(passed), 0) AS passed, "  # noqa: S608
         f"COALESCE(SUM({cost_expr}), 0) AS cost_nusd, MAX(ts) AS last "
@@ -809,11 +817,12 @@ def _query_jev(conn: sqlite3.Connection, *, days: float | None = None) -> dict[s
                     "distance": round(jev_verdicts.distance(score), 4)
                 }
 
-    cost_expr = (
-        "COALESCE(cost_nusd, CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER))"
-        if _has_money_expand(conn)
-        else "CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER)"
-    )
+    if _has_money_contract(conn):
+        cost_expr = "COALESCE(cost_nusd, 0)"
+    elif _has_money_expand(conn):
+        cost_expr = "COALESCE(cost_nusd, CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER))"
+    else:
+        cost_expr = "CAST(round(COALESCE(cost_usd, 0.0) * 1e9) AS INTEGER)"
     jev_cost_nusd = int(
         conn.execute(
             f"SELECT COALESCE(SUM({cost_expr}), 0) FROM steps WHERE runner = 'jev' AND ts >= ?",  # noqa: S608

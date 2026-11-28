@@ -7,19 +7,19 @@ import re
 import sqlite3
 
 from .. import refusals, util
-from ..agent import billing_of
 from . import events, writes
 from ._rows import json_dict, validate_columns
 from .db import (
     MONEY_BACKFILL_SCHEMA,
+    MONEY_CONTRACT_SCHEMA,
     MONEY_EXPAND_SCHEMA,
     RECORD_TURNS_SCHEMA,
     RUN_RETENTION_SCHEMA,
     RUNS_ADW_SCHEMA,
+    RUNS_ISSUE_CONTRACT_SCHEMA,
     RUNS_LINEAGE_SCHEMA,
     RUNS_PINS_SCHEMA,
     RUNS_PROMPT_BINDING_SCHEMA,
-    RUNS_ISSUE_CONTRACT_SCHEMA,
     STEPS_LIFECYCLE_SCHEMA,
     TASK_IDENTITY_EXPAND_SCHEMA,
     db,
@@ -27,6 +27,11 @@ from .db import (
     reader,
     tx,
 )
+
+# Vocabulary keys (vocabularies.toml [stored]):
+# - runs.kind -> runs_kind
+# - runs.status -> runs_status
+# - steps.status -> steps_status
 
 STEP_LABEL_FIELDS = frozenset(("atom", "ab", "ab_side", "effort", "tier", "kind", "auth_mode"))
 PINS_RUN_FIELDS = frozenset(("config_commit", "resolved_sha"))
@@ -68,6 +73,10 @@ def has_money_backfill(c) -> bool:
     return migration_applied(MONEY_BACKFILL_SCHEMA, c)
 
 
+def has_money_contract(c) -> bool:
+    return migration_applied(MONEY_CONTRACT_SCHEMA, c)
+
+
 def has_task_identity(c) -> bool:
     return migration_applied(TASK_IDENTITY_EXPAND_SCHEMA, c) or (
         "task_id" in {r[1] for r in c.execute("PRAGMA table_info(runs)")}
@@ -91,8 +100,15 @@ def run_row(r) -> dict:
         d["issue"] = d["issue_key"]
     elif d.get("issue") is None and d.get("issue_key") is not None:
         d["issue"] = d["issue_key"]
-    if d.get("cost_nusd") is not None:
-        d["cost_usd"] = int(d["cost_nusd"]) / 1_000_000_000
+    if "cost_nusd" in d:
+        d["cost_usd"] = int(d["cost_nusd"] or 0) / 1_000_000_000
+    return d
+
+
+def _step_row(r) -> dict:
+    d = dict(r)
+    if "cost_nusd" in d:
+        d["cost_usd"] = int(d["cost_nusd"] or 0) / 1_000_000_000
     return d
 
 
@@ -141,6 +157,12 @@ def filter_run_fields(c, fields: dict) -> dict:
             out["issue_key"] = raw if raw != "" else None
         if not has_issue_column(c):
             out.pop("issue", None)
+    if has_money_contract(c):
+        if "cost_usd" in out and "cost_nusd" not in out and out["cost_usd"] is not None:
+            out["cost_nusd"] = int(util.nusd(out["cost_usd"]) or 0)
+        out.pop("cost_usd", None)
+    elif not has_money_expand(c):
+        out.pop("cost_nusd", None)
     drop: set[str] = set()
     if not has_pins(c):
         drop |= PINS_RUN_FIELDS
@@ -177,7 +199,65 @@ WHOLE_RUN = "COALESCE(only_step, '') = ''"
 LIVE_RUN = "dry_run = 0 AND status != 'dry-run'"
 
 FIRINGS = ("(runs.kind = 'loop' AND runs.loop_kind = 'command' AND runs.status IN ('done', 'skipped') "
-           "AND COALESCE(runs.cost_usd, 0) = 0)")
+           "AND COALESCE(runs.cost_nusd, 0) = 0)")
+_FIRINGS_LEGACY = ("(runs.kind = 'loop' AND runs.loop_kind = 'command' AND runs.status IN ('done', 'skipped') "
+                   "AND COALESCE(runs.cost_usd, 0) = 0)")
+
+
+def firings_sql(c) -> str:
+    return FIRINGS if has_money_expand(c) else _FIRINGS_LEGACY
+
+
+def _backfill_legacy_contract_nusd(c, before_nusd: dict[str, int]) -> int:
+    c.execute(
+        "UPDATE steps SET price_version = 'legacy' "
+        "WHERE (runner = 'legacy' OR kind = 'legacy') AND COALESCE(price_version, '') = ''"
+    )
+    c.execute(
+        "UPDATE steps SET price_version = 'correction' "
+        "WHERE (runner = 'correction' OR kind = 'correction') AND COALESCE(price_version, '') = ''"
+    )
+    before_json = json.dumps(before_nusd)
+    c.execute(
+        """
+        WITH totals AS MATERIALIZED (
+            SELECT run_id,
+                   SUM(COALESCE(cost_nusd, 0)) AS nusd,
+                   SUM(tokens_in) AS tin,
+                   SUM(tokens_out) AS tout
+            FROM steps GROUP BY run_id
+        ), eligible AS MATERIALIZED (
+            SELECT runs.id, runs.started,
+                   COALESCE(runs.cost_nusd, 0) AS run_nusd,
+                   COALESCE(totals.nusd, 0) AS spent_nusd,
+                   COALESCE(runs.tokens_in, 0) - COALESCE(totals.tin, 0) AS tin,
+                   COALESCE(runs.tokens_out, 0) - COALESCE(totals.tout, 0) AS tout,
+                   CAST(edits.value AS INTEGER) AS old_nusd
+            FROM runs
+            LEFT JOIN totals ON totals.run_id = runs.id
+            LEFT JOIN json_each(?) AS edits ON edits.key = runs.id
+            WHERE runs.started < (SELECT MIN(ts) FROM steps)
+              AND COALESCE(runs.cost_nusd, 0) != COALESCE(totals.nusd, 0)
+        )
+        INSERT INTO steps (
+            run_id, step, node, kind, runner, ok, status, auth_mode, ts, queued_at,
+            cost_nusd, paid_nusd, price_version, tokens_in, tokens_out, error, version
+        )
+        SELECT id, 'legacy', 'legacy', 'legacy', 'legacy', 1, 'done', 'subscription', started, started,
+               COALESCE(old_nusd, run_nusd) - spent_nusd,
+               0, 'legacy', tin, tout, '', 1
+        FROM eligible
+        UNION ALL
+        SELECT id, 'correction', 'correction', 'correction', 'correction', 1, 'done', 'subscription',
+               started, started,
+               run_nusd - old_nusd,
+               0, 'correction', 0, 0, 'legacy repricing from supplied before value', 1
+        FROM eligible
+        WHERE old_nusd IS NOT NULL AND run_nusd != old_nusd
+        """,
+        (before_json,),
+    )
+    return int(c.execute("SELECT changes()").fetchone()[0])
 
 
 def backfill_legacy_cost(before: dict | None = None) -> int:
@@ -198,8 +278,10 @@ def backfill_legacy_cost(before: dict | None = None) -> int:
         missing = sorted(set(before) - {r[0] for r in c.execute("SELECT id FROM runs")})
         if missing:
             raise ValueError(f"no run: {missing[0]}")
+        before_nusd = {k: int(util.nusd(v) or 0) for k, v in before.items()}
+        if has_money_contract(c):
+            return _backfill_legacy_contract_nusd(c, before_nusd)
         if has_money_expand(c):
-            before_nusd = {k: int(util.nusd(v) or 0) for k, v in before.items()}
             return money_backfill.backfill_legacy_nusd(c, before_nusd)
         c.execute("""
             WITH totals AS MATERIALIZED (
@@ -228,25 +310,10 @@ def backfill_legacy_cost(before: dict | None = None) -> int:
         return c.execute("SELECT changes()").fetchone()[0]
 
 
-def cost_drift(connect=reader) -> list[dict]:
-    with connect() as c:
-        return [dict(r) for r in c.execute("""
-            SELECT runs.id, COALESCE(runs.cost_usd, 0) AS run_usd,
-                   COALESCE(t.usd, 0) AS steps_usd,
-                   COALESCE(runs.cost_usd, 0) - COALESCE(t.usd, 0) AS difference
-            FROM runs LEFT JOIN (SELECT run_id, SUM(cost_usd) AS usd FROM steps GROUP BY run_id) t
-            ON t.run_id = runs.id
-            WHERE ABS(COALESCE(runs.cost_usd, 0) - COALESCE(t.usd, 0)) > 0.000001
-            ORDER BY runs.id
-        """)]
-
-
 def runs(kind: str | None = None, repo: str | None = None, limit: int = 50, connect=reader, loop: str | None = None,
          firings: bool = False, statuses: tuple[str, ...] = (), running_first: bool = False,
          include_chat: bool = False) -> list[dict]:
     q, args = "SELECT * FROM runs WHERE 1=1", []
-    if not firings:
-        q += f" AND NOT {FIRINGS}"
     if not kind and not include_chat:
         q += " AND kind != 'chat'"
     for column, value in (("kind", kind), ("loop", loop), ("repo", repo)):
@@ -257,6 +324,8 @@ def runs(kind: str | None = None, repo: str | None = None, limit: int = 50, conn
         q += f" AND status IN ({','.join('?' * len(statuses))})"
         args.extend(statuses)
     with connect() as c:
+        if not firings:
+            q += f" AND NOT {firings_sql(c)}"
         q += (" ORDER BY " + ("status = 'running' DESC, " if running_first else "")
               + f"started DESC, {seq_col(c)} DESC LIMIT ?")
         args.append(limit)
@@ -265,7 +334,8 @@ def runs(kind: str | None = None, repo: str | None = None, limit: int = 50, conn
 
 def run_facets(connect=reader) -> dict[str, list[str]]:
     with connect() as c:
-        return {column: [r[0] for r in c.execute(f"SELECT DISTINCT {column} FROM runs WHERE NOT {FIRINGS} "  # noqa: S608
+        fir = firings_sql(c)
+        return {column: [r[0] for r in c.execute(f"SELECT DISTINCT {column} FROM runs WHERE NOT {fir} "  # noqa: S608
                                                  f"AND kind != 'chat' AND COALESCE({column}, '') != '' ORDER BY 1")]
                 for column in ("kind", "repo", "loop")}
 
@@ -275,26 +345,12 @@ def paid_nusd_by_run(run_ids: list[str], connect=reader) -> dict[str, int]:
         return {}
     placeholders = ",".join("?" * len(run_ids))
     with connect() as c:
-        if has_money_backfill(c):
-            rows = c.execute(
-                f"SELECT run_id, SUM(COALESCE(paid_nusd, 0)) AS paid_nusd FROM steps "  # noqa: S608
-                f"WHERE run_id IN ({placeholders}) GROUP BY run_id HAVING SUM(COALESCE(paid_nusd, 0)) != 0",
-                run_ids,
-            )
-            return {str(r["run_id"]): int(r["paid_nusd"]) for r in rows}
-        from .. import pins
-
-        local_providers = pins.active_config().local_providers
-        paid: dict[str, int] = {}
         rows = c.execute(
-            f"SELECT run_id, cost_usd, runner, provider, model, auth_mode FROM steps "  # noqa: S608
-            f"WHERE run_id IN ({placeholders})",
+            f"SELECT run_id, SUM(COALESCE(paid_nusd, 0)) AS paid_nusd FROM steps "  # noqa: S608
+            f"WHERE run_id IN ({placeholders}) GROUP BY run_id HAVING SUM(COALESCE(paid_nusd, 0)) != 0",
             run_ids,
         )
-        for r in rows:
-            if billing_of(dict(r), local_providers) == "api_key":
-                paid[r[0]] = paid.get(r[0], 0) + int(util.nusd(float(r["cost_usd"] or 0)) or 0)
-        return {k: v for k, v in paid.items() if v != 0}
+        return {str(r["run_id"]): int(r["paid_nusd"]) for r in rows}
 
 
 def paid_by_run(run_ids: list[str], connect=reader) -> dict[str, float]:
@@ -543,20 +599,20 @@ def report(run_id: str, connect=reader) -> dict | None:
 
 def steps(run_id: str, connect=reader) -> list[dict]:
     with connect() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM steps WHERE run_id = ? ORDER BY id", (run_id,))]
+        return [_step_row(r) for r in c.execute("SELECT * FROM steps WHERE run_id = ? ORDER BY id", (run_id,))]
 
 
 def step_get(step_id: int, connect=reader) -> dict | None:
     with connect() as c:
         r = c.execute("SELECT * FROM steps WHERE id = ?", (step_id,)).fetchone()
-        return dict(r) if r else None
+        return _step_row(r) if r else None
 
 
 def open_steps(run_id: str, connect=reader) -> list[dict]:
     with connect() as c:
         if not has_steps_lifecycle(c):
             return []
-        return [dict(r) for r in c.execute(
+        return [_step_row(r) for r in c.execute(
             "SELECT * FROM steps WHERE run_id = ? AND status IN ('queued', 'waiting', 'running') ORDER BY id",
             (run_id,),
         )]
@@ -744,12 +800,12 @@ def run_step_turns(run_id: str, node: str, try_no: int, connect=reader) -> tuple
     norm_node, _ = step_node_and_chat(node)
     with connect() as c:
         if has_steps_lifecycle(c):
-            matched_steps = [dict(r) for r in c.execute(
+            matched_steps = [_step_row(r) for r in c.execute(
                 "SELECT * FROM steps WHERE run_id = ? AND (node = ? OR step = ?) AND try = ? ORDER BY id",
                 (run_id, norm_node, node, try_no),
             )]
         else:
-            matched_steps = [dict(r) for r in c.execute(
+            matched_steps = [_step_row(r) for r in c.execute(
                 "SELECT * FROM steps WHERE run_id = ? AND step = ? AND try = ? ORDER BY id",
                 (run_id, node, try_no),
             )]
@@ -779,7 +835,7 @@ def clear_turn_index(run_id: str | None = None, *, step_id: int | None = None) -
 def steps_since(since: str, connect=reader, *, paid_only: bool = False) -> list[dict]:
     with connect() as c:
         paid_clause = " AND COALESCE(steps.paid_nusd, 0) <> 0" if (paid_only and has_money_backfill(c)) else ""
-        rows = [dict(r) for r in c.execute(
+        rows = [_step_row(r) for r in c.execute(
             "SELECT steps.*, r.loop, r.kind AS run_kind, r.repo FROM steps "  # noqa: S608
             f"LEFT JOIN runs r ON r.id = steps.run_id WHERE steps.ts >= ?{paid_clause} "
             "ORDER BY steps.ts",
@@ -806,26 +862,14 @@ def feed(run_id: str, after: int = 0, connect=reader) -> list[dict]:
 
 def loop_spent_since(since: str, loop: str | None = None) -> float:
     with reader() as c:
-        if has_money_backfill(c):
-            q = ("SELECT COALESCE(SUM(steps.paid_nusd), 0) AS total_nusd FROM steps "
-                 "JOIN runs r ON r.id = steps.run_id WHERE steps.ts >= ? AND r.kind = 'loop'")
-            args: list = [since]
-            if loop:
-                q += " AND r.loop = ?"
-                args.append(loop)
-            row = c.execute(q, args).fetchone()
-            return int(row["total_nusd"] or 0) / 1_000_000_000
-        from .. import pins
-
-        local_providers = pins.active_config().local_providers
-        q = ("SELECT steps.cost_usd, steps.runner, steps.provider, steps.model, steps.auth_mode FROM steps "
+        q = ("SELECT COALESCE(SUM(steps.paid_nusd), 0) AS total_nusd FROM steps "
              "JOIN runs r ON r.id = steps.run_id WHERE steps.ts >= ? AND r.kind = 'loop'")
-        args = [since]
+        args: list = [since]
         if loop:
             q += " AND r.loop = ?"
             args.append(loop)
-        return sum(float(r["cost_usd"] or 0) for r in c.execute(q, args)
-                   if billing_of(dict(r), local_providers) == "api_key")
+        row = c.execute(q, args).fetchone()
+        return int(row["total_nusd"] or 0) / 1_000_000_000
 
 
 def runs_marked_running(connect=reader) -> list[dict]:
@@ -1204,7 +1248,10 @@ def insert_run(run_id: str, row: dict) -> None:
     from . import tasks as task_store
 
     with writes.atomic() as c:
-        inserted = writes.insert("runs", filter_run_fields(c, row), run_id, "run.started")
+        prepared = filter_run_fields(c, row)
+        if has_money_expand(c) and "cost_nusd" not in prepared:
+            prepared["cost_nusd"] = 0
+        inserted = writes.insert("runs", prepared, run_id, "run.started")
         factory.registered_run(c, run_id, row)
         if inserted and inserted.get("pr_url"):
             task_store.TaskStore.sync_run_pr_refs(c, inserted)
@@ -1334,6 +1381,7 @@ def insert_steps(run_id: str, name: str, calls, effort: str = "", tier: str = ""
         lifecycle = has_steps_lifecycle(c)
         turns_schema = has_record_turns(c)
         money_expand = has_money_expand(c)
+        money_contract = has_money_contract(c)
         if pinned:
             for sha, blob_kind, size in blob_rows:
                 blob_store.record_row(c, sha, blob_kind, size)
@@ -1347,17 +1395,25 @@ def insert_steps(run_id: str, name: str, calls, effort: str = "", tier: str = ""
             delta_cost_nusd = cost_nusd
             if index == 0 and step_id is not None and lifecycle:
                 sel_cols = (
-                    "cost_usd, cost_nusd, tokens_in, tokens_out, device, account_id, chat_id"
-                    if money_expand
-                    else "cost_usd, tokens_in, tokens_out, device, account_id, chat_id"
+                    "cost_nusd, tokens_in, tokens_out, device, account_id, chat_id"
+                    if money_contract
+                    else (
+                        "cost_usd, cost_nusd, tokens_in, tokens_out, device, account_id, chat_id"
+                        if money_expand
+                        else "cost_usd, tokens_in, tokens_out, device, account_id, chat_id"
+                    )
                 )
                 existing = c.execute(f"SELECT {sel_cols} FROM steps WHERE id = ?", (step_id,)).fetchone()  # noqa: S608
                 if existing is not None:
-                    prev_cost = float(existing["cost_usd"] or 0.0)
+                    prev_cost = 0.0 if money_contract else float(existing["cost_usd"] or 0.0)
                     prev_cost_nusd = (
-                        int(existing["cost_nusd"])
-                        if money_expand and existing["cost_nusd"] is not None
-                        else int(util.nusd(prev_cost) or 0)
+                        int(existing["cost_nusd"] or 0)
+                        if money_contract
+                        else (
+                            int(existing["cost_nusd"])
+                            if money_expand and existing["cost_nusd"] is not None
+                            else int(util.nusd(prev_cost) or 0)
+                        )
                     )
                     prev_tin = int(existing["tokens_in"] or 0)
                     prev_tout = int(existing["tokens_out"] or 0)
@@ -1367,7 +1423,24 @@ def insert_steps(run_id: str, name: str, calls, effort: str = "", tier: str = ""
                         account_id = existing["account_id"]
                     if resolved_chat_id is None:
                         resolved_chat_id = existing["chat_id"]
-                    if money_expand and turns_schema:
+                    if money_contract:
+                        c.execute(
+                            "UPDATE steps SET runner=?, model=?, provider=?, ok=?, status=?, "
+                            "cost_nusd=?, paid_nusd=?, price_version=?, tokens_in=?, "
+                            "tokens_out=?, turns=?, seconds=?, error=?, ts=?, first_context_tokens=?, effort=?, "
+                            "tier=?, kind=?, cache_read=?, cache_write=?, api_seconds=?, auth_mode=?, settings_sha=?, "
+                            "prompt_version=?, prompt_level=?, schema_version=?, "
+                            "unread=?, runner_version=COALESCE(NULLIF(?, ''), runner_version), "
+                            "waiting_since=NULL, version=version+1 WHERE id=?",
+                            (res.runner, res.model, res.provider, int(res.ok), status,
+                             cost_nusd, paid_nusd, price_ver, res.tokens_in,
+                             res.tokens_out, res.turns, round(seconds, 2), (res.error or "")[:500], now,
+                             res.first_context_tokens, effort or "", tier or "", kind or "", res.cache_read,
+                             res.cache_write, round(res.api_seconds, 2), eff_auth,
+                             settings_sha or None, prompt_version or None, prompt_level or None,
+                             schema_version or None, int(unread or 0), runner_version or "", step_id),
+                        )
+                    elif money_expand and turns_schema:
                         c.execute(
                             "UPDATE steps SET runner=?, model=?, provider=?, ok=?, status=?, cost_usd=?, "
                             "cost_nusd=?, paid_nusd=?, price_version=?, tokens_in=?, "
@@ -1424,7 +1497,26 @@ def insert_steps(run_id: str, name: str, calls, effort: str = "", tier: str = ""
                 written_step_id = None
             if written_step_id is None:
                 call_unread = int(unread or 0) if index == 0 else 0
-                if money_expand and lifecycle and turns_schema:
+                if money_contract:
+                    cur = c.execute(
+                        "INSERT INTO steps (run_id, step, node, status, queued_at, device, account_id, chat_id, "
+                        "runner, runner_version, unread, model, provider, ok, cost_nusd, paid_nusd, "
+                        "price_version, tokens_in, tokens_out, "
+                        "turns, seconds, error, ts, first_context_tokens, effort, tier, try, kind, cache_read, "
+                        "cache_write, api_seconds, auth_mode, settings_sha, prompt_version, prompt_level, "
+                        "schema_version, version) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
+                        "COALESCE(NULLIF(?, 0), (SELECT COALESCE(MAX(try), 0) + 1 FROM steps WHERE run_id = ? AND step = ?)),"
+                        "?,?,?,?,?,?,?,?,?,1)",
+                        (run_id, name, node, status, now, device or "", account_id, resolved_chat_id,
+                         res.runner, runner_version or "", call_unread, res.model, res.provider, int(res.ok),
+                         cost_nusd, paid_nusd, price_ver, res.tokens_in, res.tokens_out,
+                         res.turns, round(seconds, 2), (res.error or "")[:500], now, res.first_context_tokens,
+                         effort or "", tier or "", try_no, run_id, name, kind or "", res.cache_read,
+                         res.cache_write, round(res.api_seconds, 2), eff_auth, settings_sha or None,
+                         prompt_version or None, prompt_level or None, schema_version or None),
+                    )
+                elif money_expand and lifecycle and turns_schema:
                     cur = c.execute(
                         "INSERT INTO steps (run_id, step, node, status, queued_at, device, account_id, chat_id, "
                         "runner, runner_version, unread, model, provider, ok, cost_usd, cost_nusd, paid_nusd, "
@@ -1528,12 +1620,16 @@ def insert_steps(run_id: str, name: str, calls, effort: str = "", tier: str = ""
                      for item in inputs],
                 )
             run_increments: dict[str, float | int] = {
-                "cost_usd": delta_cost,
                 "tokens_in": delta_tin,
                 "tokens_out": delta_tout,
             }
-            if money_expand:
+            if money_contract:
                 run_increments["cost_nusd"] = delta_cost_nusd
+            elif money_expand:
+                run_increments["cost_usd"] = delta_cost
+                run_increments["cost_nusd"] = delta_cost_nusd
+            else:
+                run_increments["cost_usd"] = delta_cost
             writes.update("runs", run_id, {}, increments=run_increments)
             if lifecycle and written_step_id is not None:
                 from .. import inbox
@@ -1629,11 +1725,17 @@ def _close_open_steps_in_tx(c, run_id: str) -> dict[str, float | int]:
     if not has_steps_lifecycle(c):
         return {}
     money_expand = has_money_expand(c)
+    money_contract = has_money_contract(c)
     sel_cols = (
-        "id, runner, cost_usd, cost_nusd, paid_nusd, auth_mode, price_version, billing_context, "
+        "id, runner, cost_nusd, paid_nusd, auth_mode, price_version, billing_context, "
         "tokens_in, tokens_out, cache_read, cache_write, turns, ts"
-        if money_expand
-        else "id, runner, cost_usd, auth_mode, tokens_in, tokens_out, cache_read, cache_write, turns, ts"
+        if money_contract
+        else (
+            "id, runner, cost_usd, cost_nusd, paid_nusd, auth_mode, price_version, billing_context, "
+            "tokens_in, tokens_out, cache_read, cache_write, turns, ts"
+            if money_expand
+            else "id, runner, cost_usd, auth_mode, tokens_in, tokens_out, cache_read, cache_write, turns, ts"
+        )
     )
     rows = c.execute(
         f"SELECT {sel_cols} FROM steps "  # noqa: S608
@@ -1649,11 +1751,15 @@ def _close_open_steps_in_tx(c, run_id: str) -> dict[str, float | int]:
     delta_tin = 0
     delta_tout = 0
     for row in rows:
-        prev_cost = float(row["cost_usd"] or 0.0)
+        prev_cost = 0.0 if money_contract else float(row["cost_usd"] or 0.0)
         prev_cost_nusd = (
-            int(row["cost_nusd"])
-            if money_expand and row["cost_nusd"] is not None
-            else int(util.nusd(prev_cost) or 0)
+            int(row["cost_nusd"] or 0)
+            if money_contract
+            else (
+                int(row["cost_nusd"])
+                if money_expand and row["cost_nusd"] is not None
+                else int(util.nusd(prev_cost) or 0)
+            )
         )
         prev_paid_nusd = int(row["paid_nusd"]) if money_expand and row["paid_nusd"] is not None else 0
         prev_tin = int(row["tokens_in"] or 0)
@@ -1732,7 +1838,18 @@ def _close_open_steps_in_tx(c, run_id: str) -> dict[str, float | int]:
                     new_tout = max(prev_tout, int(agg["tout"]))
                     new_cr = max(prev_cr, int(agg["cr"]))
                     new_turns = max(prev_turns, int(agg["n"]))
-        if money_expand:
+        if money_contract:
+            c.execute(
+                "UPDATE steps SET status = 'fault', ok = 0, error = 'interrupted', "
+                "ts = COALESCE(NULLIF(ts, ''), ?), cost_nusd = ?, paid_nusd = ?, "
+                "auth_mode = ?, price_version = ?, tokens_in = ?, tokens_out = ?, "
+                "cache_read = ?, cache_write = ?, turns = ?, waiting_since = NULL, version = version + 1 "
+                "WHERE id = ?",
+                (now, new_cost_nusd, new_paid_nusd, new_auth, new_pv,
+                 new_tin, new_tout, new_cr, new_cw, new_turns, row["id"]),
+            )
+            delta_cost_nusd += new_cost_nusd - prev_cost_nusd
+        elif money_expand:
             c.execute(
                 "UPDATE steps SET status = 'fault', ok = 0, error = 'interrupted', "
                 "ts = COALESCE(NULLIF(ts, ''), ?), cost_usd = ?, cost_nusd = ?, paid_nusd = ?, "
@@ -1756,7 +1873,10 @@ def _close_open_steps_in_tx(c, run_id: str) -> dict[str, float | int]:
         delta_tin += new_tin - prev_tin
         delta_tout += new_tout - prev_tout
     increments: dict[str, float | int] = {}
-    if money_expand:
+    if money_contract:
+        if delta_cost_nusd:
+            increments["cost_nusd"] = delta_cost_nusd
+    elif money_expand:
         if delta_cost_nusd:
             increments["cost_nusd"] = delta_cost_nusd
             increments["cost_usd"] = delta_cost_nusd / 1_000_000_000

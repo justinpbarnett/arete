@@ -77,18 +77,47 @@ def sync_config(system: str) -> dict:
     }
 
 
+STORED_VOCABULARY_KEYS = (
+    "runs_status",
+    "runs_kind",
+    "steps_status",
+    "verdicts_kind",
+    "verdicts_outcome",
+    "config_drafts_state",
+)
+
+
 def vocabularies_config() -> dict:
     default_data = _read_toml_file(paths.DEFAULTS_DIR / "vocabularies.toml")
     override_data = _read_toml_file(paths.CONFIG_DIR / "vocabularies.toml")
 
     task_states: dict[str, dict] = {}
     legacy: dict[str, dict] = {}
+    stored: dict[str, list[str]] = {k: [] for k in STORED_VOCABULARY_KEYS}
     for source in (default_data, override_data):
         if isinstance(source.get("task_states"), dict):
             task_states.update(source["task_states"])
         if isinstance(source.get("legacy"), dict):
             legacy.update(source["legacy"])
-    return {"task_states": task_states, "legacy": legacy}
+        raw_stored = source.get("stored")
+        if isinstance(raw_stored, dict):
+            for key in STORED_VOCABULARY_KEYS:
+                dotted = key.replace("_", ".", 1)
+                words = raw_stored.get(key)
+                if words is None:
+                    words = raw_stored.get(dotted)
+                if isinstance(words, list):
+                    merged = dict.fromkeys(stored[key])
+                    for word in words:
+                        if isinstance(word, str):
+                            merged[word] = None
+                    stored[key] = list(merged)
+    return {"task_states": task_states, "legacy": legacy, "stored": stored}
+
+
+def stored_vocabularies() -> dict[str, frozenset[str]]:
+    stored = vocabularies_config().get("stored") or {}
+    return {key: frozenset(stored.get(key) or ()) for key in STORED_VOCABULARY_KEYS}
 
 
 def map_legacy_state(status: str, fault: int = 0) -> tuple[str, int]:

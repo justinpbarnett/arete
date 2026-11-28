@@ -1509,8 +1509,41 @@ def reader_for(header: dict) -> Callable[[dict], list[dict]]:
     return chosen(header)
 
 
-def _rebuild_file_turns(path: Path, *, step_ids: set[int] | None = None,
-                        missing_only: bool = False) -> int:
+def purged_turn_runs(conn: sqlite3.Connection) -> set[str]:
+    if foundation.migration_applied(foundation.RUN_RETENTION_SCHEMA, conn):
+        purged = {
+            str(r[0])
+            for r in conn.execute("SELECT id FROM runs WHERE records_purged IS NOT NULL OR files_purged IS NOT NULL")
+        }
+    else:
+        purged = {
+            str(r[0])
+            for r in conn.execute("SELECT id FROM runs WHERE files_purged IS NOT NULL")
+        }
+    queued = {str(r[0]) for r in conn.execute("SELECT run_id FROM run_purges")}
+    return purged | queued
+
+
+def _purged_turn_runs() -> set[str]:
+    if not paths.DB_FILE.exists():
+        return set()
+    try:
+        with foundation.reader() as c:
+            return purged_turn_runs(c)
+    except (foundation.NoDatabase, sqlite3.Error):
+        return set()
+
+
+def _steps_for_run_on(conn: sqlite3.Connection, run_id: str) -> list[dict]:
+    return [dict(r) for r in conn.execute("SELECT * FROM steps WHERE run_id = ? ORDER BY id", (run_id,))]
+
+
+def collect_file_turns(
+    path: Path,
+    conn: sqlite3.Connection,
+    *,
+    step_ids: set[int] | None = None,
+) -> list[dict]:
     header: dict | None = None
     billing_ctx: dict | None = None
     read: Callable[[dict], list[dict]] = read_nothing
@@ -1530,8 +1563,7 @@ def _rebuild_file_turns(path: Path, *, step_ids: set[int] | None = None,
     turn_excerpt = ""
     turn_status = "ok"
     rel_file = _relative_record_file(path)
-    existing_ns: set[int] = set()
-    written = 0
+    out: list[dict] = []
     for member_offset, member_len, member_lines in AppendedLines(path).read_members(final=True):
         for raw in member_lines:
             try:
@@ -1553,7 +1585,7 @@ def _rebuild_file_turns(path: Path, *, step_ids: set[int] | None = None,
                 if sid is None:
                     step_name = str(line.get("step") or "")
                     node, _ = run_store.step_node_and_chat(step_name)
-                    for row in run_store.steps(run_id):
+                    for row in _steps_for_run_on(conn, run_id):
                         if row.get("step") == step_name or row.get("node") == node:
                             sid = row["id"]
                             if billing_ctx is None and row.get("billing_context"):
@@ -1563,7 +1595,7 @@ def _rebuild_file_turns(path: Path, *, step_ids: set[int] | None = None,
                                         billing_ctx = parsed_ctx
                             break
                 elif billing_ctx is None:
-                    for row in run_store.steps(run_id):
+                    for row in _steps_for_run_on(conn, run_id):
                         if row.get("id") == sid and row.get("billing_context"):
                             with contextlib.suppress(ValueError, TypeError):
                                 parsed_ctx = json.loads(row["billing_context"])
@@ -1571,9 +1603,7 @@ def _rebuild_file_turns(path: Path, *, step_ids: set[int] | None = None,
                                     billing_ctx = parsed_ctx
                             break
                 if sid is None or (step_ids is not None and sid not in step_ids):
-                    return 0
-                if missing_only:
-                    existing_ns = {t["n"] for t in run_store.step_turns(sid)}
+                    return []
                 read = reader_for(header)
                 continue
             if own == "billing":
@@ -1625,60 +1655,93 @@ def _rebuild_file_turns(path: Path, *, step_ids: set[int] | None = None,
                     indexed_paid_nusd += paid_n or 0
                     turn_seconds = round(max(0.0, clock_seconds - prev_turn_seconds), 2)
                     prev_turn_seconds = clock_seconds
-                    if not missing_only or turn_n not in existing_ns:
-                        ctx_json = (
-                            json.dumps(billing_ctx, sort_keys=True, separators=(",", ":"))
-                            if billing_ctx is not None
-                            else None
-                        )
-                        run_store.insert_turn(
-                            sid,
-                            turn_n,
-                            run_id,
-                            at=_turn_at(started, clock_seconds),
-                            status=turn_status,
-                            tool=turn_tool,
-                            excerpt=turn_excerpt,
-                            seconds=turn_seconds,
-                            tokens_in=tin,
-                            cache_read=cr,
-                            tokens_out=tout,
-                            cost_nusd=cost_n,
-                            paid_nusd=paid_n,
-                            auth_mode=outcome.auth_mode,
-                            price_version=outcome.price_version,
-                            cache_write=cw,
-                            billing_context=ctx_json,
-                            file=rel_file,
-                            member_offset=member_offset,
-                            member_len=member_len,
-                        )
-                        written += 1
+                    ctx_json = (
+                        json.dumps(billing_ctx, sort_keys=True, separators=(",", ":"))
+                        if billing_ctx is not None
+                        else None
+                    )
+                    out.append({
+                        "step_id": sid,
+                        "n": turn_n,
+                        "run_id": run_id,
+                        "at": _turn_at(started, clock_seconds),
+                        "status": turn_status,
+                        "tool": turn_tool,
+                        "excerpt": turn_excerpt,
+                        "seconds": turn_seconds,
+                        "tokens_in": tin,
+                        "cache_read": cr,
+                        "tokens_out": tout,
+                        "cost_nusd": cost_n,
+                        "paid_nusd": paid_n,
+                        "auth_mode": outcome.auth_mode or None,
+                        "price_version": outcome.price_version or None,
+                        "cache_write": int(cw or 0),
+                        "billing_context": ctx_json,
+                        "file": rel_file,
+                        "member_offset": member_offset,
+                        "member_len": member_len,
+                    })
                     turn_tool = ""
                     turn_excerpt = ""
                     turn_status = "ok"
+    return out
+
+
+def collect_all_turns(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str | None = None,
+    step_ids: set[int] | None = None,
+) -> list[dict]:
+    skip = purged_turn_runs(conn)
+    run_ids = [run_id] if run_id is not None else [p.name for p in run_folders()]
+    rows: list[dict] = []
+    for rid in run_ids:
+        if rid in skip:
+            continue
+        for path in record_files(rid):
+            rows.extend(collect_file_turns(path, conn, step_ids=step_ids))
+    return rows
+
+
+def _rebuild_file_turns(path: Path, *, step_ids: set[int] | None = None,
+                        missing_only: bool = False) -> int:
+    with foundation.reader() as conn:
+        collected = collect_file_turns(path, conn, step_ids=step_ids)
+    if not collected:
+        return 0
+    existing_ns: set[int] = set()
+    if missing_only:
+        existing_ns = {t["n"] for t in run_store.step_turns(int(collected[0]["step_id"]))}
+    written = 0
+    for row in collected:
+        if missing_only and int(row["n"]) in existing_ns:
+            continue
+        run_store.insert_turn(
+            int(row["step_id"]),
+            int(row["n"]),
+            str(row["run_id"]),
+            at=str(row["at"]),
+            status=str(row["status"]),
+            tool=str(row["tool"]),
+            excerpt=str(row["excerpt"]),
+            seconds=float(row["seconds"]),
+            tokens_in=int(row["tokens_in"]),
+            cache_read=int(row["cache_read"]),
+            tokens_out=int(row["tokens_out"]),
+            cost_nusd=row["cost_nusd"],
+            paid_nusd=row["paid_nusd"],
+            auth_mode=str(row["auth_mode"] or ""),
+            price_version=str(row["price_version"] or ""),
+            cache_write=int(row["cache_write"]),
+            billing_context=row["billing_context"],
+            file=str(row["file"]),
+            member_offset=int(row["member_offset"]),
+            member_len=int(row["member_len"]),
+        )
+        written += 1
     return written
-
-
-def _purged_turn_runs() -> set[str]:
-    if not paths.DB_FILE.exists():
-        return set()
-    try:
-        with foundation.reader() as c:
-            if foundation.migration_applied(foundation.RUN_RETENTION_SCHEMA, c):
-                purged = {
-                    str(r[0])
-                    for r in c.execute("SELECT id FROM runs WHERE records_purged IS NOT NULL OR files_purged IS NOT NULL")
-                }
-            else:
-                purged = {
-                    str(r[0])
-                    for r in c.execute("SELECT id FROM runs WHERE files_purged IS NOT NULL")
-                }
-            queued = {str(r[0]) for r in c.execute("SELECT run_id FROM run_purges")}
-            return purged | queued
-    except (foundation.NoDatabase, sqlite3.Error):
-        return set()
 
 
 def rebuild_turn_index(run_id: str | None = None, *, step_id: int | None = None,

@@ -56,8 +56,11 @@ def current(c, table, identity):
     if not row:
         return None
     d = dict(row)
-    if table == "runs" and "issue" not in d and "issue_key" in d:
-        d["issue"] = d["issue_key"]
+    if table == "runs":
+        if "issue" not in d and "issue_key" in d:
+            d["issue"] = d["issue_key"]
+        if "cost_nusd" in d and "cost_usd" not in d:
+            d["cost_usd"] = int(d["cost_nusd"] or 0) / 1_000_000_000
     return d
 
 

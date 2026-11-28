@@ -3,13 +3,14 @@ from __future__ import annotations
 import os
 import sqlite3
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 
-from . import backup, derived, install, paths, util
+from . import backup, derived, install, paths, sync, util
 from . import bands as _bands  # noqa: F401
+from . import derived_stores as _derived_stores  # noqa: F401
 from .store import approvals as approvals_store
 from .store import chats as chats_store
 from .store import db as foundation
@@ -26,8 +27,16 @@ UNFOLDERED_KINDS = ("session",)
 UNRECORDED_FOLDERS = ()
 UNRECORDED_PATTERNS = ("eva-*-prompts",)
 ORPHAN_TABLES = ("steps", "evals", "feed", "verdicts")
-NAMES = ("cost", "orphans", "foreign_keys", "folders", "stuck", "store", "backup")
+NAMES = ("orphans", "foreign_keys", "folders", "stuck", "store", "backup", "payer", "vocabulary")
 DERIVED_PREFIX = "derived:"
+_VOCABULARY_CHECKS: tuple[tuple[str, str, str], ...] = (
+    ("runs", "status", "runs_status"),
+    ("runs", "kind", "runs_kind"),
+    ("steps", "status", "steps_status"),
+    ("verdicts", "kind", "verdicts_kind"),
+    ("verdicts", "outcome", "verdicts_outcome"),
+    ("config_drafts", "state", "config_drafts_state"),
+)
 
 
 @dataclass
@@ -87,12 +96,73 @@ def list_folders() -> Listing:
         return Listing(error=e)
 
 
-def check_cost(conn: sqlite3.Connection) -> Result:
-    drift = run_store.cost_drift(connect=lambda: nullcontext(conn))
-    first = drift[0] if drift else None
-    detail = (f"{first['id']} records ${first['run_usd']:.2f} but its steps sum to ${first['steps_usd']:.2f}"
-              if first else "run costs match their steps")
-    return result("cost", "fail", [d["id"] for d in drift], detail)
+def check_payer(conn: sqlite3.Connection) -> Result:
+    step_ids: list[str] = []
+    if derived.table_exists(conn, "accounts") and derived.column_exists(conn, "steps", "account_id"):
+        has_chat_payer = derived.column_exists(conn, "chats", "payer") and derived.column_exists(conn, "steps", "chat_id")
+        has_run_payer = derived.column_exists(conn, "runs", "payer")
+        if has_run_payer and has_chat_payer:
+            rows = conn.execute(
+                "SELECT s.id, s.account_id FROM steps s "
+                "JOIN accounts a ON a.id = s.account_id "
+                "LEFT JOIN runs r ON r.id = s.run_id "
+                "LEFT JOIN chats ch ON ch.id = s.chat_id "
+                "WHERE s.account_id IS NOT NULL AND a.usage = 'personal' "
+                "  AND a.holder IS NOT COALESCE(r.payer, ch.payer) "
+                "ORDER BY s.id"
+            ).fetchall()
+        elif has_run_payer:
+            rows = conn.execute(
+                "SELECT s.id, s.account_id FROM steps s "
+                "JOIN accounts a ON a.id = s.account_id "
+                "LEFT JOIN runs r ON r.id = s.run_id "
+                "WHERE s.account_id IS NOT NULL AND a.usage = 'personal' "
+                "  AND a.holder IS NOT r.payer "
+                "ORDER BY s.id"
+            ).fetchall()
+        else:
+            rows = []
+        step_ids = [f"step#{row['id']}:{row['account_id']}" for row in rows]
+    event_ids: list[str] = []
+    if derived.table_exists(conn, "events_log"):
+        ev_rows = conn.execute(
+            "SELECT seq, actor FROM events_log "
+            "WHERE class = 'durable' AND (actor = 'owner' OR instr(actor, '@') > 0) "
+            "ORDER BY seq"
+        ).fetchall()
+        event_ids = [f"event#{row['seq']}:{row['actor']}" for row in ev_rows]
+    parts: list[str] = []
+    if step_ids:
+        parts.append(f"{len(step_ids)} personal account {'step' if len(step_ids) == 1 else 'steps'} on wrong payer")
+    if event_ids:
+        parts.append(f"{len(event_ids)} durable {'event' if len(event_ids) == 1 else 'events'} with raw actor")
+    ids = step_ids + event_ids
+    detail = ", ".join(parts) if parts else "payers and durable actors are valid"
+    return result("payer", "fail", ids, detail, len(ids))
+
+
+def check_vocabulary(conn: sqlite3.Connection) -> Result:
+    vocab = sync.stored_vocabularies()
+    unknown: list[str] = []
+    for table, column, key in _VOCABULARY_CHECKS:
+        if not derived.column_exists(conn, table, column):
+            continue
+        allowed = vocab.get(key, frozenset())
+        tbl_q = derived._ident(table)
+        col_q = derived._ident(column)
+        rows = conn.execute(
+            f"SELECT DISTINCT {col_q} FROM {tbl_q} WHERE {col_q} IS NOT NULL ORDER BY 1"  # noqa: S608
+        ).fetchall()
+        for row in rows:
+            val = str(row[0])
+            if val not in allowed:
+                unknown.append(f"{table}.{column}={val!r}")
+    detail = (
+        f"{len(unknown)} unknown stored {'word' if len(unknown) == 1 else 'words'}"
+        if unknown
+        else "stored words match vocabularies"
+    )
+    return result("vocabulary", "fail", unknown, detail, len(unknown))
 
 
 def check_orphans(conn: sqlite3.Connection) -> Result:
@@ -223,13 +293,14 @@ def run(checks: Sequence[str] | None = None) -> list[Result]:
                 out.append(failed(name, e))
 
         builtin: dict[str, Callable[[], Result]] = {
-            "cost": lambda: check_cost(conn),
             "orphans": lambda: check_orphans(conn),
             "foreign_keys": lambda: check_foreign_keys(conn),
             "folders": lambda: check_folders(conn, listing, now),
             "stuck": lambda: check_stuck(conn, now),
             "store": lambda: check_store(conn),
             "backup": lambda: check_backup(now),
+            "payer": lambda: check_payer(conn),
+            "vocabulary": lambda: check_vocabulary(conn),
         }
 
         if checks is None:

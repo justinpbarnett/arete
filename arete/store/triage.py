@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from .. import jira, util
 from ._rows import insert_sql, lists_read, lists_written
-from .db import MONEY_EXPAND_SCHEMA, db, migration_applied, reader
+from .db import MONEY_CONTRACT_SCHEMA, MONEY_EXPAND_SCHEMA, db, migration_applied, reader
 
 TABLES = {
     "triage_verdicts": "kept",
@@ -33,6 +33,18 @@ VERDICT_COLUMNS = (
     "reason", "model", "run_id", "at", "questions", "plan", "assumptions", "checks", "repos",
     "why", "cost", "judged_updated",
 )
+VERDICT_COLUMNS_CONTRACT = (
+    "ref", "ref_id", "source", "tracker", "repo", "route", "ready", "code", "size", "kind",
+    "reason", "model", "run_id", "at", "questions", "plan", "assumptions", "checks", "repos",
+    "why", "cost_nusd", "judged_updated",
+)
+
+
+def _verdict_row(r) -> dict:
+    d = lists_read(dict(r), TRIAGE_LISTS)
+    if "cost_nusd" in d and "cost" not in d:
+        d["cost"] = int(d["cost_nusd"] or 0) / 1_000_000_000
+    return d
 
 
 def iso_updated(raw: str | None) -> str:
@@ -311,7 +323,10 @@ def record_verdict(
             (cost_nusd / 1_000_000_000) if cost_nusd is not None else cost_val,
             judged,
         )
-        if migration_applied(MONEY_EXPAND_SCHEMA, c):
+        if migration_applied(MONEY_CONTRACT_SCHEMA, c):
+            contract_values = (*base_values[:20], cost_nusd, judged)
+            cur = c.execute(insert_sql("triage_verdicts", VERDICT_COLUMNS_CONTRACT), contract_values)
+        elif migration_applied(MONEY_EXPAND_SCHEMA, c):
             cur = c.execute(
                 insert_sql("triage_verdicts", (*VERDICT_COLUMNS, "cost_nusd")),
                 (*base_values, cost_nusd),
@@ -333,7 +348,7 @@ def latest_verdicts(connect=reader) -> dict[int, dict]:
             "JOIN (SELECT ref_id, MAX(id) AS max_id FROM triage_verdicts WHERE ref_id IS NOT NULL GROUP BY ref_id) m "
             "  ON v.id = m.max_id"
         ).fetchall()
-        return {int(r["ref_id"]): lists_read(dict(r), TRIAGE_LISTS) for r in rows}
+        return {int(r["ref_id"]): _verdict_row(r) for r in rows}
 
 
 def latest_verdict_by_ref(ref: str, connect=reader) -> dict | None:
@@ -350,7 +365,7 @@ def latest_verdict_by_ref(ref: str, connect=reader) -> dict | None:
                 "SELECT * FROM triage_verdicts WHERE ref = ? ORDER BY id DESC LIMIT 1",
                 (ref.strip(),),
             ).fetchone()
-        return lists_read(dict(r), TRIAGE_LISTS) if r else None
+        return _verdict_row(r) if r else None
 
 
 def verdicts_for_ref(ref: str | int, connect=reader) -> list[dict]:
@@ -372,7 +387,7 @@ def verdicts_for_ref(ref: str | int, connect=reader) -> list[dict]:
                     "SELECT * FROM triage_verdicts WHERE ref = ? ORDER BY id ASC",
                     (str(ref).strip(),),
                 ).fetchall()
-        return [lists_read(dict(r), TRIAGE_LISTS) for r in rows]
+        return [_verdict_row(r) for r in rows]
 
 
 def copy_verdict_after_move(ref: str, before: str, after: str) -> bool:
@@ -422,7 +437,12 @@ def copy_verdict_after_move(ref: str, before: str, after: str) -> bool:
                     0.0,
                     after_iso,
                 )
-                if migration_applied(MONEY_EXPAND_SCHEMA, c):
+                if migration_applied(MONEY_CONTRACT_SCHEMA, c):
+                    c.execute(
+                        insert_sql("triage_verdicts", VERDICT_COLUMNS_CONTRACT),
+                        (*copy_values[:20], 0, after_iso),
+                    )
+                elif migration_applied(MONEY_EXPAND_SCHEMA, c):
                     c.execute(
                         insert_sql("triage_verdicts", (*VERDICT_COLUMNS, "cost_nusd")),
                         (*copy_values, 0),

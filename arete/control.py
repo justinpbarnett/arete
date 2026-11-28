@@ -319,33 +319,25 @@ def day_ago() -> str:
     return util.iso(util.now() - timedelta(days=1))
 
 
-def billing_of(step: dict, local_providers=None) -> str:
+def billing_of(step: dict) -> str:
     which = step.get("runner") or ""
     if which == agent.REPLAY:
         return "replay"
-    if "paid_nusd" in step and step.get("paid_nusd") is not None:
-        mode = step.get("auth_mode") or ""
-        if mode:
-            return mode
-        if int(step["paid_nusd"]) != 0:
-            return "api_key"
-        return ""
-    if local_providers is None:
-        local_providers = config.load_or_problem()[0].local_providers
-    return agent.billing_of(step, local_providers)
+    mode = step.get("auth_mode") or ""
+    if mode:
+        return mode
+    if step.get("paid_nusd") is not None and int(step["paid_nusd"]) != 0:
+        return "api_key"
+    return ""
 
 
 def _step_cost_nusd(step: dict) -> int:
-    if step.get("cost_nusd") is not None:
-        return int(step["cost_nusd"])
-    return int(util.nusd(float(step.get("cost_usd") or 0.0)) or 0)
+    return int(step.get("cost_nusd") or 0)
 
 
-def _step_paid_nusd(step: dict, local_providers=None) -> int:
-    if "paid_nusd" in step and step.get("paid_nusd") is not None:
+def _step_paid_nusd(step: dict) -> int:
+    if step.get("paid_nusd") is not None:
         return int(step["paid_nusd"])
-    if billing_of(step, local_providers) == "api_key":
-        return _step_cost_nusd(step)
     return 0
 
 
@@ -358,7 +350,7 @@ def loop_views(cfg: config.Config | None = None, connect=foundation.reader) -> l
     dead = Counter(item["loop"] for item in loop_store.dead_items(connect))
     spent_nusd: dict[str, int] = defaultdict(int)
     for s in run_store.steps_since(day_ago(), connect, paid_only=True):
-        paid = _step_paid_nusd(s, cfg.local_providers)
+        paid = _step_paid_nusd(s)
         if paid:
             spent_nusd[s.get("loop") or ""] += paid
     out = []
@@ -471,7 +463,7 @@ def costs(days: float | None = None, connect=foundation.reader, cfg: config.Conf
 
 def route_of(step: dict, cfg: config.Config | None = None) -> dict:
     which, model = step.get("runner") or "", step.get("model") or ""
-    billing = billing_of(step, cfg.local_providers if cfg is not None else None)
+    billing = billing_of(step)
     fallback = {"claude": "anthropic", "codex": "openai" if step.get("auth_mode") == "api_key" else "chatgpt",
                 "pi": model.partition("/")[0] if "/" in model else ""}.get(which, "")
     provider = step.get("provider") or fallback
@@ -485,7 +477,6 @@ def step_costs(by: str, days: float | None = None, connect=foundation.reader, cf
         raise Refused(f"cannot group costs by {by}; pick one of {', '.join(COST_GROUPS)}")
     if since is None:
         days, since = cost_window(days)
-    local_providers = cfg.local_providers if cfg is not None else None
     groups: dict[str, dict] = {}
     paid_nusd = 0
     subscribed_nusd = 0
@@ -499,7 +490,7 @@ def step_costs(by: str, days: float | None = None, connect=foundation.reader, cf
                                        **dict.fromkeys(TOKEN_FIELDS, 0), "minutes": 0.0, "api_minutes": 0.0})
         billing = route["billing"]
         step_cost = 0 if billing in ("local", "replay") else _step_cost_nusd(s)
-        step_paid = _step_paid_nusd(s, local_providers)
+        step_paid = _step_paid_nusd(s)
         step_sub = step_cost if billing == "subscription" else 0
         row["runs"].add(s["run_id"])
         row["calls"] += 1
@@ -562,12 +553,11 @@ def ab_side(tickets: set, steps_by_run: dict[str, list[dict]], since: str, conne
     runs = [r for repo, issue in tickets for r in run_store.ticket_runs_since(repo, issue, since, connect)]
     merged = {(r["repo"], r["issue"]) for r in runs if r["status"] == "merged"}
     rows = [(r["id"], s) for r in runs for s in steps_by_run.get(r["id"], ())]
-    local_providers = cfg.local_providers if cfg is not None else None
     paid_nusd = 0
     sub_nusd = 0
     for _, s in rows:
-        billing = billing_of(s, local_providers)
-        paid_nusd += _step_paid_nusd(s, local_providers)
+        billing = billing_of(s)
+        paid_nusd += _step_paid_nusd(s)
         if billing == "subscription":
             sub_nusd += _step_cost_nusd(s)
 
@@ -608,9 +598,8 @@ def ab_report(name: str = "", days: float | None = None, connect=foundation.read
 def paid_since(since: str, connect=foundation.reader, cfg: config.Config | None = None) -> dict:
     groups: dict[str, dict[str, dict]] = {"model": {}, "runner": {}, "loop": {}, "day": {}}
     total_nusd = 0
-    local_providers = cfg.local_providers if cfg is not None else None
     for s in run_store.steps_since(since, connect, paid_only=True):
-        cost_n = _step_paid_nusd(s, local_providers)
+        cost_n = _step_paid_nusd(s)
         if not cost_n:
             continue
         total_nusd += cost_n
