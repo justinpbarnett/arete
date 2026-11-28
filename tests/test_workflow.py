@@ -2070,7 +2070,6 @@ class RestoredPRRevisionTests(unittest.TestCase):
         with (mock.patch.object(config, "load", return_value=cfg),
               mock.patch.object(pipeline, "wanted", return_value=pipeline.ORCHESTRATED),
               mock.patch.object(pipeline, "adw_command", side_effect=lambda *args: list(args)),
-              mock.patch.object(pipeline, "SKIPPED_FILE", state / "skipped.json"),
               mock.patch.object(tasks, "spawn_pending", side_effect=launch_pending),
               mock.patch.object(tasks, "spawn_queued", side_effect=launch_pending),
               mock.patch.object(poll, "spawn_run", side_effect=lambda repo_name, tid, *, run_id="": start(repo_name, tid)) as spawn,
@@ -6160,8 +6159,7 @@ class CatchUpRepairFixture(PublicationFixture):
         self.assertNotIn("merge_held", controller.run.facts)
         status, summary, url = controller.ending
         pipeline.record.settle(controller.run.id, status, summary=summary, pr_url=url)
-        with (mock.patch.object(outcomes, "PR_SEEN_FILE", paths.STATE_DIR / "pr_seen.json"),
-              mock.patch.object(outcomes, "record_feedback"),
+        with (mock.patch.object(outcomes, "record_feedback"),
               mock.patch.object(gh, "pr_view", return_value={"state": "MERGED", "mergedAt": util.iso()})):
             outcomes.sync_outcomes(config.Config())
         self.assertEqual(pipeline.run_store.run_get(controller.run.id)["status"], "merged")
@@ -12218,9 +12216,10 @@ class MinerLifecycleTests(unittest.TestCase):
         self.enterContext(mock.patch.object(miner.drafts, "miner_drafts", side_effect=lambda **kw: self.stored))
         self.enterContext(mock.patch.object(miner.drafts, "add_miner_draft", side_effect=self.store_applied))
 
-    def store_applied(self, run_id, proposal, *, state="valid", pr_url="", decline_reason=""):
+    def store_applied(self, run_id, proposal, *, state="valid", pr_url="", decline_reason="", c=None):
         if state == "valid" and pr_url:
             self.stored.append({**proposal, "pr_url": pr_url})
+        return len(self.stored)
 
     def forget_applied(self, url, state, *, reason=None):
         self.stored = [p for p in self.stored if p["pr_url"] != url]
@@ -12316,27 +12315,42 @@ class MinerLifecycleTests(unittest.TestCase):
         return res
 
     def run_miner(self, *, proposals=(), dry_run=False, apply=True, apply_repo=None, jev_ready=False):
+        from arete import outbox
+
         self.enterContext(mock.patch.multiple(
             miner, collect=mock.DEFAULT, collect_runs=mock.DEFAULT,
-            render_events=mock.DEFAULT, proposal_status=mock.DEFAULT, apply_repo=mock.DEFAULT,
+            render_events=mock.DEFAULT, proposal_status=mock.DEFAULT,
         ))
         miner.collect.return_value = [{"items": [], "cwd": "", "session": "fake"}] if proposals else []
         miner.collect_runs.return_value = [], 0
         miner.render_events.return_value = ""
         miner.proposal_status.return_value = "pending", ""
-        miner.apply_repo.return_value = self.url, list(proposals), self.head
-        miner.apply_repo.side_effect = apply_repo
         self.enterContext(mock.patch.object(miner.auditor, "latest_findings", return_value="(none)"))
-        self.enterContext(mock.patch.object(miner.insights_store, "feedback_between", return_value=[]))
         self.enterContext(mock.patch.object(miner.jev, "ready", return_value=jev_ready))
         self.enterContext(mock.patch.object(miner.runner, "run", return_value=SimpleNamespace(
             ok=True, cost_usd=0, structured={"proposals": list(proposals)}, error="", paid_usd=0,
         )))
         self.enterContext(mock.patch.object(miner.record, "settle"))
-        now = util.now()
-        from arete import outbox
-
-        res = miner._run(self.cfg, "min-test", now - timedelta(days=1), now, True, "", dry_run, apply)
+        if apply_repo is None:
+            fake_prep = miner.PreparedRepoPR(
+                repo=self.repo,
+                base=self.base_name,
+                branch=self.BRANCH,
+                head=self.head,
+                lease=self.base,
+                title="docs(harness)",
+                body="body",
+                labels=(miner.MINER_LABEL,),
+                landed=list(proposals),
+                existing_url=self.url,
+            )
+            with (
+                mock.patch.object(miner, "prepare_repo_change", return_value=fake_prep),
+                mock.patch.object(outbox, "deliver_now", return_value={"state": "sent", "sent_url": self.url}),
+            ):
+                res = miner._run(self.cfg, "min-test", dry_run=dry_run, apply=apply)
+        else:
+            res = miner._run(self.cfg, "min-test", dry_run=dry_run, apply=apply)
         outbox.send_due()
         return res
 
@@ -13830,3 +13844,745 @@ class MinerLifecycleTests(unittest.TestCase):
         self.assertEqual(self.ci_reads, [self.HEAD])
         self.eval.assert_called_once()
         self.proposals.assert_not_called()
+
+
+class MinerOffsetTests(unittest.TestCase):
+    """End-to-end acceptance tests for #309 and #896 (per-host cursors & miner offset cutover)."""
+
+    class_timeout = 30
+
+    def _run_child(self, body: str) -> dict:
+        prelude = r"""
+import http.client
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from arete import (
+    accounts,
+    api_check,
+    auditor,
+    cli,
+    config,
+    configrepo,
+    contract,
+    dashboard,
+    drafts,
+    gh,
+    intake_files,
+    miner,
+    outbox,
+    paths,
+    principals,
+    record,
+    replay,
+    tailnet,
+    util,
+)
+from arete.store import db
+from arete.store import inbox as inbox_store
+from arete.store import insights as insights_store
+from arete.store import intake as intake_store
+from arete.store import runs as run_store
+from arete.store import sources as source_store
+from arete.store import tasks as task_store
+from arete.store import tokens as token_store
+
+ROOT = Path(os.environ["ARETE_TEST_ROOT"])
+MARKER = "BEHAVIOR_RESULT="
+T0 = datetime(2026, 11, 10, 0, 0, 0, tzinfo=timezone.utc)
+
+def emit(data):
+    print(MARKER + json.dumps(data, sort_keys=True))
+
+def ts(hours=0.0):
+    return util.iso(T0 + timedelta(hours=hours))
+
+def write_transcript(projects_dir: Path, rel: str, lines: list[dict], *, append: bool = False) -> Path:
+    target = projects_dir / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = "a" if append else "w"
+    with target.open(mode, encoding="utf-8") as fh:
+        for obj in lines:
+            fh.write(json.dumps(obj) + "\n")
+    return target
+
+def user_msg(text: str, when: str, cwd: str, *, entrypoint: str = "cli") -> dict:
+    return {
+        "type": "user",
+        "timestamp": when,
+        "cwd": cwd,
+        "entrypoint": entrypoint,
+        "message": {"role": "user", "content": text},
+    }
+
+def assistant_msg(text: str, when: str, cwd: str, *, tools: list[str] = ()) -> dict:
+    blocks = []
+    if text:
+        blocks.append({"type": "text", "text": text})
+    for idx, name in enumerate(tools):
+        blocks.append({"type": "tool_use", "id": f"tu-{idx}", "name": name, "input": {"file_path": "app.py"}})
+    return {
+        "type": "assistant",
+        "timestamp": when,
+        "cwd": cwd,
+        "message": {"role": "assistant", "content": blocks},
+    }
+
+def setup_mine_home(*, migrate: bool = True):
+    paths.ensure_dirs()
+    sample_dir = ROOT / "sample"
+    replay.sample(sample_dir, adw=True)
+    repo_dir = sample_dir / "repo"
+    replay_dir = sample_dir / "replay"
+    replay_dir.mkdir(parents=True, exist_ok=True)
+    cfg_text = (
+        "[replay]\nall = true\n"
+        f"dir = {json.dumps(str(replay_dir))}\n\n"
+        "[jev]\nenabled = false\n\n"
+        '[[repo]]\nname = "sample"\n'
+        f"path = {json.dumps(str(repo_dir))}\n"
+        'github = "owner/sample"\ntracker = "local"\nmine = true\n'
+    )
+    paths.CONFIG_FILE.write_text(cfg_text, encoding="utf-8")
+    if migrate:
+        db.migrate()
+        owner = principals.seed_owner("owner@example.test")
+        configrepo.init()
+        token_store.init_owner()
+        return repo_dir, replay_dir, owner
+    return repo_dir, replay_dir, None
+
+@contextmanager
+def live_api_with_urlopen_fake():
+    logins = tailnet.Logins(mock.Mock())
+    logins.of = lambda _: "owner@example.test"
+    with mock.patch("socket.getfqdn", return_value="127.0.0.1"):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
+    srv.node = SimpleNamespace(names={"127.0.0.1"})
+    srv.logins = logins
+    srv.tls = object()
+    srv.pending_secrets = {}
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t.start()
+    port = srv.server_port
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes):
+            self.status = status
+            self._body = body
+        def read(self) -> bytes:
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=15, **kw):
+        from urllib.parse import urlsplit
+        parsed = urlsplit(req.full_url)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            headers = dict(req.header_items())
+            conn.request(req.get_method(), parsed.path + (f"?{parsed.query}" if parsed.query else ""), req.data, headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status >= 400:
+                raise urllib.error.HTTPError(req.full_url, resp.status, resp.reason, resp.headers, io.BytesIO(raw))
+            return _FakeResp(resp.status, raw)
+        finally:
+            conn.close()
+
+    try:
+        with mock.patch.object(util, "urlopen_http", side_effect=fake_urlopen):
+            yield f"http://serve.test:{port}", fake_urlopen
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2)
+
+def latest_miner_prompt() -> tuple[str, str]:
+    runs = run_store.runs(kind="miner", limit=1)
+    assert runs, "no miner run recorded"
+    rid = runs[0]["id"]
+    return rid, (paths.RUNS_DIR / rid / "prompt.md").read_text(encoding="utf-8")
+"""
+        with tempfile.TemporaryDirectory(prefix="arete-miner-off-") as tmp:
+            root = Path(tmp).resolve()
+            env = api_check.isolated_env(root)
+            env["ARETE_TEST_ROOT"] = str(root)
+            cmd = api_check.child_command(Path(__file__).resolve().parents[1], prelude + "\n" + body)
+            done = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=CHILD_HANG_TIMEOUT, check=False)
+            if done.returncode != 0:
+                self.fail(f"MinerOffsetTests child failed ({done.returncode}):\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}")
+            for line in reversed(done.stdout.splitlines()):
+                if line.startswith("BEHAVIOR_RESULT="):
+                    return json.loads(line.removeprefix("BEHAVIOR_RESULT="))
+            self.fail(f"missing BEHAVIOR_RESULT line:\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}")
+
+    def test_multi_host_shipping_version_conflict_and_inode_rotation(self):
+        res = self._run_child(r"""
+repo_dir, replay_dir, owner = setup_mine_home()
+with db.tx() as c:
+    c.execute("UPDATE schema_meta SET value = ? WHERE key = 'miner_cutover'", (ts(0),))
+
+token_row, b_token = token_store.issue(owner, "host-b-device", ["hooks:ingest"])
+expected_actor = f"client:{token_row['id']}"
+
+home_a_proj = paths.HOME / ".claude" / "projects"
+home_b = ROOT / "host_b_home"
+state_b = ROOT / "host_b_state"
+home_b_proj = home_b / ".claude" / "projects"
+state_b.mkdir(parents=True)
+
+write_transcript(home_a_proj, "proj-a/sess-a.jsonl", [
+    user_msg("Build the feature", ts(0.5), str(repo_dir)),
+    assistant_msg("I edited foo.py", ts(0.8), str(repo_dir), tools=["Edit"]),
+    user_msg("No, never use bare except on host A", ts(1.0), str(repo_dir)),
+])
+b_file = write_transcript(home_b_proj, "proj-b/sess-b.jsonl", [
+    user_msg("Refactor module", ts(0.5), str(repo_dir)),
+    assistant_msg("I edited bar.py", ts(0.8), str(repo_dir), tools=["Edit"]),
+    user_msg("Stop, always pin timeouts on host B", ts(1.0), str(repo_dir)),
+])
+
+mine_reply = SimpleNamespace(ok=True, cost_usd=0.0, paid_usd=0.0, structured={"proposals": []}, error="")
+with (
+    mock.patch.object(auditor, "latest_findings", return_value="(none)"),
+    mock.patch.object(miner, "sync_feedback"),
+    mock.patch.object(miner, "settle_open_prs"),
+    mock.patch.object(miner.runner, "run", return_value=mine_reply),
+):
+    # B's transport fails before +30h
+    with mock.patch.object(util, "urlopen_http", side_effect=OSError("network down")):
+        try:
+            intake_files.ship(projects_dir=home_b_proj, state_dir=state_b, server_url="http://serve.test:9", token=b_token)
+            raise AssertionError("expected network error")
+        except OSError:
+            pass
+
+    # Mine at +24h: prompt holds A's correction only
+    with mock.patch.object(util, "now", return_value=T0 + timedelta(hours=24)):
+        assert miner.run(apply=False) == 0
+    _, prompt_24 = latest_miner_prompt()
+    assert "never use bare except on host A" in prompt_24, prompt_24
+    assert "always pin timeouts on host B" not in prompt_24, prompt_24
+
+    # At +30h, B ships via urlopen fake -> API handler with host token
+    with live_api_with_urlopen_fake() as (base_url, _):
+        with mock.patch.object(util, "now", return_value=T0 + timedelta(hours=30)):
+            ship_res = intake_files.ship(
+                projects_dir=home_b_proj, state_dir=state_b, server_url=base_url, token=b_token
+            )
+            assert ship_res["files"] == 1 and ship_res["inserted"] >= 1, ship_res
+
+        host_b_id = intake_files.host_id(state_b)
+        cursor_key = f"claude_transcripts/{host_b_id}/proj-b/sess-b.jsonl"
+        with db.reader() as c:
+            cur_row = c.execute("SELECT * FROM cursors WHERE source = ?", (cursor_key,)).fetchone()
+            assert cur_row is not None, "relative cursor key missing"
+            assert not cursor_key.startswith("/") and str(home_b_proj) not in cursor_key
+            poll_row = c.execute("SELECT * FROM source_polls WHERE source = 'claude_transcripts' ORDER BY id DESC LIMIT 1").fetchone()
+            assert poll_row is not None and poll_row["actor"] == expected_actor, dict(poll_row)
+            count_before = c.execute("SELECT count(*) FROM intake_items WHERE source = 'claude_transcripts'").fetchone()[0]
+
+        # Mine at +48h: prompt holds B's correction once and A's NOT again
+        with mock.patch.object(util, "now", return_value=T0 + timedelta(hours=48)):
+            assert miner.run(apply=False) == 0
+        _, prompt_48 = latest_miner_prompt()
+        assert prompt_48.count("always pin timeouts on host B") == 1, prompt_48
+        assert "never use bare except on host A" not in prompt_48, prompt_48
+
+        # Stale base_version -> 409 version_conflict and inserts nothing
+        st_payload = {
+            "host": host_b_id,
+            "file": "proj-b/sess-b.jsonl",
+            "cursor": json.loads(cur_row["value"]),
+            "base_version": 0,
+            "items": [{"line": "99", "occurred": ts(31), "rev": "abc", "raw": {"session": "sess-b", "cwd": str(repo_dir), "line": "99", "text": "HUMAN: stale", "strike": False, "reply": True}}],
+        }
+        try:
+            intake_files._http_post_transcript(base_url, b_token, st_payload, "stale-key-1")
+            raise AssertionError("expected 409 version_conflict")
+        except contract.Problem as err:
+            assert err.code == "version_conflict", err
+            cur_info = err.details.get("current") or {}
+            assert "cursor" in cur_info, err.details
+            assert cur_info["version"] == int(cur_row["version"])
+            assert cur_info["miner_cutover"] == ts(0)
+        with db.reader() as c:
+            assert c.execute("SELECT count(*) FROM intake_items WHERE source = 'claude_transcripts'").fetchone()[0] == count_before
+
+        # Same lines with current version inserts nothing
+        cur_val = json.loads(cur_row["value"])
+        same_batches = intake_files.read_transcripts(host_b_id, {}, ts(0), projects_dir=home_b_proj, state_dir=state_b)
+        same_items = same_batches[0].items
+        rep_res = intake_files._http_post_transcript(base_url, b_token, {
+            "host": host_b_id, "file": "proj-b/sess-b.jsonl", "cursor": cur_val,
+            "base_version": int(cur_row["version"]), "items": same_items,
+        }, "repeat-key-1")
+        assert rep_res["inserted"] == 0, rep_res
+        with db.reader() as c:
+            assert c.execute("SELECT count(*) FROM intake_items WHERE source = 'claude_transcripts'").fetchone()[0] == count_before
+
+        # Truncate and rewrite under a new inode -> posts only unseen lines
+        old_lines = [json.loads(ln) for ln in b_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        b_file.unlink()
+        new_lines = old_lines + [
+            assistant_msg("I tried again", ts(32.0), str(repo_dir), tools=["Edit"]),
+            user_msg("Keep retries bounded under new inode", ts(33.0), str(repo_dir)),
+        ]
+        write_transcript(home_b_proj, "proj-b/sess-b.jsonl", new_lines)
+        rot_res = intake_files.ship(projects_dir=home_b_proj, state_dir=state_b, server_url=base_url, token=b_token)
+        assert rot_res["inserted"] == 1, rot_res
+
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_session_digest_rules_and_hook_events(self):
+        res = self._run_child(r"""
+repo_dir, replay_dir, owner = setup_mine_home()
+with db.tx() as c:
+    c.execute("UPDATE schema_meta SET value = ? WHERE key = 'miner_cutover'", (ts(0),))
+
+proj = paths.HOME / ".claude" / "projects"
+sess_file = write_transcript(proj, "p/live.jsonl", [
+    user_msg("Implement parser", ts(1.0), str(repo_dir)),
+    assistant_msg("Wrote first pass", ts(1.5), str(repo_dir), tools=["Edit"]),
+    user_msg("No, validate UTF-8 first", ts(2.0), str(repo_dir)),
+])
+# Headless session and worktree session must post nothing
+write_transcript(proj, "p/headless.jsonl", [
+    user_msg("Headless task", ts(1.0), str(repo_dir), entrypoint=intake_files.HEADLESS_ENTRYPOINT),
+    user_msg("Headless correction should be ignored", ts(2.0), str(repo_dir), entrypoint=intake_files.HEADLESS_ENTRYPOINT),
+])
+wt_cwd = str(paths.WORKTREES_DIR / "sample-1")
+write_transcript(proj, "p/worktree.jsonl", [
+    user_msg("Worktree task", ts(1.0), wt_cwd),
+    user_msg("Worktree correction should be ignored", ts(2.0), wt_cwd),
+])
+
+mine_reply = SimpleNamespace(ok=True, cost_usd=0.0, paid_usd=0.0, structured={"proposals": []}, error="")
+with (
+    mock.patch.object(auditor, "latest_findings", return_value="(none)"),
+    mock.patch.object(miner, "sync_feedback"),
+    mock.patch.object(miner, "settle_open_prs"),
+    mock.patch.object(miner.runner, "run", return_value=mine_reply),
+):
+    with mock.patch.object(util, "now", return_value=T0 + timedelta(hours=10)):
+        assert miner.run(apply=False) == 0
+    _, prompt1 = latest_miner_prompt()
+    assert "validate UTF-8 first" in prompt1
+    assert "Headless correction" not in prompt1
+    assert "Worktree correction" not in prompt1
+
+    # Append a 2nd correction past the cursor + hook events (skill, subagent, and agent=True)
+    write_transcript(proj, "p/live.jsonl", [
+        assistant_msg("Checked parser output carefully", ts(11.0), str(repo_dir), tools=["Read", "Bash"]),
+        user_msg("Also reject empty input streams", ts(12.0), str(repo_dir)),
+    ], append=True)
+    paths.EVENTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with paths.EVENTS_FILE.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": ts(11.5), "kind": "skill", "cls": "invoked", "tool": "Skill", "detail": "diagnosing-bugs", "cwd": str(repo_dir)}) + "\n")
+        fh.write(json.dumps({"ts": ts(11.6), "kind": "agent", "cls": "spawned", "tool": "Agent", "detail": "explore-subagent: search", "cwd": str(repo_dir)}) + "\n")
+        fh.write(json.dumps({"ts": ts(11.7), "kind": "skill", "cls": "invoked", "tool": "Skill", "detail": "agent-only-skill", "agent": True, "cwd": str(repo_dir)}) + "\n")
+
+    with mock.patch.object(util, "now", return_value=T0 + timedelta(hours=20)):
+        assert miner.run(apply=False) == 0
+    _, prompt2 = latest_miner_prompt()
+    assert "HUMAN: Also reject empty input streams" in prompt2, prompt2
+    assert "HUMAN (task): Also reject empty input streams" not in prompt2, prompt2
+    assert "agent before: Checked parser output carefully" in prompt2, prompt2
+    assert "agent tools: Read(app.py), Bash(app.py)" in prompt2, prompt2
+    assert "Skills used" in prompt2 and "diagnosing-bugs" in prompt2, prompt2
+    assert "Subagents used" in prompt2 and "explore-subagent" in prompt2, prompt2
+    assert "agent-only-skill" not in prompt2, prompt2
+
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_failure_recovery_closed_at_stability_atomic_commit_and_dedupe(self):
+        res = self._run_child(r"""
+repo_dir, replay_dir, owner = setup_mine_home()
+with db.tx() as c:
+    c.execute("UPDATE schema_meta SET value = ? WHERE key = 'miner_cutover'", (ts(0),))
+
+proj = paths.HOME / ".claude" / "projects"
+write_transcript(proj, "p/s1.jsonl", [
+    user_msg("Initial task", ts(1.0), str(repo_dir)),
+    assistant_msg("Step 1", ts(2.0), str(repo_dir), tools=["Edit"]),
+    user_msg("Corr +3h alpha", ts(3.0), str(repo_dir)),
+    assistant_msg("Step 2", ts(9.0), str(repo_dir), tools=["Edit"]),
+    user_msg("Corr +10h beta", ts(10.0), str(repo_dir)),
+    assistant_msg("Step 3", ts(19.0), str(repo_dir), tools=["Edit"]),
+    user_msg("Corr +20h gamma", ts(20.0), str(repo_dir)),
+])
+
+# Seed a recorded pipeline run that ended at +22h (failed so it has signal)
+t_id = task_store.task_add("sample", "Recorded failure fixture", title="Recorded failure")
+t_num = int(t_id.removeprefix("T-"))
+with mock.patch.object(util, "now", return_value=T0 + timedelta(hours=21)):
+    rid_rec = record.start("pipeline", repo="sample", issue=t_id, issue_key=t_id, task_id=t_num)
+with mock.patch.object(util, "now", return_value=T0 + timedelta(hours=22)):
+    record.settle(rid_rec, "failed", summary="step build failed at +22h")
+
+fail_reply = SimpleNamespace(ok=False, cost_usd=0.0, paid_usd=0.0, structured=None, error="model timeout")
+good_empty = SimpleNamespace(ok=True, cost_usd=0.0, paid_usd=0.0, structured={"proposals": []}, error="")
+
+with (
+    mock.patch.object(auditor, "latest_findings", return_value="(none)"),
+    mock.patch.object(miner, "sync_feedback"),
+    mock.patch.object(miner, "settle_open_prs"),
+):
+    # Mine at +24h fails -> through_item stays unset (None)
+    with mock.patch.object(miner.runner, "run", return_value=fail_reply), mock.patch.object(util, "now", return_value=T0 + timedelta(hours=24)):
+        assert miner.run(apply=False) == 1
+    assert intake_store.consumer_offset() is None
+
+    # Corrections at +26h and +30h, then good mine at +48h
+    write_transcript(proj, "p/s1.jsonl", [
+        assistant_msg("Step 4", ts(25.0), str(repo_dir), tools=["Edit"]),
+        user_msg("Corr +26h delta", ts(26.0), str(repo_dir)),
+        assistant_msg("Step 5", ts(29.0), str(repo_dir), tools=["Edit"]),
+        user_msg("Corr +30h epsilon", ts(30.0), str(repo_dir)),
+    ], append=True)
+    with mock.patch.object(miner.runner, "run", return_value=good_empty), mock.patch.object(util, "now", return_value=T0 + timedelta(hours=48)):
+        assert miner.run(apply=False) == 0
+    _, prompt_48 = latest_miner_prompt()
+    for marker in ("Corr +3h alpha", "Corr +10h beta", "Corr +20h gamma", "Corr +26h delta", "Corr +30h epsilon"):
+        assert prompt_48.count(marker) == 1, (marker, prompt_48)
+    assert rid_rec in prompt_48, prompt_48
+
+    # Rewrite rid_rec finished to +50h (simulating sync_outcomes closedAt) -> +72h prompt must NOT hold it!
+    with db.tx() as c:
+        c.execute("UPDATE runs SET finished = ? WHERE id = ?", (ts(50.0), rid_rec))
+    write_transcript(proj, "p/s1.jsonl", [
+        assistant_msg("Step 6", ts(60.0), str(repo_dir), tools=["Edit"]),
+        user_msg("Corr +61h zeta", ts(61.0), str(repo_dir)),
+    ], append=True)
+    with mock.patch.object(miner.runner, "run", return_value=good_empty), mock.patch.object(util, "now", return_value=T0 + timedelta(hours=72)):
+        assert miner.run(apply=False) == 0
+    _, prompt_72 = latest_miner_prompt()
+    assert "Corr +61h zeta" in prompt_72
+    assert rid_rec not in prompt_72, prompt_72
+
+    # Atomic commit rollback when record.settle raises inside commit tx
+    prop = {
+        "layer": "repo", "repo": "sample", "file": "CLAUDE.md",
+        "change": "Always validate inputs before writing files.",
+        "why": "Repeated human correction.", "evidence": [], "confidence": 0.95,
+    }
+    good_prop = SimpleNamespace(ok=True, cost_usd=0.0, paid_usd=0.0, structured={"proposals": [prop]}, error="")
+    write_transcript(proj, "p/s1.jsonl", [
+        assistant_msg("Step 7", ts(75.0), str(repo_dir), tools=["Edit"]),
+        user_msg("Corr +76h eta", ts(76.0), str(repo_dir)),
+    ], append=True)
+    off_before = intake_store.consumer_offset()
+    fake_prep = miner.PreparedRepoPR(
+        repo=config.load().repo("sample"),
+        base="main", branch="arete/miner-test", head="a" * 40, lease="b" * 40,
+        title="docs(harness): 1 fix", body="Body", labels=(miner.MINER_LABEL,),
+        landed=[prop], existing_url="",
+    )
+
+    real_settle = record.settle
+    def boom_on_pr_settle(run_id, status, **kw):
+        if status in ("pr", "noop"):
+            raise RuntimeError("simulated settle crash")
+        return real_settle(run_id, status, **kw)
+
+    with (
+        mock.patch.object(miner.runner, "run", return_value=good_prop),
+        mock.patch.object(miner, "prepare_repo_change", return_value=fake_prep),
+        mock.patch.object(miner.record, "settle", side_effect=boom_on_pr_settle),
+        mock.patch.object(util, "now", return_value=T0 + timedelta(hours=80)),
+    ):
+        assert miner.run(apply=True) == 1
+
+    with db.reader() as c:
+        assert c.execute("SELECT count(*) FROM config_drafts WHERE kind = 'miner'").fetchone()[0] == 0
+        assert c.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
+    assert intake_store.consumer_offset() == off_before
+    failed_run = run_store.runs(kind="miner", limit=1)[0]
+    assert failed_run["status"] == "failed", failed_run
+
+    # Rerun with same replay answer writes each draft once, 1 outbox pr item per repo, moves both offsets
+    with (
+        mock.patch.object(miner.runner, "run", return_value=good_prop),
+        mock.patch.object(miner, "prepare_repo_change", return_value=fake_prep),
+        mock.patch.object(outbox, "deliver_now", return_value={"state": "approved"}),
+        mock.patch.object(util, "now", return_value=T0 + timedelta(hours=81)),
+    ):
+        assert miner.run(apply=True) == 0
+
+    with db.reader() as c:
+        mdrafts = [dict(r) for r in c.execute("SELECT * FROM config_drafts WHERE kind = 'miner'")]
+        pr_outbox = [dict(r) for r in c.execute("SELECT * FROM outbox WHERE kind = 'pr'")]
+    assert len(mdrafts) == 1, mdrafts
+    assert len(pr_outbox) == 1, pr_outbox
+    off_after = intake_store.consumer_offset()
+    assert off_after["through_item"] > off_before["through_item"]
+    assert off_after["through_event"] > off_before["through_event"]
+
+    # Owner declines the draft; 3rd mine repeating exact proposal writes NO new draft & summary counts 1 repeat
+    assert drafts.move(mdrafts[0]["id"], "valid", "declined", reason="owner declined")
+    write_transcript(proj, "p/s1.jsonl", [
+        assistant_msg("Step 8", ts(85.0), str(repo_dir), tools=["Edit"]),
+        user_msg("Corr +86h theta", ts(86.0), str(repo_dir)),
+    ], append=True)
+    with (
+        mock.patch.object(miner.runner, "run", return_value=good_prop),
+        mock.patch.object(miner, "prepare_repo_change", side_effect=AssertionError("repeat should not apply")),
+        mock.patch.object(util, "now", return_value=T0 + timedelta(hours=90)),
+    ):
+        assert miner.run(apply=True) == 0
+    with db.reader() as c:
+        assert c.execute("SELECT count(*) FROM config_drafts WHERE kind = 'miner'").fetchone()[0] == 1
+    third_run = run_store.runs(kind="miner", limit=1)[0]
+    assert "1 repeat" in (third_run["summary"] or ""), third_run
+
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
+
+    def test_open_tx_concurrency_hours_window_7d_cap_and_cutover_migration(self):
+        res = self._run_child(r"""
+repo_dir, replay_dir, owner = setup_mine_home()
+with db.tx() as c:
+    c.execute("UPDATE schema_meta SET value = ? WHERE key = 'miner_cutover'", (ts(0),))
+
+proj = paths.HOME / ".claude" / "projects"
+write_transcript(proj, "p/w.jsonl", [
+    user_msg("Task start", ts(1.0), str(repo_dir)),
+    assistant_msg("Work 1", ts(2.0), str(repo_dir), tools=["Edit"]),
+    user_msg("Window +3h item", ts(3.0), str(repo_dir)),
+    assistant_msg("Work 2", ts(9.0), str(repo_dir), tools=["Edit"]),
+    user_msg("Window +10h item", ts(10.0), str(repo_dir)),
+    assistant_msg("Work 3", ts(19.0), str(repo_dir), tools=["Edit"]),
+    user_msg("Window +20h item", ts(20.0), str(repo_dir)),
+])
+
+prop_h = {
+    "layer": "repo", "repo": "sample", "file": "CLAUDE.md",
+    "change": "Document --hours draft rule.", "why": "Correction at +20h.",
+    "evidence": [], "confidence": 0.95,
+}
+good_empty = SimpleNamespace(ok=True, cost_usd=0.0, paid_usd=0.0, structured={"proposals": []}, error="")
+good_h = SimpleNamespace(ok=True, cost_usd=0.0, paid_usd=0.0, structured={"proposals": [prop_h]}, error="")
+
+with (
+    mock.patch.object(auditor, "latest_findings", return_value="(none)"),
+    mock.patch.object(miner, "sync_feedback"),
+    mock.patch.object(miner, "settle_open_prs"),
+):
+    # 1. --hours 2 at +21h: only +20h by occurred, writes draft, leaves offsets unchanged
+    with mock.patch.object(miner.runner, "run", return_value=good_h), mock.patch.object(util, "now", return_value=T0 + timedelta(hours=21)):
+        assert miner.run(hours=2, apply=False) == 0
+    _, prompt_h2 = latest_miner_prompt()
+    assert "Window +20h item" in prompt_h2
+    assert "Window +10h item" not in prompt_h2
+    assert "Window +3h item" not in prompt_h2
+    assert intake_store.consumer_offset() is None
+    with db.reader() as c:
+        assert c.execute("SELECT count(*) FROM config_drafts WHERE kind = 'miner'").fetchone()[0] == 1
+
+    # Nightly mine at +24h still holds +3h, +10h, +20h and establishes offsets
+    with mock.patch.object(miner.runner, "run", return_value=good_empty), mock.patch.object(util, "now", return_value=T0 + timedelta(hours=24)):
+        assert miner.run(apply=False) == 0
+    _, prompt_24 = latest_miner_prompt()
+    for m in ("Window +3h item", "Window +10h item", "Window +20h item"):
+        assert m in prompt_24, (m, prompt_24)
+    assert intake_store.consumer_offset() is not None
+
+    # 2. Open tx concurrency: thread holds pr_comment insert open while mine reads range, then commits
+    inserted_ready = threading.Event()
+    allow_commit = threading.Event()
+    held_item_id = []
+
+    def writer_thread():
+        row = {
+            "pr_url": "https://github.com/owner/sample/pull/77",
+            "kind": "comment", "gh_id": 7701, "repo": "sample", "issue": "77",
+            "body": "Concurrent PR comment from open tx", "created": ts(25.0),
+            "pr_state": "OPEN", "status": "new",
+        }
+        raw_bytes = json.dumps(row, sort_keys=True).encode("utf-8")
+        raw_text, raw_blob, raw_sha = intake_store.prepare_raw(raw_bytes)
+        with db.tx() as c:
+            item_num, _ = intake_store.insert_item(
+                c,
+                source="pr-comments-sample",
+                external_key="comment:7701",
+                external_rev=raw_sha,
+                kind="pr_comment",
+                title=row["body"],
+                author="owner",
+                origin_url=row["pr_url"],
+                trust="owner",
+                quarantined=0,
+                raw=raw_text,
+                raw_blob=raw_blob,
+                raw_sha256=raw_sha,
+                status="new",
+                shape="pr_comment",
+                received=ts(30.0),
+                occurred=ts(25.0),
+            )
+            insights_store.add_feedback([row])
+            held_item_id.append(item_num)
+            inserted_ready.set()
+            allow_commit.wait(timeout=10)
+
+    wt = threading.Thread(target=writer_thread)
+    wt.start()
+    assert inserted_ready.wait(timeout=5)
+
+    # Call _run directly while writer_thread holds BEGIN IMMEDIATE lock: reader snapshot does NOT block!
+    rid_conc = "min-conc-1"
+    # Release writer_thread right when runner.run (or settle) is reached; here no new inputs so release before commit
+    orig_advance = intake_store.advance_consumer_offset
+    def release_then_advance(*a, **kw):
+        return orig_advance(*a, **kw)
+
+    # Start a helper that releases writer_thread after 0.15s so commit tx can proceed cleanly
+    threading.Timer(0.15, allow_commit.set).start()
+    with (
+        mock.patch.object(miner.runner, "run", return_value=good_empty),
+        mock.patch.object(miner.record, "settle"),
+        mock.patch.object(util, "now", return_value=T0 + timedelta(hours=30)),
+    ):
+        assert miner._run(config.load(), rid_conc, dry_run=False, apply=False) == 0
+    wt.join(timeout=5)
+    prompt_conc = (paths.RUNS_DIR / rid_conc / "prompt.md").read_text(encoding="utf-8")
+    assert "Concurrent PR comment from open tx" not in prompt_conc
+
+    # Next mine sees the committed PR comment and advances through_item to its id!
+    with mock.patch.object(miner.runner, "run", return_value=good_empty), mock.patch.object(util, "now", return_value=T0 + timedelta(hours=31)):
+        assert miner.run(apply=False) == 0
+    _, prompt_next = latest_miner_prompt()
+    assert "Concurrent PR comment from open tx" in prompt_next, prompt_next
+    assert intake_store.consumer_offset()["through_item"] == held_item_id[0]
+
+    # 3. Mine 10 days later skips items received > 7 days prior, names range in summary and one inbox item
+    stale_ids = []
+    with db.tx() as c:
+        for idx, body_txt in enumerate(("Stale item one", "Stale item two"), start=1):
+            raw_obj = {"session": "stale", "cwd": str(repo_dir), "line": str(idx), "text": f"HUMAN: {body_txt}", "strike": False, "reply": True}
+            raw_bytes = json.dumps(raw_obj).encode("utf-8")
+            rt, rb, rs = intake_store.prepare_raw(raw_bytes)
+            num, _ = intake_store.insert_item(
+                c, source="claude_transcripts", external_key=f"stale:s:{idx}", external_rev=rs,
+                kind="transcript", title=body_txt, author="", origin_url="p/stale.jsonl",
+                trust="untrusted", quarantined=1, raw=rt, raw_blob=rb, raw_sha256=rs,
+                status="new", shape="transcript", received=ts(40.0), occurred=ts(40.0),
+            )
+            stale_ids.append(num)
+    with mock.patch.object(miner.runner, "run", return_value=good_empty), mock.patch.object(util, "now", return_value=T0 + timedelta(days=10, hours=31)):
+        assert miner.run(apply=False) == 0
+    rid_10d, prompt_10d = latest_miner_prompt()
+    assert "Stale item one" not in prompt_10d and "Stale item two" not in prompt_10d
+    expected_range = f"IN-{stale_ids[0]} to IN-{stale_ids[-1]}"
+    run_10d = run_store.run_get(rid_10d)
+    assert expected_range in (run_10d["summary"] or ""), run_10d
+    skip_inbox = inbox_store.get_open_by_subject(f"miner:skipped:{rid_10d}")
+    assert skip_inbox is not None and expected_range in skip_inbox["title"], skip_inbox
+
+# 4. Cutover migration: runs.mined_until = T -> miner_cutover = T, B drops T-30d, first mine has T+1h & T+3h not T-2h
+cut_root = ROOT / "cutover_home"
+cut_state = cut_root / "state"
+cut_cfg = cut_root / "config"
+cut_home = cut_root / "home_a"
+cut_home_b = cut_root / "home_b"
+cut_state_b = cut_root / "state_b"
+for d in (cut_state, cut_cfg, cut_home, cut_home_b, cut_state_b):
+    d.mkdir(parents=True)
+(cut_cfg / "config.toml").write_text(
+    '[replay]\nall = true\n[jev]\nenabled = false\n[[repo]]\nname = "sample"\n'
+    f'path = {json.dumps(str(repo_dir))}\ngithub = "owner/sample"\ntracker = "local"\nmine = true\n',
+    encoding="utf-8",
+)
+cut_T = ts(100.0)
+with mock.patch.multiple(
+    paths,
+    HOME=cut_home,
+    STATE_DIR=cut_state,
+    DB_FILE=cut_state / "arete.db",
+    CONFIG_DIR=cut_cfg,
+    CONFIG_FILE=cut_cfg / "config.toml",
+    LOCKS_DIR=cut_state / "locks",
+    RUNS_DIR=cut_state / "runs",
+    LOG_DIR=cut_root / "logs",
+    EVENTS_FILE=cut_state / "events.jsonl",
+):
+    db.migrate(through=db.INTAKE_FILES_MINER_SCHEMA - 1)
+    with db.tx() as c:
+        c.execute(
+            "INSERT INTO runs (id, kind, status, started, finished, mined_until, version) "
+            "VALUES ('min-prev', 'miner', 'noop', ?, ?, ?, 1)",
+            (ts(99.0), ts(99.5), cut_T),
+        )
+    db.migrate()
+    assert intake_store.miner_cutover() == cut_T
+    cut_owner = principals.seed_owner("owner@example.test")
+    token_store.init_owner()
+    _, cut_b_token = token_store.issue(cut_owner, "cut-host-b", ["hooks:ingest"])
+
+    write_transcript(cut_home / ".claude" / "projects", "p/a.jsonl", [
+        user_msg("Task A", ts(97.0), str(repo_dir)),
+        assistant_msg("Before T", ts(97.5), str(repo_dir), tools=["Edit"]),
+        user_msg("Correction T-2h must be excluded", ts(98.0), str(repo_dir)),
+        assistant_msg("After T", ts(100.5), str(repo_dir), tools=["Edit"]),
+        user_msg("Correction T+1h on A must be included", ts(101.0), str(repo_dir)),
+    ])
+    write_transcript(cut_home_b / ".claude" / "projects", "p/b.jsonl", [
+        user_msg("Old task B", ts(100.0 - 24 * 30), str(repo_dir)),
+        assistant_msg("Old work", ts(100.0 - 24 * 30 + 0.5), str(repo_dir), tools=["Edit"]),
+        user_msg("Correction T-30d must be excluded", ts(100.0 - 24 * 30 + 1.0), str(repo_dir)),
+        assistant_msg("New work B", ts(102.5), str(repo_dir), tools=["Edit"]),
+        user_msg("Correction T+3h on B must be included", ts(103.0), str(repo_dir)),
+    ])
+
+    with (
+        live_api_with_urlopen_fake() as (cut_url, _),
+        mock.patch.object(auditor, "latest_findings", return_value="(none)"),
+        mock.patch.object(miner, "sync_feedback"),
+        mock.patch.object(miner, "settle_open_prs"),
+        mock.patch.object(miner.runner, "run", return_value=good_empty),
+    ):
+        with mock.patch.object(util, "now", return_value=T0 + timedelta(hours=105)):
+            ship_b = intake_files.ship(
+                projects_dir=cut_home_b / ".claude" / "projects",
+                state_dir=cut_state_b,
+                server_url=cut_url,
+                token=cut_b_token,
+            )
+            assert ship_b["inserted"] == 1, ship_b
+            assert miner.run(apply=False) == 0
+
+    _, cut_prompt = latest_miner_prompt()
+    assert "Correction T+1h on A must be included" in cut_prompt, cut_prompt
+    assert "Correction T+3h on B must be included" in cut_prompt, cut_prompt
+    assert "Correction T-2h must be excluded" not in cut_prompt, cut_prompt
+    assert "Correction T-30d must be excluded" not in cut_prompt, cut_prompt
+    with db.reader() as c:
+        bad_occ = c.execute("SELECT * FROM intake_items WHERE occurred IS NOT NULL AND occurred < ?", (cut_T,)).fetchall()
+        assert bad_occ == [], [dict(r) for r in bad_occ]
+
+emit({"ok": True})
+""")
+        self.assertTrue(res["ok"])
+

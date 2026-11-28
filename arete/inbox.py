@@ -328,7 +328,11 @@ def _skipped_items(c) -> list[dict]:
     cfg, problem = config.load_or_problem()
     unblock_repos = set() if problem else set(cfg.unblock_repos)
     items = []
-    for name, v in sorted(pipeline.skipped_tickets().items()):
+    try:
+        blocked = pipeline.skipped_tickets(connect=lambda: nullcontext(c))
+    except TypeError:
+        blocked = pipeline.skipped_tickets()
+    for name, v in sorted(blocked.items()):
         if not isinstance(v, dict):
             continue
         if v.get("blocker_kind") == tracker.DEPENDENCY_WAIT:

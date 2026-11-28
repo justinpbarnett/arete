@@ -1924,10 +1924,30 @@ def settle(run_id: str, fields: dict, end_line: str = "", base_version=None) -> 
 
 
 def finished_runs_since(since: str, until: str = "9999") -> list[dict]:
-    with db() as c:
+    with reader() as c:
         return [run_row(r) for r in c.execute("SELECT * FROM runs WHERE status NOT IN ('running', 'queued') "
                                               "AND COALESCE(finished, started) >= ? AND COALESCE(finished, started) < ? "
                                               "ORDER BY started", (since, until))]
+
+
+def ended_runs_in_event_range(lo_event: int, hi_event: int, *, connect=reader) -> list[dict]:
+    if hi_event <= lo_event:
+        return []
+    with connect() as c:
+        rows = c.execute(
+            "SELECT r.* FROM runs r "
+            "JOIN ("
+            "  SELECT subject, MIN(seq) AS first_seq "
+            "  FROM events_log "
+            "  WHERE kind = 'run.ended' "
+            "  GROUP BY subject"
+            ") e ON e.subject = r.id "
+            "WHERE e.first_seq > ? AND e.first_seq <= ? "
+            "  AND r.status NOT IN ('running', 'queued') "
+            "ORDER BY r.started",
+            (int(lo_event), int(hi_event)),
+        ).fetchall()
+        return [run_row(r) for r in rows]
 
 
 def purge_queue(connect=reader) -> list[dict]:

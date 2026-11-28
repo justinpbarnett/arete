@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import (
     config,
+    events,
     gh,
     jev,
     jev_verdicts,
@@ -19,21 +20,24 @@ from . import (
     pipeline,
     pr_recovery,
     record,
+    sources,
     tracker,
     util,
     workspace,
 )
 from .store import asks as ask_store
+from .store import db as foundation
 from .store import insights as insights_store
+from .store import intake as intake_store
 from .store import runs as run_store
+from .store import sources as source_store
 from .store import specs as spec_store
 from .store import tasks as task_store
 from .util import git
 
 FEEDBACK_ASKS = "Does this comment ask for a change to the pull request, or ask a question the author should answer?"
 HUNK_LINES = 6
-PR_SEEN_FILE = paths.STATE_DIR / "pr_seen.json"
-PR_SEEN_SETTLE = timedelta(minutes=1)
+PR_COMMENT_OVERLAP = timedelta(minutes=2)
 REJECTED_PR_LISTEN = timedelta(days=7)
 PR_SETTLE_EXPECT = ("pr", "failed", "stopped", "interrupted", "needs-info", "rejected")
 
@@ -132,16 +136,72 @@ def _pr_ref_facts(pr: dict) -> dict[str, object]:
     return facts
 
 
-def record_feedback(cfg: config.Config, r: dict, urls: list[str], prs: list[dict], seen: dict, fresh: dict, *,
-                    task: int | None = None, tasks: list[int | None] | None = None) -> None:
+def _parse_ts(value: str):
+    if not value:
+        return None
+    try:
+        dt = util.parse_iso(value)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def _known_pr_urls(sid: str, urls: list[str]) -> set[str]:
+    if not urls:
+        return set()
+    known: set[str] = set()
+    placeholders = ",".join("?" * len(urls))
+    with foundation.reader() as c:
+        if intake_store.available(c):
+            for r in c.execute(
+                f"SELECT DISTINCT origin_url FROM intake_items WHERE source = ? AND origin_url IN ({placeholders})",  # noqa: S608
+                (sid, *urls),
+            ):
+                known.add(str(r["origin_url"]))
+        for r in c.execute(
+            f"SELECT DISTINCT pr_url FROM feedback WHERE pr_url IN ({placeholders})",  # noqa: S608
+            urls,
+        ):
+            known.add(str(r["pr_url"]))
+    return known
+
+
+def _should_read_pr(url: str, updated: str, cursor_dt, known_urls: set[str]) -> bool:
+    if cursor_dt is None or not updated or url not in known_urls:
+        return True
+    upd_dt = _parse_ts(updated)
+    if upd_dt is None:
+        return True
+    return upd_dt >= cursor_dt - PR_COMMENT_OVERLAP
+
+
+def record_feedback(
+    cfg: config.Config,
+    sid: str,
+    src: sources.Src | None,
+    entries: list[tuple[dict, str, dict, int | None]],
+) -> None:
     from . import unblock
 
-    for idx, (url, pr) in enumerate(zip(urls, prs, strict=True)):
-        updated = pr.get("updatedAt", "")
-        fresh[url] = seen.get(url, "")
-        if updated and seen.get(url) == updated:
+    started = util.iso()
+    known = source_store.cursor(sid)
+    expected_version = int(known["version"]) if known and known.get("version") is not None else None
+    cursor_val = str(known["value"]) if known and known.get("value") else ""
+    cursor_dt = _parse_ts(cursor_val)
+    urls = [url for _, url, _, _ in entries]
+    known_urls = _known_pr_urls(sid, urls)
+
+    all_ok = True
+    first_error = ""
+    max_updated = ""
+    max_updated_dt = None
+    all_rows: list[dict] = []
+    prepared_items: list[tuple[dict, str, str, str, str | None, str | None, str, int]] = []
+
+    for r, url, pr, tnum in entries:
+        updated = str(pr.get("updatedAt") or "")
+        if not _should_read_pr(url, updated, cursor_dt, known_urls):
             continue
-        tnum = tasks[idx] if tasks is not None else (task if task is not None else r.get("task_id"))
         repo_name = str(r.get("repo") or "")
         issue_ref = str(r.get("issue") or "")
         if (not repo_name or not issue_ref) and tnum is not None:
@@ -150,6 +210,7 @@ def record_feedback(cfg: config.Config, r: dict, urls: list[str], prs: list[dict
                 repo_name = repo_name or str(trow.get("repo") or "")
                 issue_ref = issue_ref or str(trow.get("id") or f"T-{tnum}")
         try:
+            owner_login = gh.me()
             state = pr.get("state", "")
             rows = owner_feedback(url, state, repo_name, issue_ref)
             if tnum is not None:
@@ -168,25 +229,195 @@ def record_feedback(cfg: config.Config, r: dict, urls: list[str], prs: list[dict
                     eligible = unblock.replies_after_hold(newest, held, rows, attached)
                 if eligible:
                     judge_feedback(cfg, repo_name, url, eligible)
-            added = insights_store.add_feedback(rows)
         except gh.GhError as e:
+            all_ok = False
+            if not first_error:
+                first_error = f"{type(e).__name__}: {util.first_line(str(e), 300)}"
             print(f"{util.iso()} {url}: could not read the review comments: {util.first_line(str(e), 300)}")
             continue
-        fresh[url] = updated if util.iso(util.now() - PR_SEEN_SETTLE) > updated else ""
-        if added:
-            print(f"{util.iso()} {url}: {util.count(added, 'new comment')} from you")
+        if updated:
+            upd_dt = _parse_ts(updated)
+            if max_updated_dt is None or (upd_dt is not None and upd_dt > max_updated_dt):
+                max_updated = updated
+                max_updated_dt = upd_dt
+        for row in rows:
+            all_rows.append(row)
+            body_text = str(row.get("body") or "")
+            ext_key = f"{row['kind']}:{row['gh_id']}"
+            ext_rev = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+            raw_bytes = json.dumps(row, sort_keys=True, default=str).encode("utf-8")
+            raw_text, raw_blob, raw_sha = intake_store.prepare_raw(raw_bytes)
+            prepared_items.append((row, owner_login, ext_key, ext_rev, raw_text, raw_blob, raw_sha, len(raw_bytes)))
+
+    added = 0
+    with foundation.tx() as c:
+        if not source_store.has_durable_sources(c):
+            return
+        cur_now = c.execute("SELECT version, error_streak FROM cursors WHERE source = ?", (sid,)).fetchone()
+        if expected_version is None:
+            if cur_now is not None:
+                return
+        elif cur_now is None or int(cur_now["version"]) != expected_version:
+            return
+
+        poll_id = source_store.begin_poll_row(c, sid, started)
+        created_items: list[tuple[int, str, str]] = []
+        if intake_store.available(c):
+            for row, owner_login, ext_key, ext_rev, raw_text, raw_blob, raw_sha, raw_len in prepared_items:
+                intake_store.record_raw_blob(c, raw_blob, raw_len)
+                body_text = str(row.get("body") or "")
+                item_num, created = intake_store.insert_item(
+                    c,
+                    source=sid,
+                    source_version=src.version if src is not None else None,
+                    poll_id=poll_id,
+                    external_key=ext_key,
+                    external_rev=ext_rev,
+                    kind="pr_comment",
+                    title=util.first_line(body_text, 300),
+                    author=owner_login,
+                    origin_url=str(row.get("pr_url") or ""),
+                    trust="owner",
+                    quarantined=0,
+                    raw=raw_text,
+                    raw_blob=raw_blob,
+                    raw_sha256=raw_sha,
+                    status="new",
+                    shape="pr_comment",
+                    received=started,
+                    occurred=str(row.get("created") or "") or None,
+                )
+                if created and item_num is not None:
+                    created_items.append((item_num, ext_key, ext_rev))
+        if all_rows:
+            added = insights_store.add_feedback(all_rows)
+        for item_num, ext_key, ext_rev in created_items:
+            item_row = intake_store.get_item_conn(c, item_num)
+            if item_row is not None:
+                events.emit(
+                    "intake.created",
+                    f"intake:{item_row['id']}",
+                    cls="durable",
+                    ver=item_row["version"],
+                    data={
+                        "item": item_row["id"],
+                        "source": sid,
+                        "poll_id": poll_id,
+                        "external_key": ext_key,
+                        "external_rev": ext_rev,
+                        "kind": "pr_comment",
+                        "status": item_row["status"],
+                    },
+                    connection=c,
+                )
+        ended_ts = util.iso()
+        if all_ok:
+            next_val: object = source_store._UNSET
+            if max_updated:
+                if cursor_dt is None or (max_updated_dt is not None and max_updated_dt >= cursor_dt):
+                    next_val = max_updated
+            advanced = bool(created_items) or (next_val is not source_store._UNSET and next_val != cursor_val)
+            cur_row = source_store.upsert_cursor_ok(
+                c,
+                src if src is not None else sid,
+                started,
+                value=next_val,
+                advanced=advanced,
+                detail=f"{len(all_rows)} read, {len(created_items)} new",
+                ended=ended_ts,
+            )
+            source_store.finish_poll_row(
+                c,
+                poll_id,
+                ended=ended_ts,
+                ok=True,
+                read=len(all_rows),
+                new=len(created_items),
+                refused=0,
+            )
+            events.emit(
+                "source.polled",
+                f"source:{sid}",
+                cls="notice",
+                ver=cur_row["version"],
+                data={
+                    "source": sid,
+                    "read": len(all_rows),
+                    "new": len(created_items),
+                    "mode": "poll",
+                },
+                connection=c,
+            )
+        else:
+            next_streak = (int(cur_now["error_streak"]) if cur_now and cur_now["error_streak"] is not None else 0) + 1
+            defn = src.definition if src is not None else {}
+            backoff_s = sources.compute_backoff(sources.every(defn) if defn else sources.DEFAULT_EVERY, next_streak)
+            backoff_until = util.iso(util.parse_iso(ended_ts) + timedelta(seconds=backoff_s))
+            err_text = (first_error or "pr_discussion failed")[:500]
+            src_version = src.version if src is not None else None
+            c.execute(
+                "INSERT INTO cursors ("
+                "source, value, polled, ok, detail, last_ok, "
+                "source_version, scope_sha, advanced, error_streak, backoff_until, version"
+                ") VALUES (?, NULL, ?, 0, ?, NULL, ?, NULL, NULL, 1, ?, 1) "
+                "ON CONFLICT(source) DO UPDATE SET "
+                "polled = excluded.polled, "
+                "ok = 0, "
+                "detail = excluded.detail, "
+                "source_version = COALESCE(excluded.source_version, cursors.source_version), "
+                "error_streak = COALESCE(cursors.error_streak, 0) + 1, "
+                "backoff_until = excluded.backoff_until, "
+                "version = COALESCE(cursors.version, 1) + 1",
+                (sid, ended_ts, err_text, src_version, backoff_until),
+            )
+            cur_row = dict(c.execute("SELECT * FROM cursors WHERE source = ?", (sid,)).fetchone())
+            source_store.finish_poll_row(
+                c,
+                poll_id,
+                ended=ended_ts,
+                ok=False,
+                read=len(all_rows),
+                new=len(created_items),
+                refused=0,
+                error=err_text,
+                backoff_s=backoff_s,
+            )
+            events.emit(
+                "source.failed",
+                f"source:{sid}",
+                cls="notice",
+                ver=cur_row["version"],
+                data={
+                    "source": sid,
+                    "error": err_text,
+                    "error_streak": int(cur_row["error_streak"] or 0),
+                    "backoff_s": backoff_s,
+                    "backoff_until": cur_row["backoff_until"],
+                },
+                connection=c,
+            )
+    if added:
+        print(f"{util.iso()} {sid}: {util.count(added, 'new comment')} from you")
 
 
 def sync_outcomes(cfg: config.Config) -> None:
     from . import zte
 
-    seen, fresh = util.read_json(PR_SEEN_FILE, {}), {}
+    sources_by_id = {s.id: s for s in sources.load_all(cfg)}
+    pr_sources = {
+        sid: src
+        for sid, src in sources_by_id.items()
+        if src.feeds == "pr_comments" and src.enabled
+    }
+    by_source: dict[str, list[tuple[dict, str, dict, int | None]]] = {sid: [] for sid in pr_sources}
+
     grouped: dict[str, list[dict]] = {}
     for ref in task_store.pr_refs_to_sync(util.iso(util.now() - REJECTED_PR_LISTEN)):
         rid = ref.get("run_id")
         if rid:
             grouped.setdefault(str(rid), []).append(ref)
 
+    fetched_runs: list[tuple[dict, list[tuple[dict, dict]], bool]] = []
     for run_id, ref_group in grouped.items():
         r = run_store.run_get(run_id)
         if r is None or zte.reserved(str(r.get("issue") or "")):
@@ -211,10 +442,29 @@ def sync_outcomes(cfg: config.Config) -> None:
             fetched.append((ref, pr))
         if not fetched:
             continue
-        urls = [ref["url"] for ref, _ in fetched]
-        prs = [pr for _, pr in fetched]
-        tasks_list = [ref["task_id"] if ref.get("task_id") is not None else r.get("task_id") for ref, _ in fetched]
-        record_feedback(cfg, r, urls, prs, seen, fresh, tasks=tasks_list)
+        fetched_runs.append((r, fetched, all_fetched))
+        repo_name = str(r.get("repo") or "")
+        for ref, pr in fetched:
+            tnum = ref["task_id"] if ref.get("task_id") is not None else r.get("task_id")
+            resolved_repo = repo_name
+            if not resolved_repo and tnum is not None:
+                trow = task_store.task_get_num(int(tnum), include_relations=False)
+                if trow is not None:
+                    resolved_repo = str(trow.get("repo") or "")
+            sid = sources.pr_comments_source_id(resolved_repo) if resolved_repo else "pr-comments"
+            src = sources_by_id.get(sid)
+            if src is not None and not src.enabled:
+                continue
+            by_source.setdefault(sid, []).append((r, ref["url"], pr, int(tnum) if tnum is not None else None))
+
+    for sid in sorted(by_source):
+        src = sources_by_id.get(sid)
+        if src is not None and not src.enabled:
+            continue
+        record_feedback(cfg, sid, src, by_source[sid])
+
+    for r, fetched, all_fetched in fetched_runs:
+        run_id = r["id"]
         for ref, pr in fetched:
             ext_state = _pr_ext_state(pr)
             if ext_state in ("merged", "closed"):
@@ -242,7 +492,6 @@ def sync_outcomes(cfg: config.Config) -> None:
         target_status = "merged" if merged else "rejected"
         if record.move(r["id"], target_status, expect=PR_SETTLE_EXPECT, finished=closed_at):
             ask_store.asks_retire(r["id"], target_status)
-    util.write_json(PR_SEEN_FILE, fresh)
     from . import ticket_feedback, ticket_followups
 
     ticket_feedback.sync(cfg)

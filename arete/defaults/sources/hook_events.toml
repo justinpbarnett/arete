@@ -1,0 +1,4 @@
+type = "log"
+connector = "file"
+trust = "untrusted"
+feeds = "miner"

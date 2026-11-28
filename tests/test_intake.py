@@ -429,7 +429,8 @@ db.migrate(through=db.SOURCES_BACKFILL_SCHEMA)
 old_ts = "2026-11-20T10:00:00Z"
 with db.tx() as c:
     assert c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seen'").fetchone() is not None
-    c.execute("INSERT INTO cursors (source, value, polled, ok, detail, last_ok, scope_sha, version) VALUES ('leg-src', NULL, ?, 1, 'ok', ?, ?, 1)", (old_ts, old_ts, sources.load_all(config.load())[0].scope_sha))
+    leg_sha = next(s.scope_sha for s in sources.load_all(config.load()) if s.id == "leg-src")
+    c.execute("INSERT INTO cursors (source, value, polled, ok, detail, last_ok, scope_sha, version) VALUES ('leg-src', NULL, ?, 1, 'ok', ?, ?, 1)", (old_ts, old_ts, leg_sha))
     c.execute('INSERT INTO "seen" (source, key, ts) VALUES (?, ?, ?)', ("leg-src", "old-1", old_ts))
     c.execute('INSERT INTO "seen" (source, key, ts) VALUES (?, ?, ?)', ("unknown-src", "mystery-9", old_ts))
 

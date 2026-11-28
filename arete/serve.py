@@ -84,6 +84,7 @@ SECRET_CHECK_SECONDS = 86400
 APPROVAL_RETRY_SECONDS = 900
 SWEEP_SECONDS = 300
 WORKSPACE_SWEEP_SECONDS = 600
+INTAKE_FILES_SECONDS = 600
 CLOSED_SECONDS = 300
 POLL_THREADS = 8
 
@@ -424,7 +425,8 @@ class Server:
         self.inherited = {pid for pid, _ in self.workspace_contract_children}
         os.environ.pop(RESTARTED_FOR_NEW_CODE, None)
         os.environ.pop(foundation.INHERITED_SERVE_IDENTITIES, None)
-        self.pruned = self.swept = self.workspaces_swept = self.rotated = 0.0
+        self.pruned = self.swept = self.workspaces_swept = self.rotated = self.intake_files_at = 0.0
+        self.intake_files_future: Future | None = None
         self.checked_closed = 0.0
         self.secret_moved_at: float | None = None
         self.secrets_checked_at: float | None = None
@@ -601,6 +603,7 @@ class Server:
             ("approvals", self.approvals, ()), ("rotate", self.rotate_when_due, ()),
             ("prune", self.prune_when_due, ()), ("sweep", self.sweep_when_due, ()),
             ("workspaces", self.sweep_workspaces_when_due, ()),
+            ("intake-files", self.ingest_files_when_due, ()),
             ("asks", self.expire_asks, ()), ("closed", self.release_closed_when_due, ()),
             ("prompt-overrides", self.sync_prompt_overrides, ()),
             ("inbox", self.sync_inbox, ()),
@@ -737,6 +740,23 @@ class Server:
         if now - self.workspaces_swept > WORKSPACE_SWEEP_SECONDS and not self.sweeping_workspaces():
             self.workspace_sweep = self.pool.submit(self.sweep_workspaces)
             self.workspaces_swept = now
+
+    def ingest_files_when_due(self) -> None:
+        now = time.monotonic()
+        if (
+            now - self.intake_files_at > INTAKE_FILES_SECONDS
+            and not (self.intake_files_future and not self.intake_files_future.done())
+        ):
+            self.intake_files_future = self.pool.submit(self.ingest_local_files)
+            self.intake_files_at = now
+
+    def ingest_local_files(self) -> None:
+        from . import intake_files
+
+        try:
+            intake_files.ingest_local(actor="serve")
+        except Exception as e:
+            self.say(f"intake files pass failed: {type(e).__name__}: {util.first_line(str(e), 300)}")
 
     def expire_asks(self) -> None:
         for note in tasks.expire_asks(self.cfg):
@@ -1144,7 +1164,7 @@ class Server:
             if (
                 src.enabled
                 and src.definition.get("type") != "pipeline"
-                and src.feeds != "pipeline"
+                and src.feeds not in sources.NON_POLL_FEEDS
                 and src.loops
             )
         ]
@@ -1196,7 +1216,7 @@ class Server:
         polled = {
             src.id
             for src in sources.load_all(self.cfg, live)
-            if src.enabled and src.definition.get("type") != "pipeline" and src.feeds != "pipeline"
+            if src.enabled and src.definition.get("type") != "pipeline" and src.feeds not in sources.NON_POLL_FEEDS
         }
         for sid in set(self.errors) - polled:
             self.errors.pop(sid, None)

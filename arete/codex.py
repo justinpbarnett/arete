@@ -190,7 +190,7 @@ def cleanup_verdict(results: dict, version: str = "") -> Cleanup:
 
 
 def cleanup_file() -> Path:
-    return paths.STATE_DIR / CLEANUP_FILE_NAME
+    return paths.state_path(paths.CODEX_CLEANUP_FILE)
 
 
 def probe_failure(found: subprocess.CompletedProcess, what: str) -> str:

@@ -96,7 +96,7 @@ def cmd_poll(args) -> int:
 def cmd_mine(args) -> int:
     import os
 
-    if args.dry_run or os.environ.get("ARETE_LOOP"):
+    if args.dry_run or args.hours is not None or os.environ.get("ARETE_LOOP"):
         from .. import miner
 
         return miner.run(hours=args.hours, dry_run=args.dry_run, apply=not args.no_apply)
@@ -231,7 +231,7 @@ def register(sub) -> None:
 
     p = sub.add_parser("mine", help="loop 1: mine corrections into harness PRs and repository enforcement proposals")
     p.add_argument("--hours", type=float, default=None,
-                   help="current evidence window without moving the checkpoint; defaults to the last good mine")
+                   help="window by event time for every input; never moves the offset; without it every input not yet mined is read")
     p.add_argument("--dry-run", action="store_true", help="print proposals, change nothing")
     p.add_argument("--no-apply", action="store_true", help="record proposals but open no PRs")
     p.set_defaults(fn=cmd_mine)

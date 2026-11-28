@@ -576,6 +576,32 @@ def miner_drafts(
         return [miner_view(decode(r)) for r in rows]
 
 
+def miner_draft_fingerprint(p: dict) -> tuple[str, str, str, str]:
+    name = str(p.get("layer") or "")
+    origin = f"repo:{p.get('repo') or ''}"
+    path = str(p.get("file") or "")
+    body_sha = hashlib.sha256(str(p.get("change") or "").encode("utf-8")).hexdigest()
+    return name, origin, path, body_sha
+
+
+def miner_draft_exists(c: sqlite3.Connection | None, p: dict) -> bool:
+    name, origin, path, body_sha = miner_draft_fingerprint(p)
+
+    def _check(conn: sqlite3.Connection) -> bool:
+        if not available(conn):
+            return False
+        rows = conn.execute(
+            "SELECT body FROM config_drafts WHERE kind = 'miner' AND name = ? AND origin = ? AND path = ?",
+            (name, origin, path),
+        ).fetchall()
+        return any(hashlib.sha256(str(r["body"] or "").encode("utf-8")).hexdigest() == body_sha for r in rows)
+
+    if c is not None:
+        return _check(c)
+    with foundation.reader() as conn:
+        return _check(conn)
+
+
 def add_miner_draft(
     run_id: str,
     p: dict,

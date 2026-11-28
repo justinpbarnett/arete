@@ -436,6 +436,11 @@ def prepare(name, values):
     if name == "hook.ingest":
         for i, event in enumerate(values["events"]):
             event_timestamp(event["ts"], f"input.events[{i}].ts")
+    if name == "transcript.ingest" and "file" in values:
+        if "cursor" not in values or "items" not in values:
+            raise contract.Problem("invalid_input", "transcript.ingest with file requires cursor and items")
+        for i, item in enumerate(values["items"]):
+            event_timestamp(item["occurred"], f"input.items[{i}].occurred")
     if name == "batch.run":
         requests = values["requests"]
         if not 1 <= len(requests) <= 50:
@@ -1317,6 +1322,7 @@ _NON_ATOMIC_COMMANDS = frozenset((
     "view.create", "view.update", "view.restore",
     "derived.recompute",
     "intake.extract",
+    "transcript.ingest",
 ))
 
 
@@ -1883,6 +1889,25 @@ def mutation(name, values, handler):
     elif name == "hook.ingest":
         result = {"received": tool_events.ingest(values["origin"], values.get("stream", ""),
                                                  values["offset"], values["events"])}
+    elif name == "transcript.ingest":
+        from . import intake_files
+
+        if "file" not in values:
+            result = {"data": intake_files.host_cursors(values["host"])}
+        else:
+            actor = (
+                handler.credential.actor
+                if handler is not None and handler.credential is not None
+                else (handler.actor if handler is not None else principals.current())
+            )
+            result = intake_files.ingest_transcript_batch(
+                values["host"],
+                values["file"],
+                values["cursor"],
+                values.get("base_version"),
+                values["items"],
+                actor=str(actor or ""),
+            )
     elif name == "inbox.raise":
         result = {"item": inbox.raise_manual(values, credential=handler.credential)}
     elif name == "inbox.snooze":
@@ -1948,8 +1973,11 @@ def mutation(name, values, handler):
             raise contract.Problem("not_found", f"No source {sid}")
         if not src.enabled:
             raise contract.Problem("invalid_state", f"source '{sid}' is disabled")
-        if not dry_run and src.feeds == "pipeline":
-            raise contract.Problem("invalid_state", f"source '{sid}' feeds the pipeline; poll pipeline or use dry_run")
+        if not dry_run and src.feeds in sources.NON_POLL_FEEDS:
+            raise contract.Problem(
+                "invalid_state",
+                f"source '{sid}' feeds {src.feeds}; use its owning loop or dry_run",
+            )
         key = (handler.headers.get("Idempotency-Key") if handler else None) or secrets.token_hex(12)
         wait_seconds = prefer_wait(handler, default=2.0, maximum=10.0)
         if src.definition.get("type") == "pipeline":

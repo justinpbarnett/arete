@@ -630,7 +630,7 @@ def ask(chat_id: int, prompt: str, project: str, cfg: config.Config, budget_usd:
     model = cfg.model("chat")
     context_file = (paths.RUNS_DIR / run_id / "context" / "dashboard.json") if run_id else CONTEXT_FILE
     util.write_json(context_file, {"snapshot": board.snapshot(), "trends": board.trends(), "settings": settings.current()})
-    (paths.STATE_DIR / "dashboard.json").unlink(missing_ok=True)
+    paths.state_path(paths.DASHBOARD_CONTEXT_FILE).unlink(missing_ok=True)
     arete = arete_repo(cfg)
     work = cfg.repo(project) if project else arete
     github = arete.github

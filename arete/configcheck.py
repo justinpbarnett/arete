@@ -315,7 +315,7 @@ def _validate_schema(kind: str, name: str, path: str, parsed: object, raw_bytes:
         from . import sources as sources_mod
 
         if not sources_mod.SOURCE_ID_RE.fullmatch(name):
-            problems.append(f"{where}: source id {name!r} must match ^[a-z0-9][a-z0-9-]{{0,63}}$")
+            problems.append(f"{where}: source id {name!r} must match ^[a-z0-9][a-z0-9_-]{{0,63}}$")
     elif kind == "prices" and isinstance(parsed, dict):
         from . import prices
 

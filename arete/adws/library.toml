@@ -310,6 +310,14 @@ params = [
 out = [{ pin = "task", type = "task" }]
 
 [[trigger]]
+id = "transcript"
+kind = "source"
+params = [
+  { name = "connector", type = "string", hint = "Connector ingesting per-host transcript files (file)" },
+]
+out = [{ pin = "event", type = "event" }]
+
+[[trigger]]
 id = "schedule"
 kind = "schedule"
 params = [
