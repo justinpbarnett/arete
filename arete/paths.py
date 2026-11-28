@@ -190,6 +190,21 @@ def short_path(p: str | Path) -> str:
     return "~/" + s[len(below_home):] if s.startswith(below_home) else s
 
 
+def state_relative(p: str | Path) -> str:
+    """Return a POSIX path relative to STATE_DIR when inside STATE_DIR, else str(p)."""
+    raw = str(p)
+    if not raw:
+        return ""
+    candidate = Path(raw)
+    if not raw.startswith("~") and not candidate.is_absolute():
+        return candidate.as_posix()
+    expanded = expand(raw).resolve(strict=False)
+    root = STATE_DIR.resolve(strict=False)
+    if expanded.is_relative_to(root):
+        return expanded.relative_to(root).as_posix()
+    return raw
+
+
 def scratch_dir(run_id: str) -> Path:
     return RUNS_DIR / run_id / "scratch"
 

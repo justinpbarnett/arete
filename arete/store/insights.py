@@ -29,6 +29,10 @@ TABLES = {
     "capture_checks": "until draft discard",
     "capture_evidence": "until removed or draft discard",
 }
+PATHS = [
+    ("research", "filed_path", "repo"),
+    ("feedback", "path", "repo"),
+]
 
 
 USAGE_COLUMNS = ("at", "tab", "device", "kind", "view", "name", "via", "ms")

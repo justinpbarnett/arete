@@ -475,6 +475,9 @@ def launch(name: str, *, item: int | None = None, events: list[dict] | None = No
     model = loop.model_for(cfg) if loop.agent else ""
     runner_name = routing.route(model, loop.runner)[0] if loop.agent else ""
     with foundation.tx() as c:
+        from .store import exports as exports_store
+
+        exports_store.check_launch_fence(c)
         leases.settle_dead_on_lock(c, lock_name)
         existing_queued = c.execute(
             "SELECT id FROM runs WHERE lock = ? AND status = 'queued' ORDER BY started DESC LIMIT 1",
@@ -495,7 +498,7 @@ def launch(name: str, *, item: int | None = None, events: list[dict] | None = No
                          lock=lock_name, pid=None if detach else os.getpid(),
                          repo=loop.repo or None, loop=loop.name, loop_kind=loop.kind, trigger=run.trigger,
                          device=loop.device, queue=loop.queue_name, grp=fire["grp"] if fire else "",
-                         log=paths.short_path(run.log_file), model=model, runner=runner_name,
+                         log=paths.state_relative(run.log_file), model=model, runner=runner_name,
                          continues=continues_id, restart=restart_kind,
                          resolution=pin_res, loop_payer=loop.payer)
         if fire and not loop_store.claim(c, item, run.id):

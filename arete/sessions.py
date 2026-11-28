@@ -245,7 +245,7 @@ def launch(prompt: str, *, device: str = "local", model: str = "", run_with: str
     with foundation.tx():
         record.start("session", run_id=spec.id, status="queued", lock=session_lock(spec.id), pid=None,
                      repo=spec.repo or None, device=spec.device, model=name, runner=which, trigger="manual",
-                     log=paths.short_path(SESSIONS_DIR / spec.id / "session.log"), summary=util.first_line(prompt, 200),
+                     log=paths.state_relative(SESSIONS_DIR / spec.id / "session.log"), summary=util.first_line(prompt, 200),
                      branch=spec.branch or None)
         if chat:
             chats_store.chat_link_session(chat, spec.id, budget_usd)

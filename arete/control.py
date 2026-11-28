@@ -78,10 +78,10 @@ class NotFound(refusals.NotFound, LookupError):
 
 
 class Busy(refusals.Conflict, RuntimeError):
-    def __init__(self, name: str, *, run_id: str = "") -> None:
+    def __init__(self, name: str, *, run_id: str = "", message: str = "") -> None:
         self.run_id = run_id
         self.details = {"run": run_id} if run_id else {}
-        super().__init__(f"{name} is already running; stop it or wait")
+        super().__init__(message or f"{name} is already running; stop it or wait")
 
 
 class Refused(refusals.Invalid, ValueError):

@@ -58,12 +58,16 @@ class Credential:
 def new_key(c):
     ref = "file:token-signing-" + secrets.token_hex(16)
     util.write_bytes_atomic(credential_files.key_path(ref), secrets.token_bytes(32))
-    c.execute("UPDATE schema_meta SET value = ? WHERE key = 'token_key_ref'", (ref,))
+    c.execute(
+        "INSERT INTO schema_meta (key, value) VALUES ('token_key_ref', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (ref,),
+    )
     return ref
 
 
 def ensure_key(c):
-    return db.metadata(c)["token_key_ref"] or new_key(c)
+    return db.metadata(c).get("token_key_ref") or new_key(c)
 
 
 def bump_generation(c):
@@ -226,7 +230,7 @@ def resolve(text, *, kinds=("token", "session", "claim", "ask"), step=None, leas
         if tag != meta["instance_tag"]:
             raise InvalidCredential()
         row = c.execute(TOKEN_ROW, (identity,)).fetchone()
-    if row is None or not meta["token_key_ref"]:
+    if row is None or not meta.get("token_key_ref"):
         raise InvalidCredential()
     expected = digest(credential_files.read_key(meta["token_key_ref"]), text)
     if not hmac.compare_digest(expected, row["hash"]) or row["audience"] != meta["instance_id"]:
@@ -345,7 +349,9 @@ def rotate(identity, person, grace_seconds):
 
 
 def flush_uses(c, pending, where="1", params=()):
-    ref = db.metadata(c)["token_key_ref"]
+    ref = db.metadata(c).get("token_key_ref")
+    if not ref:
+        return
     c.executemany(f"UPDATE tokens SET last_used_at = ?, last_used_node = ? "  # noqa: S608
                   f"WHERE id = ? AND revoked_at IS NULL AND ({where}) AND (last_used_at IS NULL OR last_used_at <= ?)",
                   ((at, node, identity, *params, at) for (key, identity), (at, node) in pending.items() if key == ref))
@@ -400,7 +406,7 @@ def stream_status(credential, marker):
     try:
         with db.one_read(timeout=.1) as c:
             meta = db.metadata(c)
-            if meta["token_key_ref"] != credential.key_ref or meta["restore_epoch"] != credential.epoch:
+            if meta.get("token_key_ref") != credential.key_ref or meta.get("restore_epoch") != credential.epoch:
                 return "unauthenticated", marker
             generation, deadline = marker
             current = meta["token_generation"]
@@ -421,13 +427,18 @@ def note_use(credential, peer):
         if credential.deadline is None:
             raise InvalidCredential()
         if expires > credential.deadline:
-            with db.tx() as c:
-                renewed = c.execute("UPDATE tokens SET expires = max(expires, ?) "
-                                    "WHERE id = ? AND revoked_at IS NULL AND expires > ? "
-                                    "AND (SELECT value FROM schema_meta WHERE key = 'token_key_ref') = ?",
-                                    (expires, credential.id, util.iso(at), credential.key_ref))
-                if not renewed.rowcount:
-                    raise InvalidCredential()
+            from .. import control
+
+            try:
+                with db.tx() as c:
+                    renewed = c.execute("UPDATE tokens SET expires = max(expires, ?) "
+                                        "WHERE id = ? AND revoked_at IS NULL AND expires > ? "
+                                        "AND (SELECT value FROM schema_meta WHERE key = 'token_key_ref') = ?",
+                                        (expires, credential.id, util.iso(at), credential.key_ref))
+                    if not renewed.rowcount:
+                        raise InvalidCredential()
+            except (db.Moved, control.Busy):
+                pass
     with USE_LOCK:
         PENDING_USES[credential.key_ref, credential.id] = util.iso(), peer
 

@@ -803,6 +803,12 @@ def read(name, values, handler, *, conn=None):
         except ValueError as error:
             raise contract.Problem("invalid_input", str(error)) from None
     if name == "blob.get":
+        from .store import exports as exports_store
+
+        if exports_store.is_export_blob(values["sha256"]):
+            cred = getattr(handler, "credential", None)
+            if cred is None or cred.role != "owner" or not cred.allows("*"):
+                raise credential_http.problem("scope_missing")
         meta_row = blobs.meta(values["sha256"])
         if meta_row is None:
             raise contract.Problem("not_found", f"No blob {values['sha256']}")
@@ -826,6 +832,13 @@ def read(name, values, handler, *, conn=None):
             "data": encoded,
             "encoding": encoding,
         }}
+    if name == "export.get":
+        from .store import exports as exports_store
+
+        found_export = exports_store.get(values["export"])
+        if found_export is None:
+            raise contract.Problem("not_found", f"No export {values['export']}")
+        return {"export": found_export}
     if name == "adw.stats":
         return read_adw_stats(values["name"], conn=conn)[0]
     if name == "insight.get":
@@ -1318,6 +1331,10 @@ def dispatch(handler, op, path_values, query):
                                 raise webpush.Refused("The subscription's keys are missing or not valid.")
                     except webpush.Refused as error:
                         raise contract.Problem("validation", str(error)) from None
+                elif name == "export.create":
+                    from . import exports as exports_mod
+
+                    exports_mod.validate_create(values, handler=handler)
                 return inbox.defer_presence(handler, op, values, identity if name.startswith("secret.") else path_values)
             result = command(handler, op, values, identity if name.startswith("secret.") else path_values)
             if name == "pairing.claim":
@@ -1598,9 +1615,20 @@ def mutation(name, values, handler):
         result = secret_result(scope, secret, secretstore.check(scope, secret, principals.current()))
     elif name == "webhook.rotate":
         result = {"text": webhooks.rotate(values["loop"], principals.current())}
+    elif name == "export.create":
+        from . import exports as exports_mod
+
+        created_export = exports_mod.create_and_start(values, actor=principals.current(), handler=handler)
+        if handler is not None:
+            handler.success_status = 202
+            handler.location = f"/api/v1/exports/{quote(str(created_export['id']), safe='')}"
+        result = {"export": created_export}
     elif name.startswith(("token.", "pairing.")) or name in ("principal.revoke", "session.end"):
         result = credential_http.write_operation(name, values, handler)
     elif name == "task.create" and values.get("start"):
+        from .store import exports as exports_store
+
+        exports_store.require_not_fenced()
         ticket = (values.get("ticket") or "").strip()
         body = (values.get("body") or "").strip()
         extra = {k: values[k] for k in task_store.WRITABLE_TASK_EXTRA_FIELDS if k in values}

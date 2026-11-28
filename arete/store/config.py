@@ -6,6 +6,10 @@ import sqlite3
 from . import db as foundation
 
 TABLES = {"config_index": "kept", "config_drafts": "kept"}
+PATHS = [
+    ("config_index", "path", "config"),
+    ("config_drafts", "path", "config"),
+]
 # Vocabulary key for config_drafts.state: vocabularies.toml [stored] config_drafts_state.
 
 COLUMNS = (

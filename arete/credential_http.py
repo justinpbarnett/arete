@@ -34,7 +34,7 @@ WORKER_ONLY_OPERATIONS = {
     "queue.claim",
     "outbox.post",
 }
-PRESENCE = {"token.issue", "token.rotate", "secret.set", "secret.remove", "webhook.rotate", "push.subscribe"}
+PRESENCE = {"token.issue", "token.rotate", "secret.set", "secret.remove", "webhook.rotate", "push.subscribe", "export.create"}
 WRITES = ("POST", "PATCH", "PUT", "DELETE")
 SCOPE = re.compile(r"read|[a-z_]+:(?:read|write)|inbox:(?:raise|resolve)|config:(?:draft|activate)|run:start|hooks:ingest")
 AUTH_MESSAGES = {error["code"]: error["description"] for error in contract.ERRORS}

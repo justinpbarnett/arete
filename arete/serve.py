@@ -464,7 +464,15 @@ class Server:
         self.jobs: dict[str, Future] = {}
         self.outbox_pool = factory_control.WorkPool(1, thread_name_prefix="outbox")
         self.outbox_job: Future | None = None
+        self.move_fence: tuple[str | None, str | None] = (None, None)
         if paths.DB_FILE.exists():
+            if foundation.is_writer() and not foundation.read_moved_to():
+                try:
+                    from .store import exports as exports_store
+
+                    exports_store.fail_incomplete_on_start()
+                except Exception as e:
+                    self.say(f"startup export recovery failed: {type(e).__name__}: {util.first_line(str(e), 200)}")
             try:
                 self.sync_prompt_overrides()
             except Exception as e:
@@ -555,7 +563,22 @@ class Server:
         self.derived_started = True
         return rebuilt
 
+    def _check_move_fence(self) -> bool:
+        fence = foundation.read_move_fence()
+        if fence != self.move_fence:
+            moving, moved_to = fence
+            if moved_to:
+                self.say(f"instance moved to {moved_to}; scheduling paused")
+            elif moving:
+                self.say(f"export {moving} in progress; scheduling paused")
+            else:
+                self.say("move fence cleared; scheduling resumed")
+            self.move_fence = fence
+        return bool(fence[0] or fence[1])
+
     def tick(self) -> bool:
+        if self._check_move_fence():
+            return True
         if self.contracts_waiting:
             if not paths.DB_FILE.is_file() or not paths.DB_FILE.stat().st_size:
                 raise foundation.missing_database()
@@ -1694,6 +1717,9 @@ def recover_queued(say: Callable[[str], None] = lambda text: None, *, min_age: f
 
 
 def run(with_dashboard: bool = True, *, worker_port: int | None = None) -> NoReturn:
+    if moved := foundation.read_moved_to():
+        print(f"this instance moved to {moved}", file=sys.stderr)
+        raise SystemExit(1)
     codebase.load()
     rotation_notes = install.rotate_own_log()
     with principals.acting("hand"):
@@ -1711,7 +1737,9 @@ def run(with_dashboard: bool = True, *, worker_port: int | None = None) -> NoRet
                     foundation.enable_wal()
                 cleanup_legacy()
                 from . import run_streams
+                from .store import exports as exports_store
 
+                exports_store.fail_incomplete_on_start()
                 run_streams.recover_on_start()
             except Exception as e:
                 print(str(e), file=sys.stderr)
