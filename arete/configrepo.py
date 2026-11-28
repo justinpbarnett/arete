@@ -325,6 +325,7 @@ def _validate_content(
     root: Path,
     *,
     staged_targets: dict[str, object] | None = None,
+    staged_connectors: dict[str, object] | None = None,
     extra_adws: set[str] | None = None,
     extra_sources: set[str] | None = None,
     extra_prompts: set[str] | None = None,
@@ -367,12 +368,54 @@ def _validate_content(
             except (ValueError, devices.DeviceError) as e:
                 raise ConfigRepoError(f"{rel} failed validation: {e}") from e
         elif kind == "target":
-            from . import outbox_config
+            from . import connectors, outbox_config
 
             try:
-                outbox_config.validate_target(item_name, parsed, where=rel)
+                with connectors.target_validation_context(
+                    config_dir=root,
+                    caller=actor,
+                    staged_connectors=staged_connectors,
+                ):
+                    outbox_config.validate_target(item_name, parsed, where=rel, config_dir=root, caller=actor)
             except ValueError as e:
                 raise ConfigRepoError(str(e)) from e
+        elif kind == "source":
+            from . import connectors
+
+            stype = str(parsed.get("type") or "")
+            try:
+                connectors.validate_source_connector(
+                    stype,
+                    parsed,
+                    where=rel,
+                    caller=actor,
+                    config_dir=root,
+                    staged_connectors=staged_connectors,
+                )
+            except ValueError as e:
+                raise ConfigRepoError(str(e)) from e
+        elif kind == "loop":
+            from . import connectors
+            from . import sources as sources_mod
+
+            raw_sources = parsed.get("source")
+            if isinstance(raw_sources, list):
+                for idx, entry in enumerate(raw_sources):
+                    if not isinstance(entry, dict) or sources_mod.is_file_ref(entry):
+                        continue
+                    if entry.get("connector") is None:
+                        continue
+                    try:
+                        connectors.validate_source_connector(
+                            str(entry.get("type") or ""),
+                            entry,
+                            where=f"{rel}.source[{idx}]",
+                            caller=actor,
+                            config_dir=root,
+                            staged_connectors=staged_connectors,
+                        )
+                    except ValueError as e:
+                        raise ConfigRepoError(str(e)) from e
         elif kind == "rule":
             from . import intake_rules, outbox_config
 
@@ -427,9 +470,10 @@ def _validate_content(
 
 
 def _validate_batch(files: dict[str, bytes | None], root: Path, *, actor: str | None = None) -> None:
-    from . import outbox_config
+    from . import connectors, outbox_config
 
     staged_targets: dict[str, outbox_config.OutboxTarget] = {}
+    staged_connectors: dict[str, connectors.Connector] = {}
     extra_adws: set[str] = {
         classified[1]
         for rel, raw in files.items()
@@ -450,6 +494,18 @@ def _validate_batch(files: dict[str, bytes | None], root: Path, *, actor: str | 
         for rel, raw in files.items()
         if raw is not None and (classified := configkinds.classify(rel)) is not None and classified[0] == "schema"
     }
+    # Validate connectors first so targets, sources, and loops in the same batch can reference them.
+    for rel in sorted(files):
+        raw = files[rel]
+        if raw is None:
+            continue
+        classified = configkinds.classify(rel)
+        if classified is not None and classified[0] == "connector":
+            _validate_content(rel, raw, root, extra_adws=extra_adws, actor=actor)
+            parsed = tomllib.loads(raw.decode("utf-8"))
+            staged_connectors[classified[1]] = connectors.validate_structure(
+                classified[1], parsed, where=rel, raw_text=raw.decode("utf-8", errors="replace")
+            )
     deferred_rules: list[tuple[str, bytes]] = []
     deferred_routes: list[tuple[str, bytes]] = []
     for rel in sorted(files):
@@ -457,24 +513,39 @@ def _validate_batch(files: dict[str, bytes | None], root: Path, *, actor: str | 
         if raw is None:
             continue
         classified = configkinds.classify(rel)
+        if classified is not None and classified[0] == "connector":
+            continue
         if classified is not None and classified[0] == "rule":
             deferred_rules.append((rel, raw))
             continue
         if classified is not None and classified[0] == "routes":
             deferred_routes.append((rel, raw))
             continue
-        _validate_content(rel, raw, root, extra_adws=extra_adws, actor=actor)
+        _validate_content(
+            rel,
+            raw,
+            root,
+            staged_connectors=staged_connectors,
+            extra_adws=extra_adws,
+            actor=actor,
+        )
         if classified is not None and classified[0] == "target":
             parsed = tomllib.loads(raw.decode("utf-8"))
-            staged_targets[classified[1]] = outbox_config._target_from_data(
-                classified[1], parsed, level="config", raw=raw, where=rel
-            )
+            with connectors.target_validation_context(
+                config_dir=root,
+                caller=actor,
+                staged_connectors=staged_connectors,
+            ):
+                staged_targets[classified[1]] = outbox_config._target_from_data(
+                    classified[1], parsed, level="config", raw=raw, where=rel, config_dir=root
+                )
     for rel, raw in deferred_rules:
         _validate_content(
             rel,
             raw,
             root,
             staged_targets=staged_targets,
+            staged_connectors=staged_connectors,
             extra_sources=extra_sources,
             extra_prompts=extra_prompts,
             extra_schemas=extra_schemas,
@@ -1203,9 +1274,11 @@ def _commit_files_locked(root: Path, changes: dict[str, bytes | None], actor: st
                          activate_c: bool = False, fence: Fence,
                          modes: dict[str, int] | None = None, write_files: bool = True,
                          merge_parent: str = "") -> str:
+    from . import connectors
     from . import lines as lines_mod
 
     lines_mod.validate_config_line_references(changes, root)
+    connectors.validate_config_publication(changes, root)
     for validator in tuple(_PUBLICATION_VALIDATORS.values()):
         validator(changes, root)
     paths_sorted = sorted(changes)
@@ -1313,6 +1386,17 @@ def _inline_sources_by_id(loop_name: str, raw: bytes | None) -> dict[str, dict]:
     return out
 
 
+def _event_exists_for_commit(conn, event_kind: str, subject: str, sha: str) -> bool:
+    if not sha:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM events_log WHERE kind = ? AND subject = ? "
+        "AND json_extract(data, '$.commit') = ? LIMIT 1",
+        (event_kind, subject, sha),
+    ).fetchone()
+    return row is not None
+
+
 def _emit_inline_source_changes(
     conn,
     root: Path,
@@ -1335,6 +1419,9 @@ def _emit_inline_source_changes(
     for sid in sorted(old_map.keys() | new_map.keys()):
         if old_map.get(sid) == new_map.get(sid):
             continue
+        subject = f"config:source/{sid}"
+        if _event_exists_for_commit(conn, "config.source.changed", subject, sha):
+            continue
         new_cv = sources_mod.inline_version(sid, new_map[sid]) if sid in new_map else None
         payload: dict[str, object] = {
             "id": sid,
@@ -1350,7 +1437,7 @@ def _emit_inline_source_changes(
             payload["content_version"] = new_cv
         events.emit(
             "config.source.changed",
-            f"config:source/{sid}",
+            subject,
             cls="durable",
             data=payload,
             connection=conn,
@@ -1757,26 +1844,31 @@ def _reconcile_locked(root: Path, fence: Fence) -> int:
                             note=meta["note"],
                             at=meta["at"],
                         )
-                        events.emit(
-                            f"config.{kind}.changed",
-                            f"config:{kind}/{name}",
-                            cls="durable",
-                            ver=ver,
-                            data={
-                                "path": rel,
-                                "commit": sha,
-                                "old_blob": old_blob,
-                                "new_blob": ABSENT,
-                                "kind": kind,
-                                "name": name,
-                                "origin": origin,
-                                "version": ver,
-                                "deleted": True,
-                                "tombstone": tombstone,
-                                "source": meta["source"],
-                            },
-                            connection=conn,
-                        )
+                        ev_kind = f"config.{kind}.changed"
+                        ev_subject = f"config:{kind}/{name}"
+                        if not _event_exists_for_commit(conn, ev_kind, ev_subject, sha):
+                            events.emit(
+                                ev_kind,
+                                ev_subject,
+                                cls="durable",
+                                ver=ver,
+                                data={
+                                    "path": rel,
+                                    "commit": sha,
+                                    "old_blob": old_blob,
+                                    "new_blob": ABSENT,
+                                    "kind": kind,
+                                    "name": name,
+                                    "origin": origin,
+                                    "version": ver,
+                                    "deleted": True,
+                                    "tombstone": tombstone,
+                                    "source": meta["source"],
+                                },
+                                connection=conn,
+                            )
+                        if kind == "loop":
+                            _emit_inline_source_changes(conn, root, rel, name, old_blob, None, sha, meta)
                         continue
                     blob = _git(["cat-file", "blob", f"{sha}:{rel}"], root, check=False, text=False)
                     if blob.returncode != 0:
@@ -1805,25 +1897,28 @@ def _reconcile_locked(root: Path, fence: Fence) -> int:
                         at=meta["at"],
                         fields="{}",
                     )
-                    events.emit(
-                        f"config.{kind}.changed",
-                        f"config:{kind}/{name}",
-                        cls="durable",
-                        ver=ver,
-                        data={
-                            "path": rel,
-                            "commit": sha,
-                            "old_blob": old_blob,
-                            "new_blob": _git_blob_sha(raw),
-                            "kind": kind,
-                            "name": name,
-                            "origin": origin,
-                            "version": ver,
-                            "content_version": content_version,
-                            "source": meta["source"],
-                        },
-                        connection=conn,
-                    )
+                    ev_kind = f"config.{kind}.changed"
+                    ev_subject = f"config:{kind}/{name}"
+                    if not _event_exists_for_commit(conn, ev_kind, ev_subject, sha):
+                        events.emit(
+                            ev_kind,
+                            ev_subject,
+                            cls="durable",
+                            ver=ver,
+                            data={
+                                "path": rel,
+                                "commit": sha,
+                                "old_blob": old_blob,
+                                "new_blob": _git_blob_sha(raw),
+                                "kind": kind,
+                                "name": name,
+                                "origin": origin,
+                                "version": ver,
+                                "content_version": content_version,
+                                "source": meta["source"],
+                            },
+                            connection=conn,
+                        )
                     if kind == "loop":
                         _emit_inline_source_changes(conn, root, rel, name, old_blob, raw, sha, meta)
                 if meta.get("draft_id"):

@@ -195,7 +195,7 @@ def account_detail_rows(c):
     if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts'").fetchone() is None:
         return []
     return [dict(row) for row in c.execute("""
-        SELECT a.id, a.provider AS service, a.mode, a.usage, a.holder, a.usage_scope,
+        SELECT a.id, a.provider AS service, a.identity, a.mode, a.usage, a.holder, a.usage_scope,
                a.secret_id, a.version, a.created,
                s.scope AS secret_scope, s.name AS secret_name, s.kind AS secret_kind,
                s.provider AS secret_provider, s.status AS secret_status, s.store AS secret_store,
@@ -208,7 +208,7 @@ def account_detail(c, account_id):
     if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts'").fetchone() is None:
         return None
     row = c.execute("""
-        SELECT a.id, a.provider AS service, a.mode, a.usage, a.holder, a.usage_scope,
+        SELECT a.id, a.provider AS service, a.identity, a.mode, a.usage, a.holder, a.usage_scope,
                a.secret_id, a.version, a.created,
                s.scope AS secret_scope, s.name AS secret_name, s.kind AS secret_kind,
                s.provider AS secret_provider, s.status AS secret_status, s.store AS secret_store,

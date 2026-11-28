@@ -194,23 +194,36 @@ def default_effective_binding(source_type: str, definition: dict, cfg: config.Co
     return {"connector": connector, "driver": source_type, "endpoint": None, "account": None}
 
 
-def effective_binding(source_type: str, definition: dict, cfg: config.Config) -> dict[str, object]:
+def effective_binding(
+    source_type: str,
+    definition: dict,
+    cfg: config.Config,
+    *,
+    config_dir: Path | None = None,
+) -> dict[str, object]:
     if _BINDING_RESOLVER is not None:
         return dict(_BINDING_RESOLVER(source_type, definition, cfg))
     if str(definition.get("connector") or "").strip():
         from . import connectors
 
-        return connectors.effective_source_binding(source_type, definition, cfg)
+        return connectors.effective_source_binding(source_type, definition, cfg, config_dir=config_dir)
     return default_effective_binding(source_type, definition, cfg)
 
 
-def compute_scope_sha(source_type: str, definition: dict, cfg: config.Config, *, default_repo: str = "") -> str:
+def compute_scope_sha(
+    source_type: str,
+    definition: dict,
+    cfg: config.Config,
+    *,
+    default_repo: str = "",
+    config_dir: Path | None = None,
+) -> str:
     kind = SOURCES.get(source_type)
     scope_vals = kind.resolved_scope(definition, cfg, default_repo=default_repo) if kind else {}
     payload = {
         "type": source_type,
         "scope": scope_vals,
-        "binding": effective_binding(source_type, definition, cfg),
+        "binding": effective_binding(source_type, definition, cfg, config_dir=config_dir),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
@@ -345,7 +358,7 @@ def build_file_src(
         origin="file",
         loops=loop_names,
         version=content_version(sid, raw),
-        scope_sha=compute_scope_sha(stype, defn, cfg, default_repo=default_repo),
+        scope_sha=compute_scope_sha(stype, defn, cfg, default_repo=default_repo, config_dir=root),
         dir=root,
         repo=default_repo,
         enabled=bool(defn.get("enabled", True)),
@@ -401,7 +414,7 @@ def load_all(
                 origin=f"loop:{loop.name}",
                 loops=(loop.name,),
                 version=inline_version(sid, defn),
-                scope_sha=compute_scope_sha(str(stype), defn, cfg, default_repo=default_repo),
+                scope_sha=compute_scope_sha(str(stype), defn, cfg, default_repo=default_repo, config_dir=root),
                 dir=loop.dir,
                 repo=default_repo,
                 enabled=bool(defn.get("enabled", True)) and loop.enabled,
@@ -671,12 +684,33 @@ def intake_identity_for_event(
 
     if kind.startswith("github.") or stype == "github" or (stype == "closed-specs" and src and src.definition.get("tracker") == "github"):
         repo = str(ev.get("repo") or _github_repo_from_key(raw_key)).strip().lower()
-        origin_id = f"github:https://github.com:{repo}"
+        gh_endpoint = "https://github.com"
+        if src is not None and str(src.definition.get("connector") or "").strip():
+            binding = effective_binding(
+                stype or "github",
+                src.definition,
+                cfg if cfg is not None else config.Config(),
+                config_dir=src.dir if src.origin == "file" else None,
+            )
+            bound_ep = str(binding.get("endpoint") or "").strip().rstrip("/").lower()
+            if bound_ep and bound_ep not in ("https://api.github.com", "https://github.com"):
+                gh_endpoint = bound_ep
+        origin_id = f"github:{gh_endpoint}:{repo}"
         ext_rev = str(ev.get("rev") or "")
         return origin_id, canonical_external_key(origin_id, kind, raw_key), ext_rev, kind
 
     if kind.startswith("jira.") or stype == "jira" or (stype == "closed-specs" and src and src.definition.get("tracker") == "jira"):
         endpoint = ((cfg.jira.base_url or "").strip().rstrip("/").lower()) if cfg is not None else ""
+        if src is not None and str(src.definition.get("connector") or "").strip():
+            binding = effective_binding(
+                stype or "jira",
+                src.definition,
+                cfg if cfg is not None else config.Config(),
+                config_dir=src.dir if src.origin == "file" else None,
+            )
+            bound_ep = str(binding.get("endpoint") or "").strip().rstrip("/").lower()
+            if bound_ep:
+                endpoint = bound_ep
         origin_id = f"jira:{endpoint}"
         if "@" in raw_key:
             base_key, ext_rev = raw_key.split("@", 1)
@@ -804,8 +838,19 @@ def _revalidate_source_under_fence(src: Src) -> bool:
         return True
     live_src = live_by_id.get(src.id)
     if live_src is None:
-        return src.origin != "file"
-    return bool(live_src.enabled) and live_src.scope_sha == src.scope_sha
+        return src.origin not in ("file",) and not src.origin.startswith("loop:")
+    if not live_src.enabled or live_src.scope_sha != src.scope_sha:
+        return False
+    if str(live_src.definition.get("connector") or "").strip():
+        from . import connectors
+
+        if connectors.source_connector_problems(
+            str(live_src.definition.get("type") or ""),
+            live_src.definition,
+            config_dir=live_src.dir if live_src.origin == "file" else None,
+        ):
+            return False
+    return True
 
 
 def _event_author(ev: dict) -> str:
@@ -1106,8 +1151,8 @@ def dry_run(src: Src, cfg: config.Config) -> dict:
         routes = poll_mod.jira_routes_by_project(cfg)
         labels = routes.get(project, set())
         try:
-            check_result = kind.check(cfg, project, labels)
-        except jira.JiraError as e:
+            check_result = kind.check(cfg, project, labels, connector_id=src.definition.get("connector"))
+        except Exception as e:
             return {
                 "source": src.id,
                 "dry_run": True,
@@ -1308,6 +1353,10 @@ class Source:
             every(source)
         except cron.BadSchedule as e:
             problems.append(str(e))
+        if source.get("connector") is not None:
+            from . import connectors
+
+            problems.extend(connectors.source_connector_problems(str(source.get("type") or ""), source))
         return problems
 
     def fetch(self, src: Src, cfg: config.Config, cursor, *, sample: bool = False,
@@ -1353,8 +1402,107 @@ class GitHub(Source):
         source = src.definition
         sid = src.id
         watch = self.watches(source)
+        connector_id = str(source.get("connector") or "").strip()
+        if connector_id and connector_id != "github":
+            client = gh.Client.from_connector(
+                connector_id,
+                cfg.github_app,
+                config_dir=src.dir if src.origin == "file" else None,
+            )
+            out: list[dict] = []
+            try:
+                viewer = client.viewer() if "issue" in watch else {}
+                me = str(viewer.get("login") or viewer.get("slug") or "") if isinstance(viewer, dict) else ""
+                limit = int(source.get("limit", 30))
+                for name in self.repos(source, src.repo):
+                    repo = github_name(cfg, name)
+                    if "ci_red" in watch:
+                        branch = source.get("branch") or client.default_branch(repo)
+                        runs = client.workflow_runs(repo, branch=branch, status="failure", limit=10)
+                        for r in runs:
+                            run_id = r.get("databaseId") if r.get("databaseId") is not None else r.get("id")
+                            wf_name = r.get("workflowName") or r.get("name") or ""
+                            title = r.get("displayTitle") or r.get("display_title") or wf_name
+                            head_sha = r.get("headSha") or r.get("head_sha") or ""
+                            url = r.get("url") or r.get("html_url") or ""
+                            created_at = r.get("createdAt") or r.get("created_at") or ""
+                            out.append(event(
+                                "github.ci_red",
+                                sid,
+                                run_id,
+                                f"CI red on {repo}@{branch}: {wf_name}",
+                                repo=repo,
+                                url=url,
+                                trust="internal",
+                                data={
+                                    "workflow": wf_name,
+                                    "sha": head_sha,
+                                    "branch": branch,
+                                    "commit_title": title,
+                                    "at": created_at,
+                                    "run_id": run_id,
+                                },
+                            ))
+                    if "issue" in watch:
+                        params: dict[str, object] = {"state": "open", "per_page": max(1, min(100, limit))}
+                        if source.get("label"):
+                            params["labels"] = source["label"]
+                        for i in client.issues(repo, **params)[:limit]:
+                            if not isinstance(i, dict) or "pull_request" in i:
+                                continue
+                            author_obj = i.get("user") or i.get("author") or {}
+                            author = author_obj.get("login", "") if isinstance(author_obj, dict) else ""
+                            issue_url = str(i.get("html_url") or i.get("url") or "")
+                            updated = i.get("updated_at") or i.get("updatedAt") or i.get("created_at") or i.get("createdAt")
+                            raw_labels = i.get("labels") or []
+                            labels = [
+                                lb["name"] if isinstance(lb, dict) else str(lb)
+                                for lb in raw_labels
+                            ]
+                            out.append(event(
+                                "github.issue",
+                                sid,
+                                f"{repo}#{i['number']}",
+                                str(i.get("title") or ""),
+                                repo=repo,
+                                url=issue_url,
+                                trust="owner" if me and author == me else "untrusted",
+                                data={
+                                    "number": i["number"],
+                                    "author": author,
+                                    "updated": updated,
+                                    "body": (i.get("body") or "")[:6000],
+                                    "labels": labels,
+                                },
+                            ))
+                    if "advisory" in watch:
+                        for a in client.dependabot_alerts(repo):
+                            adv, dep = a.get("security_advisory") or {}, a.get("dependency") or {}
+                            pkg = (dep.get("package") or {}).get("name", "")
+                            out.append(event(
+                                "github.advisory",
+                                sid,
+                                f"advisory:{repo}#{a['number']}",
+                                f"{pkg}: {adv.get('summary', '')}",
+                                repo=repo,
+                                url=a.get("html_url", ""),
+                                trust="untrusted",
+                                data={
+                                    "package": pkg,
+                                    "severity": adv.get("severity"),
+                                    "ghsa": adv.get("ghsa_id"),
+                                    "manifest": dep.get("manifest_path"),
+                                    "fixed_in": ((a.get("security_vulnerability") or {})
+                                                 .get("first_patched_version") or {}).get("identifier"),
+                                    "at": a.get("created_at"),
+                                },
+                            ))
+            finally:
+                if rate_box is not None:
+                    rate_box["rate"] = getattr(client, "rate", None)
+            return out, None
         me = gh.me() if "issue" in watch else ""
-        out: list[dict] = []
+        out = []
         for name in self.repos(source, src.repo):
             repo = github_name(cfg, name)
             if "ci_red" in watch:
@@ -1405,7 +1553,15 @@ class Jira(Source):
               rate_box: dict | None = None) -> tuple[list[dict], object]:
         source = src.definition
         sid = src.id
-        client = jira.Client.from_env(cfg.jira)
+        connector_id = str(source.get("connector") or "").strip()
+        if connector_id and connector_id != "jira":
+            client = jira.Client.from_connector(
+                connector_id,
+                cfg.jira,
+                config_dir=src.dir if src.origin == "file" else None,
+            )
+        else:
+            client = jira.Client.from_env(cfg.jira)
         fields = ["summary", "status", "reporter", "updated", "description", "labels"]
         out = []
         try:
@@ -1424,10 +1580,12 @@ class Jira(Source):
                 rate_box["rate"] = getattr(client, "rate", None)
         return out, None
 
-    def check(self, cfg: config.Config, project: str, labels: set[str] | list[str] | None = None) -> dict:
+    def check(self, cfg: config.Config, project: str, labels: set[str] | list[str] | None = None,
+              *, connector_id: str | None = None) -> dict:
         from . import tracker
 
-        client = jira.Client.from_env(cfg.jira)
+        cid = str(connector_id or "").strip()
+        client = jira.Client.from_connector(cid, cfg.jira) if cid and cid != "jira" else jira.Client.from_env(cfg.jira)
         me = client.me()
         jql = tracker.candidates_jql(project)
         waiting = len(client.search(jql, ["labels"], limit=100))
