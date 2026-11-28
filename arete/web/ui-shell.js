@@ -16,6 +16,7 @@ import { ReasonBox, fixture, fixtureRevision, replayLast } from "./ui-actions.js
 import { SessionBox } from "./ui-sessions.js";
 import { RunFocus, RunQueue, RunSubtitle } from "./ui-run.js";
 import { TopBar } from "./ui-topbar.js";
+import { PromptCrumbs, PromptFocus, PromptQueue, PromptSubtitle } from "./ui-prompts.js";
 import { browserPaired, clientNotice, staleWrite } from "./ui-notice.js";
 
 const html = htm.bind(h);
@@ -37,8 +38,7 @@ const classic = {
 function NotPorted({ screen }) {
   const link = classic[screen];
   return html`<div class="ops-detail"><h3>Not yet in the new dashboard</h3>
-    ${link ? html`<a href=${link[0]}>${link[1]}</a>` : html`<p>${screen === "prompts"
-    ? "Prompt files and overrides are still managed outside the dashboard." : "Edit ADWs in your checkout. Loop operations are available in classic."}</p>`}
+    ${link ? html`<a href=${link[0]}>${link[1]}</a>` : html`<p>Edit ADWs in your checkout. Loop operations are available in classic.</p>`}
     ${screen === "adws" ? html`<a href="/#loops">Open loops in classic</a>` : null}
     ${screen === "insights" ? html`<a href="/#usage">Open usage in classic</a>` : null}</div>`;
 }
@@ -101,8 +101,9 @@ function runQueueBody({ view, route, retry }) {
 
 const runPage = () => ({ title: "Runs", subtitle: html`<${RunSubtitle} />`, queue: "Runs", focus: "Run" });
 const triagePage = () => ({ title: "Triage", subtitle: html`<${TriageSubtitle} />`, queue: "Queue", focus: "Focus" });
+const promptsPage = (view) => ({ ...data.prompts(), subtitle: html`<${PromptSubtitle} view=${view} />` });
 
-function panels({ route, snapshot, resources, now, retry, runs }) {
+function panels({ route, snapshot, resources, now, retry, runs, prompts }) {
   switch (route.screen) {
     case "floor": return [html`${snapshot.slots == null ? null : html`<p class="slots mono">Slots ${snapshot.slots} / ${snapshot.capacity}</p>`}
       <${FloorQueue} snapshot=${snapshot} retry=${retry} />`, html`<${FloorFocus} snapshot=${snapshot} retry=${retry} />`];
@@ -117,17 +118,19 @@ function panels({ route, snapshot, resources, now, retry, runs }) {
     case "run": return [runQueueBody({ view: runs, route, retry }), html`
       ${runs.detail?.run?.status === "needs-info" ? html`<${RunQuestions} resource=${snapshot.questions} run=${runs.id} retry=${retry} />` : null}
       <${RunFocus} key=${runs.id} view=${runs} now=${now} retry=${retry} />`];
+    case "prompts": return [html`<${PromptQueue} route=${route} view=${prompts} retry=${retry} />`,
+      html`<${PromptFocus} route=${route} view=${prompts} retry=${retry} />`];
     case "settings": return [html`<${SettingsQueue} route=${route} />`, html`<${SettingsFocus} route=${route} resources=${resources} now=${now} retry=${retry} />`];
     default: return [html`<${NotPorted} screen=${route.screen} />`, null];
   }
 }
 
-export function Shell({ route, snapshot, resources, now, retry, runs }) {
+export function Shell({ route, snapshot, resources, now, retry, runs, prompts }) {
   fixtureRevision.value;
   const actionList = fixture.value;
   const counts = actionList?.counts();
-  const page = route.screen === "run" ? runPage() : route.screen === "triage" ? triagePage() : data[route.screen](route);
-  const [queue, focus] = panels({ route, snapshot, resources, now, retry, runs });
+  const page = route.screen === "run" ? runPage() : route.screen === "triage" ? triagePage() : route.screen === "prompts" ? promptsPage(prompts) : data[route.screen](route);
+  const [queue, focus] = panels({ route, snapshot, resources, now, retry, runs, prompts });
   const parent = route.screen === "triage" && route.path[0]
     ? ["#triage", "Back to triage"]
     : selectedInbox(route) && route.screen === "outbox"
@@ -138,6 +141,7 @@ export function Shell({ route, snapshot, resources, now, retry, runs }) {
     <main class="main">
       <${TopBar} route=${route} snapshot=${snapshot} now=${now} runs=${runs} page=${page} />
       <header class="page-head">
+        ${route.screen === "prompts" ? html`<${PromptCrumbs} route=${route} view=${prompts} />` : null}
         ${route.screen === "board"
           ? html`<div class="head-row"><${BoardHead} route=${route} /><div class="head-tools"><factory-switch></factory-switch>
               ${browserPaired.value ? html`<a class="ops-back" href="/pair">Pair</a>` : null}
