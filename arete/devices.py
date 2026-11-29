@@ -70,7 +70,17 @@ def _load_default_local() -> Device:
     return LOCAL
 
 
+_SAFE_DEVICE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_device_name(name: str) -> str:
+    if not isinstance(name, str) or not name or name in (".", "..") or not _SAFE_DEVICE_NAME.fullmatch(name):
+        raise DeviceError(f"invalid device name: {name!r}")
+    return name
+
+
 def parse_device(name: str, d: dict) -> Device:
+    name = validate_device_name(name)
     if not isinstance(d, dict):
         raise DeviceError(f"device {name}: expected a TOML table")
     kind = d.get("kind", "ssh")
@@ -82,7 +92,7 @@ def parse_device(name: str, d: dict) -> Device:
         raise DeviceError(f"device {name}: an exe device makes a sandbox per run, so its host is the exe.dev "
                           f"lobby; reach a VM you keep with kind = \"ssh\" and host = \"{d['host']}\"")
     template = str(d.get("template") or "")
-    if kind == "proxmox" and not template.isdigit():
+    if kind == "proxmox" and not (template.isascii() and template.isdigit() and int(template) >= 1):
         raise DeviceError(f"device {name}: a proxmox device needs template, the VM id to clone")
     egress = str(d.get("egress") or "")
     if kind == "exe" and egress and egress not in EXE_EGRESS:
@@ -90,11 +100,8 @@ def parse_device(name: str, d: dict) -> Device:
     reach = str(d.get("reach") or "")
     if reach and reach not in ssh.REACHES:
         raise DeviceError(f"device {name}: reach '{reach}' is not one of {', '.join(ssh.REACHES)}")
-    port_raw = d.get("port")
-    if isinstance(port_raw, bool):
-        raise DeviceError(f"device {name}: port must be an integer")
-    port = int(port_raw) if port_raw else None
-    return Device(
+    port = ssh.validate_port(d.get("port"))
+    dev = Device(
         name,
         kind,
         host=str(d.get("host") or (ssh.EXE_LOBBY if kind == "exe" else "")),
@@ -110,6 +117,8 @@ def parse_device(name: str, d: dict) -> Device:
         note=str(d.get("note", "")),
         reach=reach,
     )
+    ssh.validate_device(dev)
+    return dev
 
 
 def parse(data: dict) -> list[Device]:
@@ -193,8 +202,23 @@ def split_devices_toml() -> str | None:
     )
 
 
+def _safe_device_lookup_name(name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or name.startswith(".")
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name)
+    ):
+        raise DeviceError(f"invalid device name: {name!r}")
+    return name
+
+
 def get(name: str) -> Device:
-    wanted = name or LOCAL.name
+    wanted = _safe_device_lookup_name(name or LOCAL.name)
     for d in load():
         if d.name == wanted:
             return d
@@ -206,6 +230,7 @@ def resolve(device: Device | str) -> Device:
 
 
 def version_of(name: str, conn=None) -> str:
+    _safe_device_lookup_name(name)
     file_path = devices_dir() / f"{name}.toml"
     if file_path.is_file():
         digest = hashlib.sha256(file_path.read_bytes()).hexdigest()[:12]
@@ -388,7 +413,10 @@ def home(device: Device | str) -> str:
 def vm_name(label: str) -> str:
     slug = re.sub(r"[^a-z0-9-]+", "-", label.lower()).strip("-")
     room = VM_NAME_CHARS - len(VM_PREFIX)
-    return VM_PREFIX + slug[-room:].lstrip("-")
+    suffix = slug[-room:].lstrip("-")
+    if not suffix:
+        suffix = hashlib.sha256(label.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return VM_PREFIX + suffix
 
 
 def is_vmid_collision(err: BaseException, vmid: int) -> bool:

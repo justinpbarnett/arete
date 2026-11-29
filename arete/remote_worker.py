@@ -4,6 +4,7 @@ import base64
 import contextlib
 import dataclasses
 import hashlib
+import math
 import os
 import re
 import selectors
@@ -78,9 +79,11 @@ def mcp_ask_command() -> list[str]:
     return ["python3", remote_worker_path(), "mcp-ask"]
 
 
+_MAX_SSH_BANNER_BYTES = 65536
+
+
 def remote_socket_path(run_id: str) -> str:
-    if not run_id or not _SAFE_RUN_RE.fullmatch(run_id):
-        raise contract.Problem("invalid_input", f"Invalid run id for socket path: {run_id!r}.")
+    run_id = run_streams.safe_run_id(run_id)
     return f"/tmp/arete-{run_id}.sock"  # noqa: S108
 
 
@@ -93,27 +96,48 @@ def worker_url_for_device(device: ssh.Device, run_id: str) -> str:
     return ""
 
 
-def _device_from_dict(data: object) -> ssh.Device | None:
+def _device_from_dict(data: object, *, strict: bool = False, _depth: int = 0) -> ssh.Device | None:
+    if data is None:
+        return None
     if not isinstance(data, dict):
+        if strict:
+            raise contract.Problem("invalid_input", "device_spec must be an object.")
+        return None
+    if _depth > 8:
+        if strict:
+            raise contract.Problem("invalid_input", "device_spec via chain is too deep.")
         return None
     filtered: dict[str, object] = {}
     for key, val in data.items():
         if key not in _DEVICE_FIELDS:
             continue
         if key == "via":
-            filtered["via"] = _device_from_dict(val) if isinstance(val, dict) else None
+            filtered["via"] = _device_from_dict(val, strict=strict, _depth=_depth + 1) if val is not None else None
         else:
             filtered[key] = val
-    if not filtered.get("name"):
+    if not filtered.get("name") or not isinstance(filtered.get("name"), str):
+        if strict:
+            raise contract.Problem("invalid_input", "device_spec requires name.")
+        return None
+    kind = filtered.get("kind", "local")
+    if kind not in devices.KINDS:
+        if strict:
+            raise contract.Problem("invalid_input", f"Unsupported device kind {kind!r}.")
         return None
     try:
-        return ssh.Device(**filtered)
-    except TypeError:
+        if "port" in filtered:
+            filtered["port"] = ssh.validate_port(filtered["port"])
+        dev = ssh.Device(**filtered)
+        ssh.validate_device(dev)
+        return dev
+    except (TypeError, ValueError, ssh.DeviceError) as exc:
+        if strict:
+            raise contract.Problem("invalid_input", str(exc)) from None
         return None
 
 
 def placements_dir(run_id: str) -> Path:
-    return paths.RUNS_DIR / run_id / "placements"
+    return paths.RUNS_DIR / run_streams.safe_run_id(run_id) / "placements"
 
 
 def placement_meta_file(run_id: str, lease_id: int) -> Path:
@@ -129,11 +153,11 @@ def placement_report_file(run_id: str, lease_id: int) -> Path:
 
 
 def forward_pid_file(run_id: str) -> Path:
-    return paths.RUNS_DIR / run_id / "forward.pid"
+    return paths.RUNS_DIR / run_streams.safe_run_id(run_id) / "forward.pid"
 
 
 def forward_meta_file(run_id: str) -> Path:
-    return paths.RUNS_DIR / run_id / "forward.json"
+    return paths.RUNS_DIR / run_streams.safe_run_id(run_id) / "forward.json"
 
 
 def _save_placement(lease_id: int, run_id: str, data: dict[str, object]) -> None:
@@ -233,6 +257,9 @@ def start_remote_worker(
     engine_sha: str = "",
 ) -> None:
     sha = engine_sha or codebase.STAMP or codebase.load()
+    for val, label in ((worker_url, "worker_url"), (sha, "engine_sha"), (claim_token, "claim_token")):
+        if "\x00" in val or "\r" in val or "\n" in val:
+            raise ssh.DeviceError(f"{device.name}: invalid {label}")
     cmd = (
         f"ARETE_WORKER_URL={shlex.quote(worker_url)} "
         f"ARETE_ENGINE_SHA={shlex.quote(sha)} "
@@ -280,10 +307,19 @@ class ForwardSupervisor:
     def __init__(self, *, poll_interval: float = 0.1) -> None:
         self.poll_interval = max(0.02, float(poll_interval))
         self._lock = threading.RLock()
+        self._lease_locks: dict[int, threading.Lock] = {}
         self._forwards: dict[int, _ForwardEntry] = {}
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def _lock_for_lease(self, lease_id: int) -> threading.Lock:
+        with self._lock:
+            lock = self._lease_locks.get(lease_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._lease_locks[lease_id] = lock
+            return lock
 
     def start(self, *, kill_existing: bool = True, reopen_live: bool = True) -> None:
         if kill_existing:
@@ -336,12 +372,16 @@ class ForwardSupervisor:
         if not paths.RUNS_DIR.is_dir():
             return killed
         for pid_file in sorted(paths.RUNS_DIR.glob("*/forward.pid")):
+            if pid_file.is_symlink():
+                with contextlib.suppress(OSError):
+                    pid_file.unlink(missing_ok=True)
+                continue
             raw = ""
             with contextlib.suppress(OSError):
                 raw = pid_file.read_text(encoding="utf-8").strip()
-            if raw.isdigit():
+            if raw.isascii() and raw.isdigit():
                 pid = int(raw)
-                if pid > 0 and util.pid_alive(pid):
+                if pid > 1 and util.pid_alive(pid):
                     _kill_pid(pid)
                     killed.append(pid)
             with contextlib.suppress(OSError):
@@ -459,20 +499,23 @@ class ForwardSupervisor:
         with selectors.DefaultSelector() as sel:
             for pipe in pipes:
                 sel.register(pipe, selectors.EVENT_READ)
-            while time.monotonic() < deadline:
+            while time.monotonic() < deadline and sel.get_map():
                 remaining = max(0.01, deadline - time.monotonic())
-                events = sel.select(timeout=min(0.1, remaining))
+                timeout_slice = 0.01 if proc.poll() is not None else min(0.1, remaining)
+                events = sel.select(timeout=timeout_slice)
+                if not events and proc.poll() is not None:
+                    break
                 for key, _ in events:
                     chunk = os.read(key.fileobj.fileno(), 4096)
                     if not chunk:
                         sel.unregister(key.fileobj)
                         continue
-                    buf += chunk
+                    buf = (buf + chunk)[-_MAX_SSH_BANNER_BYTES:]
                     text = buf.decode("utf-8", errors="replace")
                     if m := TCP_ALLOCATED_RE.search(text):
-                        return int(m.group(1))
-                if proc.poll() is not None:
-                    break
+                        port = int(m.group(1))
+                        if 1 <= port <= 65535:
+                            return port
         return None
 
     def _write_forward_files(self, entry: _ForwardEntry) -> None:
@@ -532,28 +575,29 @@ class ForwardSupervisor:
         if reach == "tailnet":
             return worker_listener.tailnet_url()
         lid = int(lease_id)
-        with self._lock:
-            existing = self._forwards.get(lid)
-            if existing is not None and existing.proc is not None and existing.proc.poll() is None:
-                return existing.worker_url
-        proc, sock_path, url = self._open_forward_proc(run_id, device, reach)
-        entry = _ForwardEntry(
-            lease_id=lid,
-            run_id=run_id,
-            device=device,
-            reach=reach,
-            socket_path=sock_path,
-            proc=proc,
-            pid=int(proc.pid),
-            worker_url=url,
-        )
-        with self._lock:
-            old = self._forwards.get(lid)
-            self._forwards[lid] = entry
-        if old is not None and old is not entry:
-            self._close_forward(old, remove_socket=False)
-        self._write_forward_files(entry)
-        return url
+        with self._lock_for_lease(lid):
+            with self._lock:
+                existing = self._forwards.get(lid)
+                if existing is not None and existing.proc is not None and existing.proc.poll() is None:
+                    return existing.worker_url
+            proc, sock_path, url = self._open_forward_proc(run_id, device, reach)
+            entry = _ForwardEntry(
+                lease_id=lid,
+                run_id=run_id,
+                device=device,
+                reach=reach,
+                socket_path=sock_path,
+                proc=proc,
+                pid=int(proc.pid),
+                worker_url=url,
+            )
+            with self._lock:
+                old = self._forwards.get(lid)
+                self._forwards[lid] = entry
+            if old is not None and old is not entry:
+                self._close_forward(old, remove_socket=False)
+            self._write_forward_files(entry)
+            return url
 
     def reconcile_once(self) -> None:
         with self._lock:
@@ -562,47 +606,52 @@ class ForwardSupervisor:
         now_mono = time.monotonic()
 
         for lid, entry in tracked:
-            row = device_store.lease_get(lid)
-            lease_ended = row is None or row["released"] is not None or str(row["expires"]) < now_iso
-            if lease_ended:
+            with self._lock_for_lease(lid):
                 with self._lock:
-                    cur = self._forwards.get(lid)
-                    if cur is entry:
-                        self._forwards.pop(lid, None)
-                self._close_forward(entry, remove_socket=True)
-                continue
+                    if self._forwards.get(lid) is not entry:
+                        continue
+                row = device_store.lease_get(lid)
+                lease_ended = row is None or row["released"] is not None or str(row["expires"]) < now_iso
+                if lease_ended:
+                    with self._lock:
+                        cur = self._forwards.get(lid)
+                        if cur is entry:
+                            self._forwards.pop(lid, None)
+                        self._lease_locks.pop(lid, None)
+                    self._close_forward(entry, remove_socket=True)
+                    continue
 
-            proc = entry.proc
-            if proc is not None and proc.poll() is None:
+                proc = entry.proc
+                if proc is not None and proc.poll() is None:
+                    entry.retry_idx = 0
+                    entry.next_retry_at = 0.0
+                    continue
+
+                if now_mono < entry.next_retry_at:
+                    continue
+
+                if proc is not None:
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            with contextlib.suppress(OSError):
+                                pipe.close()
+                    entry.proc = None
+
+                try:
+                    new_proc, sock_path, url = self._open_forward_proc(entry.run_id, entry.device, entry.reach)
+                except (ssh.DeviceError, OSError):
+                    delay = BACKOFF[min(entry.retry_idx, len(BACKOFF) - 1)]
+                    entry.retry_idx += 1
+                    entry.next_retry_at = time.monotonic() + delay
+                    continue
+
+                entry.proc = new_proc
+                entry.pid = int(new_proc.pid)
+                entry.socket_path = sock_path
+                entry.worker_url = url
                 entry.retry_idx = 0
                 entry.next_retry_at = 0.0
-                continue
-
-            if now_mono < entry.next_retry_at:
-                continue
-
-            if proc is not None:
-                for pipe in (proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        with contextlib.suppress(OSError):
-                            pipe.close()
-                entry.proc = None
-
-            try:
-                new_proc, sock_path, url = self._open_forward_proc(entry.run_id, entry.device, entry.reach)
-            except (ssh.DeviceError, OSError):
-                delay = BACKOFF[min(entry.retry_idx, len(BACKOFF) - 1)]
-                entry.retry_idx += 1
-                entry.next_retry_at = time.monotonic() + delay
-                continue
-
-            entry.proc = new_proc
-            entry.pid = int(new_proc.pid)
-            entry.socket_path = sock_path
-            entry.worker_url = url
-            entry.retry_idx = 0
-            entry.next_retry_at = 0.0
-            self._write_forward_files(entry)
+                self._write_forward_files(entry)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -656,18 +705,29 @@ def http_place_step(
     try_no: int,
     body: dict[str, object],
 ) -> dict[str, object]:
+    run_id = run_streams.safe_run_id(run_id)
     if try_no < 1:
         raise contract.Problem("invalid_input", "try must be >= 1.")
+    if "\x00" in node or any(ord(c) < 0x20 or ord(c) == 0x7F for c in node):
+        raise contract.Problem("invalid_input", "node contains invalid control characters.")
     argv_raw = body.get("argv")
-    if not isinstance(argv_raw, list) or not argv_raw or not all(isinstance(x, str) for x in argv_raw):
-        raise contract.Problem("invalid_input", "argv must be a non-empty list of strings.")
+    if not isinstance(argv_raw, list) or not argv_raw or not all(isinstance(x, str) and "\x00" not in x for x in argv_raw):
+        raise contract.Problem("invalid_input", "argv must be a non-empty list of strings without null bytes.")
     argv = list(argv_raw)
     cwd = str(body.get("cwd") or "~")
+    if "\x00" in cwd:
+        raise contract.Problem("invalid_input", "cwd cannot contain null bytes.")
     raw_env = body.get("env")
-    env_map = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+    env_map: dict[str, str] = {}
+    if isinstance(raw_env, dict):
+        for k, v in raw_env.items():
+            ks, vs = str(k), str(v)
+            if not ks or "=" in ks or "\x00" in ks or "\x00" in vs:
+                raise contract.Problem("invalid_input", f"Invalid env entry {ks!r}.")
+            env_map[ks] = vs
 
     device_name = str(body.get("device") or "").strip()
-    dev = _device_from_dict(body.get("device_spec"))
+    dev = _device_from_dict(body.get("device_spec"), strict=True)
     if dev is None:
         if not device_name:
             raise contract.Problem("invalid_input", "device is required.")
@@ -697,8 +757,16 @@ def http_place_step(
     step_id = int(body["step_id"]) if body.get("step_id") is not None else None
     stream = str(body.get("stream") or (f"record:{step_id}" if step_id is not None else f"record:{record.slug(node)}-{try_no}"))
     filename = str(body.get("filename") or "")
+    if "\x00" in filename or "\x00" in stream:
+        raise contract.Problem("invalid_input", "stream and filename cannot contain null bytes.")
     leaf = str(body.get("leaf") or f"{record.slug(node)}-{try_no}")
-    timeout = float(body.get("timeout") or 1800.0)
+    raw_timeout = body.get("timeout")
+    try:
+        timeout = float(1800.0 if raw_timeout is None else raw_timeout)
+    except (TypeError, ValueError):
+        raise contract.Problem("invalid_input", "timeout must be a positive finite number.") from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise contract.Problem("invalid_input", "timeout must be a positive finite number.")
     merge_stderr = bool(body.get("merge_stderr", False))
     settle_answer = bool(body.get("settle_answer", False))
     ask_owner = bool(body.get("ask_owner", False))
@@ -708,14 +776,17 @@ def http_place_step(
             ask_owner = True
 
     base_name = dev.turns or f"{foundation.schema_metadata()['instance_tag']}-{run_id}"
-    turn_dir = f"{dev.dir.rstrip('/')}/.arete/turns/{device_turns.component(base_name)}/{device_turns.component(leaf)}"
+    try:
+        turn_dir = f"{dev.dir.rstrip('/')}/.arete/turns/{device_turns.component(base_name)}/{device_turns.component(leaf)}"
+        dev_ver = devices.version_of(dev.name)
+    except (ValueError, devices.DeviceError) as exc:
+        raise contract.Problem("invalid_input", str(exc)) from None
     retain_turn = bool(dev.turns)
 
     actor = f"run:{run_id}/{node}"
     now = util.now()
     created = util.iso(now)
     expires = util.iso(now + timedelta(seconds=leases.TTL_SECONDS))
-    dev_ver = devices.version_of(dev.name)
 
     with principals.acting(actor), event_store.request_scope(f"lease:{lease_id}"), foundation.tx(fenced=False) as c:
         leases._check_lease_fence_in_tx(c, lease_id, epoch, run_id)

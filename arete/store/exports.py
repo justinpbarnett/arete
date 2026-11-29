@@ -15,6 +15,8 @@ TABLES = {"exports": "kept"}
 PATHS: list[tuple[str, str, str]] = []
 PATH_ROOTS = frozenset({"state", "config", "worktrees", "repo"})
 EXPORT_ID = re.compile(r"^(?:EX-)?([1-9][0-9]{0,17})$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MAX_SQLITE_INT = (1 << 63) - 1
 OPEN_OUTBOX_KINDS = ("push", "pr", "digest")
 OPEN_OUTBOX_STATES = ("draft", "edited", "approved", "held", "failed")
 
@@ -31,7 +33,7 @@ def parse_id(value: str | int) -> int:
     if isinstance(value, bool):
         raise ValueError("invalid export id")
     if isinstance(value, int):
-        if value <= 0:
+        if value <= 0 or value > _MAX_SQLITE_INT:
             raise ValueError("invalid export id")
         return value
     if not isinstance(value, str):
@@ -126,7 +128,7 @@ def get(export_id: str | int, *, connect=foundation.reader) -> dict | None:
 
 
 def is_export_blob(sha256: str, *, connect=foundation.reader) -> bool:
-    if not sha256:
+    if not isinstance(sha256, str) or not sha256 or "\x00" in sha256:
         return False
     try:
         with connect() as c:
@@ -180,6 +182,8 @@ def registered_paths(store_dir: Path | None = None) -> list[tuple[str, str, str]
                 ):
                     raise ValueError(f"{path.name}: invalid PATHS entry {item!r}")
                 table, column, root = item
+                if not _IDENT_RE.fullmatch(table) or not _IDENT_RE.fullmatch(column):
+                    raise ValueError(f"{path.name}: PATHS entry {item!r} must use valid SQL identifiers")
                 if root not in PATH_ROOTS:
                     raise ValueError(f"{path.name}: PATHS root {root!r} must be one of {sorted(PATH_ROOTS)}")
                 found.append((table, column, root))
@@ -187,6 +191,8 @@ def registered_paths(store_dir: Path | None = None) -> list[tuple[str, str, str]
 
 
 def _row_label_column(conn: sqlite3.Connection, table: str) -> str:
+    if not _IDENT_RE.fullmatch(table):
+        raise ValueError(f"invalid table identifier: {table!r}")
     cols = {r[1] for r in conn.execute(f"PRAGMA table_info({foundation.quoted(table)})")}
     for candidate in ("id", "run_id", "name", "workspace", "ref"):
         if candidate in cols:
@@ -198,6 +204,8 @@ def non_relative_path_values(conn: sqlite3.Connection) -> list[str]:
     """Return descriptions like 'runs.log of <run id>' for any PATHS entry that is absolute or starts with ~."""
     bad: list[str] = []
     for table, column, _root in registered_paths():
+        if not _IDENT_RE.fullmatch(table) or not _IDENT_RE.fullmatch(column):
+            raise ValueError(f"invalid PATHS identifier: {table!r}.{column!r}")
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
             (table,),

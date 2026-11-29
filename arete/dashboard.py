@@ -1376,10 +1376,13 @@ def post_run(handler, rest, query):
         result = tasks.answer(str(started.get("issue") or ""), started.get("repo") or "", started["id"],
                               started["status"], "started")
     elif action.startswith("steps/"):
+        raw_set = body.get("set")
+        if raw_set is not None and not isinstance(raw_set, dict):
+            raise Refusal(400, "set must be a JSON object.")
         started = api.mutation("run.step", {
             "run": run_id,
             "node": action[len("steps/"):],
-            "set": body.get("set") or {},
+            "set": raw_set or {},
             **({"base_version": base_version} if base_version is not None else {}),
         }, None)["run"]
         result = tasks.answer(str(started.get("issue") or ""), started.get("repo") or "", started["id"],

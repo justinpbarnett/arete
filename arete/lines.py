@@ -282,6 +282,10 @@ def _validate_bool_flag(value: object, field: str) -> bool:
     raise ValidationError(field, "must be a boolean or 0/1")
 
 
+_MIN_INT64 = -(1 << 63)
+_MAX_INT64 = (1 << 63) - 1
+
+
 def _validate_int_or_none(value: object, field: str, *, minimum: int | None = None, maximum: int | None = None) -> int | None:
     if value is None:
         return None
@@ -449,7 +453,7 @@ def _validate_project_image(image: dict) -> dict:
         "id": _validate_id(image.get("id")),
         "name": _validate_nonempty_str(image.get("name"), "name"),
         "repo": _validate_str(image.get("repo", ""), "repo"),
-        "priority": _validate_int_or_none(image.get("priority"), "priority"),
+        "priority": _validate_int_or_none(image.get("priority"), "priority", minimum=_MIN_INT64, maximum=_MAX_INT64),
         "rank": _validate_rank(image.get("rank")),
         "archived": _validate_bool_flag(image.get("archived", False), "archived"),
     }
@@ -599,8 +603,8 @@ def _validate_line_image(conn, image: dict, *, cfg: config.Config) -> dict:
     )
     if concurrency is None:
         raise ValidationError("concurrency", f"must be between 1 and {settings.PARALLEL_MAX}")
-    wip_limit = _validate_int_or_none(image.get("wip_limit"), "wip_limit", minimum=1)
-    priority = _validate_int_or_none(image.get("priority"), "priority")
+    wip_limit = _validate_int_or_none(image.get("wip_limit"), "wip_limit", minimum=1, maximum=_MAX_INT64)
+    priority = _validate_int_or_none(image.get("priority"), "priority", minimum=_MIN_INT64, maximum=_MAX_INT64)
     paused = _validate_bool_flag(image.get("paused", False), "paused")
     paused_why = _validate_str(image.get("paused_why", ""), "paused_why")
     if paused and not paused_why.strip():

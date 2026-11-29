@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import math
 import os
 import socket
 import socketserver
@@ -19,6 +20,17 @@ from .store import tokens as token_store
 
 WORKER_HOST = "127.0.0.1"
 MAX_MEMBER_BYTES = 16 * 1024 * 1024
+WORKER_SOCKET_TIMEOUT = 30.0
+MAX_QUERY_FIELDS = 64
+MAX_INT_VALUE = 2**53 - 1
+ATTEMPT_ALLOWED_OPERATIONS = frozenset((
+    "lease.get",
+    "lease.heartbeat",
+    "lease.release",
+    "run.get",
+    "run.append",
+    "step.report",
+))
 WORKER_OPERATIONS = frozenset((
     "lease.claim",
     "lease.heartbeat",
@@ -45,6 +57,7 @@ _ACTIVE_TAILNET_URL: str = ""
 class WorkerServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def server_bind(self) -> None:
         socketserver.TCPServer.server_bind(self)
@@ -76,12 +89,58 @@ class TlsWorkerServer(WorkerServer):
         except OSError:
             return
         try:
-            secure.settimeout(None)
+            secure.settimeout(WORKER_SOCKET_TIMEOUT)
             self.RequestHandlerClass(secure, client_address, self)
         finally:
             with contextlib.suppress(OSError):
                 secure.shutdown(socket.SHUT_RDWR)
             secure.close()
+
+
+def _valid_loopback_http_url(url: str) -> bool:
+    if not url or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "http"
+        and parsed.hostname == WORKER_HOST
+        and not parsed.username
+        and not parsed.password
+        and parsed.port is not None
+        and 1 <= parsed.port <= 65535
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def _valid_tailnet_https_url(url: str) -> bool:
+    if not url or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and bool(parsed.hostname)
+        and not parsed.username
+        and not parsed.password
+        and port is not None
+        and 1 <= port <= 65535
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def _valid_host_label(host: object) -> str:
+    text = str(host or "").strip()
+    if not text or any(ord(c) < 0x20 or ord(c) == 0x7F or c in "/@?#\\ " for c in text):
+        return ""
+    return text
 
 
 def current_url() -> str:
@@ -93,7 +152,7 @@ def current_url() -> str:
         return ""
     pid = data.get("pid")
     url = str(data.get("url") or "").strip()
-    if pid and util.pid_alive(pid) and url.startswith("http://127.0.0.1:"):
+    if pid and util.pid_alive(pid) and _valid_loopback_http_url(url):
         if {k: data.get(k) for k in ("state", "config")} == paths.state_and_config():
             return url
     return ""
@@ -119,18 +178,18 @@ def tailnet_url() -> str:
     if isinstance(data, dict):
         pid = data.get("pid")
         turl = str(data.get("tailnet_url") or "").strip()
-        if pid and util.pid_alive(pid) and turl.startswith("https://"):
+        if pid and util.pid_alive(pid) and _valid_tailnet_https_url(turl):
             if {k: data.get(k) for k in ("state", "config")} == paths.state_and_config():
                 return turl
     node = None
     with contextlib.suppress(OSError, RuntimeError):
         node = tailnet.this_node()
-    if node is not None and node.name:
-        return f"https://{node.name}:{paths.WORKER_PORT}"
+    if node is not None and (node_name := _valid_host_label(node.name)):
+        return f"https://{node_name}:{paths.WORKER_PORT}"
     srv = util.read_json(paths.SERVER_FILE, None)
-    if isinstance(srv, dict) and srv.get("host"):
+    if isinstance(srv, dict) and (srv_host := _valid_host_label(srv.get("host"))):
         if {k: srv.get(k) for k in ("state", "config")} == paths.state_and_config():
-            return f"https://{srv['host']}:{paths.WORKER_PORT}"
+            return f"https://{srv_host}:{paths.WORKER_PORT}"
     return ""
 
 
@@ -153,12 +212,24 @@ def _parse_lease_epoch(header_val: str | None) -> tuple[int, int]:
     return int(m.group(1)), int(m.group(2))
 
 
+def _parse_positive_int(raw: object, label: str) -> int:
+    if isinstance(raw, bool):
+        raise contract.Problem("invalid_input", f"{label} must be a positive integer.")
+    text = str(raw if raw is not None else "").strip()
+    if not text or len(text) > 16 or not (text.isascii() and text.isdigit()):
+        raise contract.Problem("invalid_input", f"{label} must be a positive integer.")
+    value = int(text)
+    if value < 1 or value > MAX_INT_VALUE:
+        raise contract.Problem("invalid_input", f"{label} must be between 1 and {MAX_INT_VALUE}.")
+    return value
+
+
 def _ask_label_step_and_try(cred: token_store.Credential) -> tuple[str, int]:
     prefix = f"ask:{cred.run_id or ''}:"
     if cred.label.startswith(prefix):
         rest = cred.label[len(prefix):]
         step_part, sep, try_part = rest.rpartition(":")
-        if sep and try_part.isdigit():
+        if sep and try_part.isascii() and try_part.isdigit() and len(try_part) <= 16:
             return step_part, max(1, int(try_part))
         return rest, 1
     return "", 1
@@ -182,6 +253,11 @@ class WorkerHandler(BaseHTTPRequestHandler):
     server_version = "arete-worker"
     sys_version = ""
 
+    def setup(self) -> None:
+        super().setup()
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(WORKER_SOCKET_TIMEOUT)
+
     def log_message(self, format: str, *args: object) -> None:
         return
 
@@ -192,8 +268,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Arete-API", contract.VERSION)
-        if seq:
-            self.send_header("Arete-Seq", seq)
+        if seq and not any(ch in str(seq) for ch in ("\r", "\n", "\x00")):
+            self.send_header("Arete-Seq", str(seq))
         self.end_headers()
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             self.wfile.write(raw)
@@ -225,7 +301,14 @@ class WorkerHandler(BaseHTTPRequestHandler):
         started = time.monotonic()
         split = urlsplit(self.path)
         path = split.path
-        query = {k: v[-1] for k, v in parse_qs(split.query, keep_blank_values=True).items()}
+        try:
+            query = {
+                k: v[-1]
+                for k, v in parse_qs(split.query, keep_blank_values=True, max_num_fields=MAX_QUERY_FIELDS).items()
+            }
+        except ValueError:
+            self._send_problem(400, "invalid_input", "Too many query parameters.")
+            return
         matched = contract.match(method, path)
         if matched is None:
             self._send_problem(404, "not_found", f"No route {method} {path}.")
@@ -265,6 +348,10 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 step_hdr = self.headers.get("X-Arete-Step")
                 cred = token_store.resolve(bearer, kinds=("ask",), step=step_hdr)
                 _assert_ask_lease_live(cred)
+                lbl_step, lbl_try = _ask_label_step_and_try(cred)
+                if step_hdr is not None and lbl_step and step_hdr.strip() != lbl_step:
+                    self._send_problem(403, "forbidden", "Ask token step header does not match bound step.")
+                    return
                 if name == "run.get":
                     target = unquote(path_params.get("id", ""))
                     if not cred.run_id or target != cred.run_id:
@@ -281,15 +368,27 @@ class WorkerHandler(BaseHTTPRequestHandler):
                     self._send_problem(422, "validation", "Ask token may raise only an ask item.")
                     return
                 ask_obj = dict(body["ask"])
-                target_run = str(body.get("run_id") or ask_obj.get("run") or cred.run_id or "").strip()
-                if not cred.run_id or target_run != cred.run_id:
+                if not cred.run_id:
+                    self._send_problem(403, "forbidden", "Ask token has no bound run.")
+                    return
+                if body.get("run_id") and str(body["run_id"]).strip() != cred.run_id:
                     self._send_problem(403, "forbidden", "Ask token may raise asks only for its own run.")
                     return
-                lbl_step, lbl_try = _ask_label_step_and_try(cred)
-                if lbl_step and not ask_obj.get("step"):
+                if ask_obj.get("run") and str(ask_obj["run"]).strip() != cred.run_id:
+                    self._send_problem(403, "forbidden", "Ask token may raise asks only for its own run.")
+                    return
+                if lbl_step:
+                    if ask_obj.get("step") and str(ask_obj["step"]).strip() != lbl_step:
+                        self._send_problem(403, "forbidden", "Ask token may raise asks only for its bound step.")
+                        return
                     ask_obj["step"] = lbl_step
-                if not ask_obj.get("try"):
-                    ask_obj["try"] = lbl_try
+                if ask_obj.get("try") is not None:
+                    req_try = _parse_positive_int(ask_obj["try"], "ask.try")
+                    if req_try != lbl_try:
+                        self._send_problem(403, "forbidden", "Ask token may raise asks only for its bound attempt.")
+                        return
+                ask_obj["try"] = lbl_try
+                ask_obj["run"] = cred.run_id
                 payload = {**body, "run_id": cred.run_id, "ask": ask_obj}
                 via = f"lease:{cred.lease_id}" if cred.lease_id else f"token:{cred.id}"
                 with principals.acting(cred.actor), event_store.request_scope(via):
@@ -301,8 +400,15 @@ class WorkerHandler(BaseHTTPRequestHandler):
 
             cred = token_store.resolve(bearer, kinds=("lease",), lease_header=lease_hdr)
             hdr_lease, hdr_epoch = _parse_lease_epoch(lease_hdr)
-            if cred.lease_id != hdr_lease:
+            if cred.lease_id != hdr_lease or cred.lease_id is None:
                 raise token_store.InvalidCredential()
+
+            from . import remote_worker
+
+            placement = remote_worker.placement_for_lease(cred.lease_id, cred.run_id or "")
+            if placement is not None and name not in ATTEMPT_ALLOWED_OPERATIONS:
+                self._send_problem(403, "forbidden", f"Operation {name} is not permitted for a step placement lease.")
+                return
 
             if name == "lease.get":
                 target = unquote(path_params.get("lease", ""))
@@ -333,9 +439,10 @@ class WorkerHandler(BaseHTTPRequestHandler):
                     size = api_http.content_length(self.headers, required=True)
                     raw_blob = api_http.read_body(self.rfile, size, MAX_MEMBER_BYTES)
                     stream_name = str(query.get("stream") or self.headers.get("X-Arete-Stream") or "").strip()
-                    raw_seq_str = str(query.get("seq") or self.headers.get("X-Arete-Seq") or "").strip()
-                    if not raw_seq_str.isdigit():
-                        raise contract.Problem("invalid_input", "Record member append requires integer seq.")
+                    if placement is not None and placement.get("stream") and stream_name != str(placement["stream"]):
+                        self._send_problem(403, "forbidden", "Placement lease may append only to its assigned stream.")
+                        return
+                    raw_seq = _parse_positive_int(query.get("seq") or self.headers.get("X-Arete-Seq"), "seq")
                     filename = str(query.get("filename") or self.headers.get("X-Arete-Filename") or "").strip()
                     node_name = str(query.get("node") or self.headers.get("X-Arete-Node") or "worker").strip()
                     result = run_streams.http_append(
@@ -344,7 +451,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                         target_run,
                         stream=stream_name,
                         raw_member=raw_blob,
-                        raw_seq=int(raw_seq_str),
+                        raw_seq=raw_seq,
                         filename=filename,
                         node=node_name,
                     )
@@ -353,11 +460,15 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 values = {**body, **{k: unquote(v) for k, v in path_params.items()}}
                 contract.validate(values, op["input"])
+                stream_name = str(values.get("stream") or "")
+                if placement is not None and placement.get("stream") and stream_name != str(placement["stream"]):
+                    self._send_problem(403, "forbidden", "Placement lease may append only to its assigned stream.")
+                    return
                 result = run_streams.http_append(
                     cred.lease_id,
                     hdr_epoch,
                     target_run,
-                    stream=str(values.get("stream") or ""),
+                    stream=stream_name,
                     items=values.get("items") or (),
                     filename=str(values.get("filename") or ""),
                     node=str(values.get("node") or "worker"),
@@ -374,23 +485,19 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 if not cred.run_id or target_run != cred.run_id:
                     self._send_problem(403, "forbidden", "Lease token may report steps only for its own run.")
                     return
-                raw_try = str(values["try"])
-                if not raw_try.isdigit() or int(raw_try) < 1:
-                    raise contract.Problem("invalid_input", "try path parameter must be a positive integer.")
+                try_val = _parse_positive_int(values["try"], "try")
                 result = run_streams.http_step_report(
                     cred.lease_id,
                     hdr_epoch,
                     target_run,
                     str(values["node"]),
-                    int(raw_try),
+                    try_val,
                     values,
                 )
                 self._send_json(200, result, seq=result.get("seq"))
                 return
 
             if name == "step.place":
-                from . import remote_worker
-
                 body = self._read_json_body()
                 values = {**body, **{k: unquote(v) for k, v in path_params.items()}}
                 contract.validate(values, op["input"])
@@ -398,15 +505,13 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 if not cred.run_id or target_run != cred.run_id:
                     self._send_problem(403, "forbidden", "Lease token may place steps only for its own run.")
                     return
-                raw_try = str(values["try"])
-                if not raw_try.isdigit() or int(raw_try) < 1:
-                    raise contract.Problem("invalid_input", "try path parameter must be a positive integer.")
+                try_val = _parse_positive_int(values["try"], "try")
                 result = remote_worker.http_place_step(
                     cred.lease_id,
                     hdr_epoch,
                     target_run,
                     str(values["node"]),
-                    int(raw_try),
+                    try_val,
                     values,
                 )
                 self._send_json(op["success_status"], result, seq=result.get("seq"))
@@ -459,9 +564,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 values = {**body, **{k: unquote(v) for k, v in path_params.items()}}
                 contract.validate(values, op["input"])
-                raw_item = str(values["item"])
-                if not raw_item.isdigit():
-                    raise contract.Problem("invalid_input", "Queue item id must be an integer.")
+                item_val = _parse_positive_int(values["item"], "item")
                 if not cred.run_id:
                     self._send_problem(403, "forbidden", "Lease token has no bound run.")
                     return
@@ -469,7 +572,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                     cred.lease_id,
                     hdr_epoch,
                     cred.run_id,
-                    int(raw_item),
+                    item_val,
                     node=str(values.get("node") or "worker"),
                 )
                 self._send_json(200, result, seq=result.get("seq"))
@@ -494,6 +597,12 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 if not cred.run_id:
                     self._send_problem(403, "forbidden", "Lease token has no bound run.")
                     return
+                if body.get("run_id") and str(body["run_id"]).strip() != cred.run_id:
+                    self._send_problem(403, "forbidden", "Lease token may raise inbox items only for its own run.")
+                    return
+                if isinstance(body.get("ask"), dict) and body["ask"].get("run") and str(body["ask"]["run"]).strip() != cred.run_id:
+                    self._send_problem(403, "forbidden", "Lease token may raise asks only for its own run.")
+                    return
                 actor = f"run:{cred.run_id}/worker"
                 with principals.acting(actor), event_store.request_scope(f"lease:{cred.lease_id}"):
                     with foundation.reader() as rc:
@@ -515,7 +624,13 @@ class WorkerHandler(BaseHTTPRequestHandler):
             if name == "lease.heartbeat":
                 wait_pref = api.prefer_wait(self, default=0.0, maximum=leases.HEARTBEAT_HOLD_SECONDS)
                 hold_seconds = values.get("hold_seconds")
-                effective_hold = float(hold_seconds) if hold_seconds is not None else wait_pref
+                if hold_seconds is not None:
+                    eff_val = float(hold_seconds)
+                    if not math.isfinite(eff_val) or eff_val < 0:
+                        raise contract.Problem("invalid_input", "hold_seconds must be a finite non-negative number.")
+                    effective_hold = eff_val
+                else:
+                    effective_hold = wait_pref
                 result = leases.http_heartbeat(
                     cred.lease_id,
                     hdr_epoch,
@@ -528,11 +643,13 @@ class WorkerHandler(BaseHTTPRequestHandler):
 
             if name == "lease.release":
                 raw_streams = values.get("streams")
-                declared_streams = (
-                    {str(k): int(v) for k, v in raw_streams.items()}
-                    if isinstance(raw_streams, dict)
-                    else None
-                )
+                declared_streams = None
+                if isinstance(raw_streams, dict):
+                    declared_streams = {}
+                    for k, v in raw_streams.items():
+                        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                            raise contract.Problem("invalid_input", f"Stream seq for {k!r} must be a non-negative integer.")
+                        declared_streams[str(k)] = v
                 result = leases.http_release(
                     cred.lease_id,
                     hdr_epoch,

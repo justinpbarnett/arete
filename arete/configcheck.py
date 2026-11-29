@@ -5,7 +5,7 @@ import shutil
 import tempfile
 import tomllib
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import (
     adw,
@@ -982,6 +982,28 @@ def find_delete_references(kind: str, name: str, config_dir: Path | None = None)
     return sorted(refs)
 
 
+_FORBIDDEN_CONFIG_TOP = frozenset((".git", "secrets", "hooks", "verification-authority"))
+
+
+def validate_config_rel(rel: str, root: Path | None = None) -> str:
+    """Validate that rel is a safe relative path within the config root."""
+    if not isinstance(rel, str) or not rel.strip():
+        raise ValueError("config path must be a non-empty relative path")
+    if "\x00" in rel or "\\" in rel or rel.startswith("/"):
+        raise ValueError(f"invalid config path {rel!r}")
+    parts = PurePosixPath(rel).parts
+    if not parts or any(part in ("", ".", "..") for part in parts) or ":" in parts[0]:
+        raise ValueError(f"invalid config path traversal {rel!r}")
+    if parts[0] in _FORBIDDEN_CONFIG_TOP:
+        raise ValueError(f"config path {rel!r} targets protected directory {parts[0]!r}")
+    if root is not None:
+        resolved_root = root.resolve()
+        candidate = (resolved_root / rel).resolve()
+        if not candidate.is_relative_to(resolved_root):
+            raise ValueError(f"config path {rel!r} escapes config directory")
+    return rel
+
+
 def _overlay_config_dir(base_dir: Path, path: str, raw_bytes: bytes | None, dest: Path) -> None:
     if base_dir.is_dir():
         shutil.copytree(
@@ -990,7 +1012,10 @@ def _overlay_config_dir(base_dir: Path, path: str, raw_bytes: bytes | None, dest
             dirs_exist_ok=True,
             ignore=shutil.ignore_patterns(".git", "secrets", "hooks", "verification-authority", "*.tmp", "*.arete-tmp"),
         )
-    target = dest / path
+    if not path:
+        return
+    validate_config_rel(path, dest)
+    target = (dest / path).resolve()
     if raw_bytes is None:
         if target.is_file():
             target.unlink()
@@ -1221,6 +1246,12 @@ def check(
     warnings: list[dict[str, str]] = []
     gate = "B"
     exposes: list[str] = []
+    if path:
+        try:
+            validate_config_rel(path, root)
+        except ValueError as error:
+            stages.append(_stage("parse", False, [str(error)]))
+            return {"validator": VALIDATOR, "ok": False, "stages": stages, "gate": gate, "exposes": exposes, "warnings": warnings}
 
     if body is None:
         stages.append(_stage("parse", True, [], ["delete file"]))

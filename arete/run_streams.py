@@ -3,8 +3,10 @@ from __future__ import annotations
 import base64
 import fcntl
 import gzip
+import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -12,7 +14,7 @@ import sqlite3
 import threading
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from datetime import timedelta
 from pathlib import Path
@@ -29,14 +31,45 @@ from .store import runs as run_store
 from .store import tokens as token_store
 
 MEMBER_MEDIA_TYPE = "application/x-arete-member+gzip"
+MAX_DECOMPRESSED_MEMBER_BYTES = 32 * 1024 * 1024
 FEED_OUTPUT_LINES = 2000
 FEED_LINE_CHARS = 500
 BATCH_LIMIT = 250
 ASK_TOKEN_MINUTES = 60
 _SAFE_RECORD_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_RUN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_LINE_BREAK_RE = re.compile(r"[\r\n\x0b\x0c\x85\u2028\u2029]+")
+_PROTECTED_RUN_FIELDS = frozenset({"id", "host", "lease_id", "kind", "started", "end_reason"})
+_PROTECTED_NOTE_FIELDS = _PROTECTED_RUN_FIELDS | frozenset({"status"})
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _STREAM_COND = threading.Condition()
 _STREAM_GEN: dict[str, int] = {}
 _BEFORE_FEED_COMMIT = None
+
+
+def safe_run_id(run_id: object) -> str:
+    if not isinstance(run_id, str) or not run_id or run_id in (".", "..") or not _SAFE_RUN_RE.fullmatch(run_id):
+        raise contract.Problem("invalid_input", f"Invalid run id {run_id!r}.")
+    runs_root = paths.RUNS_DIR.resolve()
+    candidate = (paths.RUNS_DIR / run_id).resolve()
+    if not candidate.is_relative_to(runs_root) or candidate == runs_root:
+        raise contract.Problem("invalid_input", f"Run id escapes runs root: {run_id!r}.")
+    return run_id
+
+
+def sanitize_single_line(text: str) -> str:
+    return _LINE_BREAK_RE.sub(" ", text.replace("\x00", ""))
+
+
+def _has_control(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _require_same_run(value: object, run_id: str, label: str) -> None:
+    if value is None or value == "":
+        return
+    if str(value).strip() != run_id:
+        raise contract.Problem("forbidden", f"Lease token may act only on its own run ({label}).")
 
 
 def _current_gen(run_id: str) -> int:
@@ -81,18 +114,28 @@ def validate_gzip_members(blob: bytes) -> list[str]:
         raise contract.Problem("invalid_input", "Record payload must be a complete gzip member.")
     pos = 0
     total = len(blob)
+    total_decompressed = 0
     lines: list[str] = []
     while pos < total:
         if total - pos < 18 or blob[pos:pos + 2] != b"\x1f\x8b":
             raise contract.Problem("invalid_input", "Truncated or invalid gzip member header.")
         dec = zlib.decompressobj(wbits=31)
+        remaining = MAX_DECOMPRESSED_MEMBER_BYTES - total_decompressed
+        if remaining <= 0:
+            raise contract.Problem("body_too_large", "Decompressed gzip payload exceeds maximum allowed size.")
         try:
-            data = dec.decompress(blob[pos:])
-            data += dec.flush()
+            data = dec.decompress(blob[pos:], max_length=remaining + 1)
+            if len(data) > remaining or dec.unconsumed_tail:
+                raise contract.Problem("body_too_large", "Decompressed gzip member exceeds maximum allowed size.")
+            tail = dec.flush(remaining - len(data) + 1)
+            if len(data) + len(tail) > remaining or dec.unconsumed_tail:
+                raise contract.Problem("body_too_large", "Decompressed gzip member exceeds maximum allowed size.")
+            data += tail
         except zlib.error as exc:
             raise contract.Problem("invalid_input", f"Corrupt gzip member: {exc}") from None
         if not dec.eof:
             raise contract.Problem("invalid_input", "Truncated gzip member.")
+        total_decompressed += len(data)
         consumed = (total - pos) - len(dec.unused_data)
         if consumed <= 0:
             raise contract.Problem("invalid_input", "Invalid gzip member length.")
@@ -103,54 +146,93 @@ def validate_gzip_members(blob: bytes) -> list[str]:
     return lines
 
 
-def _count_gzip_members(path: Path) -> int:
-    if not path.is_file():
+def _count_gzip_members_bytes(blob: bytes) -> int:
+    if not blob:
         return 0
-    source = record.AppendedLines(path, compressed=True)
-    return sum(1 for _ in source.read_members(final=True))
+    view = memoryview(blob)
+    pos = 0
+    total = len(blob)
+    count = 0
+    while pos < total:
+        dec = zlib.decompressobj(wbits=31)
+        try:
+            dec.decompress(view[pos:])
+            dec.flush()
+        except zlib.error:
+            break
+        if not dec.eof:
+            break
+        consumed = (total - pos) - len(dec.unused_data)
+        if consumed <= 0:
+            break
+        count += 1
+        pos += consumed
+    return count
 
 
-def _count_lines(path: Path) -> int:
-    if not path.is_file():
-        return 0
-    data = path.read_bytes()
+def _count_lines_bytes(data: bytes) -> int:
     if not data:
         return 0
     return data.count(b"\n")
 
 
-def _max_jsonl_seq(path: Path) -> int:
-    if not path.is_file():
+def _max_jsonl_seq_bytes(data: bytes) -> int:
+    if not data:
         return 0
     from . import run_lines
 
     found = 0
-    for row in run_lines.whole(path.read_bytes()):
+    for row in run_lines.whole(data):
         seq = run_lines.seq_of(row)
         if seq > found:
             found = seq
     return found
 
 
+def _read_fd_all(fd: int) -> bytes:
+    size = os.fstat(fd).st_size
+    if size <= 0:
+        return b""
+    chunks: list[bytes] = []
+    offset = 0
+    while offset < size:
+        chunk = os.pread(fd, min(size - offset, 1024 * 1024), offset)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        offset += len(chunk)
+    return b"".join(chunks)
+
+
+def _assert_no_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise contract.Problem("invalid_input", f"Refusing symlink stream path: {path.name}")
+
+
+def _write_all_fd(fd: int, payload: bytes, start: int) -> None:
+    view = memoryview(payload)
+    written = 0
+    try:
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+    except OSError:
+        with suppress(OSError):
+            os.ftruncate(fd, start)
+        raise
+
+
 def append_bytes_locked(path: Path, payload: bytes) -> tuple[int, int]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    _assert_no_symlink(path)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             start = os.fstat(fd).st_size
-            view = memoryview(payload)
-            written = 0
-            try:
-                while written < len(payload):
-                    n = os.write(fd, view[written:])
-                    if n <= 0:
-                        raise OSError("short write")
-                    written += n
-            except OSError:
-                with suppress(OSError):
-                    os.ftruncate(fd, start)
-                raise
+            _write_all_fd(fd, payload, start)
             return start, len(payload)
         finally:
             with suppress(OSError):
@@ -159,11 +241,34 @@ def append_bytes_locked(path: Path, payload: bytes) -> tuple[int, int]:
         os.close(fd)
 
 
+def _append_unique_locked(path: Path, existing_seq_fn: Callable[[bytes], int], build_payload: Callable[[int], bytes]) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlink(path)
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            existing_bytes = _read_fd_all(fd)
+            existing_seq = existing_seq_fn(existing_bytes)
+            payload = build_payload(existing_seq)
+            start = os.fstat(fd).st_size
+            if payload:
+                _write_all_fd(fd, payload, start)
+                return start + len(payload)
+            return start
+        finally:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _record_path(run_id: str, stream: str, filename: str = "") -> Path:
+    safe_run_id(run_id)
     suffix = stream.removeprefix("record:")
     chosen = filename.strip() if filename else suffix
-    if not chosen:
-        raise contract.Problem("invalid_input", "Record stream requires a filename or step id.")
+    if not chosen or chosen in (".", "..") or chosen.startswith("."):
+        raise contract.Problem("invalid_input", "Record stream requires a valid filename or step id.")
     base = Path(chosen).name
     if base != chosen or not _SAFE_RECORD_RE.fullmatch(base):
         raise contract.Problem("invalid_input", f"Invalid record filename {chosen!r}.")
@@ -171,10 +276,15 @@ def _record_path(run_id: str, stream: str, filename: str = "") -> Path:
         base = f"{base}{record.RECORD_SUFFIX}"
     if base == record.TIMELINE:
         raise contract.Problem("invalid_input", "Timeline file cannot be written as a record stream.")
-    return paths.record_dir(run_id) / base
+    rec_dir = paths.record_dir(run_id)
+    target = rec_dir / base
+    if not target.resolve().is_relative_to(rec_dir.resolve()):
+        raise contract.Problem("invalid_input", f"Record path escapes run directory: {chosen!r}.")
+    return target
 
 
 def _stream_file(run_id: str, stream: str, filename: str = "") -> Path:
+    safe_run_id(run_id)
     if stream == "run":
         from . import run_lines
 
@@ -305,17 +415,24 @@ def _is_finding_report_line(text: str) -> bool:
 
 
 def _spool_pending_streams(run_id: str) -> dict[str, int]:
+    safe_run_id(run_id)
     spool_dir = paths.RUNS_DIR / run_id / "spool"
-    if not spool_dir.is_dir():
+    if not spool_dir.is_dir() or spool_dir.is_symlink():
         return {}
     pending: dict[str, int] = {}
     for file in sorted(spool_dir.glob("*.jsonl")):
+        if file.is_symlink() or not file.is_file():
+            continue
         try:
-            for raw in file.read_text(encoding="utf-8", errors="replace").splitlines():
+            for raw in file.read_text(encoding="utf-8", errors="replace").split("\n"):
                 if not raw.strip():
                     continue
                 entry = json.loads(raw)
-                if isinstance(entry, dict) and isinstance(entry.get("stream"), str) and isinstance(entry.get("seq"), int):
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("stream"), str)
+                    and type(entry.get("seq")) is int
+                ):
                     s = entry["stream"]
                     pending[s] = max(pending.get(s, 0), int(entry["seq"]))
         except (OSError, ValueError):
@@ -354,7 +471,9 @@ def check_streams_complete_in_tx(
         if "expected_seq" in cols and row.get("expected_seq") is not None:
             targets[key] = max(targets.get(key, 0), int(row["expected_seq"]))
     for key, seq in (declared or {}).items():
-        targets[str(key)] = max(targets.get(str(key), 0), int(seq))
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+            raise contract.Problem("invalid_input", f"Stream seq for {key!r} must be a non-negative integer.")
+        targets[str(key)] = max(targets.get(str(key), 0), seq)
     if not is_attempt_lease:
         for key, seq in _spool_pending_streams(run_id).items():
             targets[key] = max(targets.get(key, 0), int(seq))
@@ -386,10 +505,10 @@ def _normalize_items(
     if raw_member is not None:
         if not stream.startswith("record:"):
             raise contract.Problem("invalid_input", "Gzip member media type is valid only for record:* streams.")
-        if raw_seq is None or raw_seq < 1:
+        if type(raw_seq) is not int or raw_seq < 1:
             raise contract.Problem("invalid_input", "Record member append requires seq >= 1.")
         validate_gzip_members(raw_member)
-        return [{"seq": int(raw_seq), "member": raw_member}]
+        return [{"seq": raw_seq, "member": raw_member}]
     items: list[dict] = []
     for item in raw_items:
         if not isinstance(item, dict):
@@ -405,7 +524,10 @@ def _normalize_items(
                 except ValueError:
                     raise contract.Problem("invalid_input", "Invalid base64 gzip member.") from None
             elif "line" in entry:
-                blob = gzip.compress(f"{entry['line']}\n".encode("utf-8", errors="replace"))
+                raw_val = entry["line"]
+                line_text = json.dumps(raw_val, ensure_ascii=False, default=str) if isinstance(raw_val, dict) else str(raw_val)
+                line_text = sanitize_single_line(line_text)
+                blob = gzip.compress(f"{line_text}\n".encode("utf-8", errors="replace"))
             else:
                 raise contract.Problem("invalid_input", "Record stream item requires member_b64 or line.")
             validate_gzip_members(blob)
@@ -416,6 +538,63 @@ def _normalize_items(
         if int(items[idx]["seq"]) != int(items[idx - 1]["seq"]) + 1:
             raise contract.Problem("invalid_input", "Stream batch items must have contiguous seq values.")
     return items
+
+
+def _build_run_payload(run_id: str, new_items: list[dict], existing_file_seq: int) -> bytes:
+    chunks: list[bytes] = []
+    for item in new_items:
+        seq_val = int(item["seq"])
+        if seq_val <= existing_file_seq:
+            continue
+        raw_line = item.get("line")
+        if isinstance(raw_line, dict):
+            line_obj = {**raw_line, "run": run_id, "seq": seq_val}
+            text = scrub.text(json.dumps(line_obj, ensure_ascii=False, default=str), "run_lines", f"{run_id}/{line_obj.get('event', '')}")
+        else:
+            text = str(raw_line or "")
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    parsed["run"] = run_id
+                    parsed["seq"] = seq_val
+                    text = scrub.text(json.dumps(parsed, ensure_ascii=False, default=str), "run_lines", f"{run_id}/{parsed.get('event', '')}")
+                else:
+                    text = sanitize_single_line(scrub.text(text, "run_lines", run_id))
+            except ValueError:
+                text = sanitize_single_line(scrub.text(text, "run_lines", run_id))
+        chunks.append(text.encode("utf-8", errors="replace") + b"\n")
+    return b"".join(chunks)
+
+
+def _build_log_payload(new_items: list[dict], existing_file_lines: int) -> bytes:
+    chunks: list[bytes] = []
+    for item in new_items:
+        seq_val = int(item["seq"])
+        if seq_val <= existing_file_lines:
+            continue
+        raw_text = str(item.get("raw") if item.get("raw") is not None else item.get("text") or "")
+        single = sanitize_single_line(raw_text)
+        chunks.append(single.encode("utf-8", errors="replace") + b"\n")
+    return b"".join(chunks)
+
+
+def _safe_float(value: object, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
 
 
 def http_append(
@@ -431,8 +610,13 @@ def http_append(
     node: str = "worker",
     expected_seq: int | None = None,
 ) -> dict:
+    run_id = safe_run_id(run_id)
     if not stream or not isinstance(stream, str):
         raise contract.Problem("invalid_input", "stream is required.")
+    if filename and _has_control(filename):
+        raise contract.Problem("invalid_input", "filename contains invalid control characters.")
+    if node and _has_control(node):
+        raise contract.Problem("invalid_input", "node contains invalid control characters.")
     from . import remote_worker
 
     placement = remote_worker.placement_for_lease(lease_id, run_id)
@@ -473,51 +657,27 @@ def http_append(
     with suppress(ValueError):
         rel_path = target.resolve().relative_to(paths.RUNS_DIR.resolve()).as_posix()
 
-    # Step 1: Append to file under file lock ONLY for seq values not already present in the file.
+    # Step 1: Append to file under exclusive file lock while checking existing seqs so concurrent retries cannot duplicate.
     if stream == "run":
-        existing_file_seq = _max_jsonl_seq(target)
-        chunks: list[bytes] = []
-        for item in new_items:
-            seq_val = int(item["seq"])
-            if seq_val <= existing_file_seq:
-                continue
-            raw_line = item.get("line")
-            if isinstance(raw_line, dict):
-                line_obj = {**raw_line, "run": run_id, "seq": seq_val}
-                text = scrub.text(json.dumps(line_obj, ensure_ascii=False, default=str), "run_lines", f"{run_id}/{line_obj.get('event', '')}")
-            else:
-                text = str(raw_line or "")
-                try:
-                    parsed = json.loads(text)
-                    if isinstance(parsed, dict):
-                        parsed["run"] = run_id
-                        parsed["seq"] = seq_val
-                        text = scrub.text(json.dumps(parsed, ensure_ascii=False, default=str), "run_lines", f"{run_id}/{parsed.get('event', '')}")
-                except ValueError:
-                    text = scrub.text(text, "run_lines", run_id)
-            chunks.append(text.encode("utf-8", errors="replace") + b"\n")
-        if chunks:
-            append_bytes_locked(target, b"".join(chunks))
-        file_offset = target.stat().st_size if target.is_file() else 0
+        file_offset = _append_unique_locked(
+            target,
+            _max_jsonl_seq_bytes,
+            lambda existing_file_seq: _build_run_payload(run_id, new_items, existing_file_seq),
+        )
     elif stream == "log":
-        existing_file_lines = _count_lines(target)
-        chunks = []
-        for item in new_items:
-            seq_val = int(item["seq"])
-            if seq_val <= existing_file_lines:
-                continue
-            raw_text = str(item.get("raw") if item.get("raw") is not None else item.get("text") or "")
-            single = raw_text.replace("\r\n", " ").replace("\n", " ")
-            chunks.append(single.encode("utf-8", errors="replace") + b"\n")
-        if chunks:
-            append_bytes_locked(target, b"".join(chunks))
-        file_offset = target.stat().st_size if target.is_file() else 0
+        file_offset = _append_unique_locked(
+            target,
+            _count_lines_bytes,
+            lambda existing_file_lines: _build_log_payload(new_items, existing_file_lines),
+        )
     else:
-        existing_members = _count_gzip_members(target)
-        to_write = b"".join(item["member"] for item in new_items if int(item["seq"]) > existing_members)
-        if to_write:
-            append_bytes_locked(target, to_write)
-        file_offset = target.stat().st_size if target.is_file() else 0
+        file_offset = _append_unique_locked(
+            target,
+            _count_gzip_members_bytes,
+            lambda existing_members: b"".join(
+                item["member"] for item in new_items if int(item["seq"]) > existing_members
+            ),
+        )
 
     if _BEFORE_FEED_COMMIT is not None:
         _BEFORE_FEED_COMMIT(run_id, stream, new_items)
@@ -545,7 +705,7 @@ def http_append(
             feed_batch: list[tuple[str, str, str, str]] = []
             for item in tx_items:
                 kind = str(item.get("kind") if item.get("kind") is not None else "out")
-                text = str(item.get("text") or "")
+                text = sanitize_single_line(str(item.get("text") or ""))
                 ts = str(item.get("ts") or now_iso)
                 if not kind:
                     continue
@@ -586,26 +746,26 @@ def http_append(
                 elif ev_name in ("step_start", "step_end"):
                     step_name = str(parsed.get("step") or "")
                     attempt = parsed.get("try", 1)
-                    try_int = int(attempt) if isinstance(attempt, int) else 1
+                    try_int = attempt if type(attempt) is int and attempt >= 1 else 1
                     step_ver = run_store.step_version(run_id, step_name, try_int, connect=lambda: nullcontext(c))
                     step_actor = f"run:{run_id}/{step_name or node or 'worker'}"
                     with principals.acting(step_actor):
                         events.emit(
                             "step.started" if ev_name == "step_start" else "step.ended",
-                            f"step:{run_id}/{step_name}/{attempt}",
+                            f"step:{run_id}/{step_name}/{try_int}",
                             cls="derived",
                             ver=step_ver,
                             task=rrow["issue"] if rrow else None,
-                            data={**parsed, "run": run_id, "step": step_name, "try": attempt},
+                            data={**parsed, "run": run_id, "step": step_name, "try": try_int},
                             connection=c,
                         )
             if latest_cp is not None:
                 run_store.checkpoint(
                     run_id,
-                    float(latest_cp.get("active_seconds") or 0.0),
-                    float(latest_cp.get("verify_seconds") or 0.0),
-                    float(latest_cp.get("verify_open_seconds") or 0.0),
-                    int(latest_cp.get("repair_calls") or 0),
+                    _safe_float(latest_cp.get("active_seconds"), 0.0),
+                    _safe_float(latest_cp.get("verify_seconds"), 0.0),
+                    _safe_float(latest_cp.get("verify_open_seconds"), 0.0),
+                    _safe_int(latest_cp.get("repair_calls"), 0),
                     str(latest_cp.get("measured_at") or latest_cp.get("ts") or now_iso),
                 )
 
@@ -683,15 +843,26 @@ def http_step_report(
     try_no: int,
     body: dict,
 ) -> dict:
+    run_id = safe_run_id(run_id)
     if try_no < 1:
         raise contract.Problem("invalid_input", "try must be >= 1.")
+    if _has_control(node):
+        raise contract.Problem("invalid_input", "node contains invalid control characters.")
     from . import remote_worker
 
     placement = remote_worker.placement_for_lease(lease_id, run_id)
-    if placement is not None or body.get("worker_report"):
+    if placement is None and body.get("worker_report"):
+        raise contract.Problem("forbidden", "worker_report is permitted only for step placement leases.")
+    if placement is not None:
+        placed_node = str(placement.get("node") or "")
+        placed_try = int(placement.get("try") or 1)
+        if node != placed_node or try_no != placed_try:
+            raise contract.Problem("forbidden", "Placement lease may report only its assigned step and try.")
         actor = f"run:{run_id}/{node}"
         step_name = str(body.get("step") or node)
         status = str(body.get("status") or ("done" if body.get("ok", True) else "fault"))
+        if status not in ("queued", "waiting", "running", "done", "fault"):
+            raise contract.Problem("invalid_input", f"Unsupported step status {status!r}.")
         report_payload: dict[str, object] = {
             "lease_id": int(lease_id),
             "run_id": run_id,
@@ -700,10 +871,10 @@ def http_step_report(
             "try": int(try_no),
             "status": status,
             "ok": bool(body.get("ok", status == "done")),
-            "returncode": int(body.get("returncode") or (0 if body.get("ok", True) else 1)),
+            "returncode": _safe_int(body.get("returncode"), 0 if body.get("ok", True) else 1),
             "timed_out": bool(body.get("timed_out", False)),
             "stderr": str(body.get("stderr") or ""),
-            "last_seq": int(body.get("last_seq") or 0),
+            "last_seq": _safe_int(body.get("last_seq"), 0),
             "reported_at": util.iso(),
         }
         with principals.acting(actor), event_store.request_scope(f"lease:{lease_id}"), foundation.tx(fenced=False) as c:
@@ -713,7 +884,7 @@ def http_step_report(
                 raise contract.Problem("not_found", f"No run {run_id}.")
             if run_row["status"] not in ("running", "queued"):
                 raise contract.Problem("invalid_state", f"Run {run_id} is {run_row['status']}, not running.")
-            step_id_out = int(placement["step_id"]) if placement and placement.get("step_id") is not None else None
+            step_id_out = int(placement["step_id"]) if placement.get("step_id") is not None else None
             events.emit(
                 "step.reported",
                 f"step:{run_id}/{node}/{try_no}",
@@ -955,15 +1126,38 @@ def http_step_report(
     }
 
 
+def _sanitize_run_fields(fields: dict, protected: frozenset[str]) -> dict:
+    return {k: v for k, v in fields.items() if k not in protected}
+
+
+def _check_ws_owner(ws_row: dict | None, run_id: str) -> None:
+    if ws_row is None:
+        return
+    owner_run = ws_row.get("owner_run")
+    if owner_run and str(owner_run) != run_id:
+        raise contract.Problem("forbidden", "Lease token may act only on its own run's workspace.")
+
+
+def _safe_ws_path(raw: object) -> Path:
+    text = str(raw or "")
+    if "\x00" in text:
+        raise contract.Problem("invalid_input", "Workspace path contains null byte.")
+    return Path(text)
+
+
 def http_run_note(
     lease_id: int,
     epoch: int,
     run_id: str,
     body: dict,
 ) -> dict:
+    run_id = safe_run_id(run_id)
     node = str(body.get("node") or "worker")
+    if _has_control(node):
+        raise contract.Problem("invalid_input", "node contains invalid control characters.")
     actor = f"run:{run_id}/{node}"
-    fields = dict(body.get("fields") or {})
+    raw_fields = dict(body.get("fields") or {})
+    fields = _sanitize_run_fields(raw_fields, _PROTECTED_NOTE_FIELDS)
     status = body.get("status")
     expect = tuple(str(s) for s in (body.get("expect") or ()))
     base_version = body.get("base_version")
@@ -1011,7 +1205,7 @@ def http_run_note(
             from .store import tasks as task_store
 
             target_task = task_state.get("task_id")
-            if isinstance(target_task, str) and not target_task.isdigit():
+            if isinstance(target_task, str) and not (target_task.isascii() and target_task.isdigit()):
                 tid_arg: int | str = target_task
             else:
                 tid_arg = int(target_task)
@@ -1041,94 +1235,104 @@ def http_run_note(
             from .store import workspaces as ws_store
 
             op = str(workspace_op.get("op") or "")
-            ws_path = Path(str(workspace_op.get("path") or ""))
+            ws_path = _safe_ws_path(workspace_op.get("path"))
             if op == "claim":
+                _require_same_run(workspace_op.get("owner_run"), run_id, "workspace_op.owner_run")
                 raw_checkouts = workspace_op.get("checkouts") or ()
                 c_objs = [ws_mod.Checkout.from_row(co) for co in raw_checkouts if isinstance(co, dict)]
                 ws_store.claim(
                     ws_path,
                     str(workspace_op["repo"]),
                     str(workspace_op["ticket"]),
-                    str(workspace_op.get("owner_run") or run_id),
+                    run_id,
                     checkouts=c_objs,
                     lock=False,
                 )
             elif op == "keep":
+                _check_ws_owner(ws_store.open_for(ws_path.name), run_id)
                 ws_store.keep(ws_path, str(workspace_op.get("reason") or ""), lock=False)
             elif op == "save_snapshot":
                 row_id = workspace_op.get("row_id")
                 ws_row = ws_store.get(int(row_id)) if row_id is not None else ws_store.open_for(ws_path.name)
+                _check_ws_owner(ws_row, run_id)
                 if ws_row is not None and isinstance(workspace_op.get("snapshot"), dict):
                     owner_data = workspace_op.get("owner")
                     owner_obj = None
                     if isinstance(owner_data, dict):
+                        _require_same_run(owner_data.get("run"), run_id, "workspace_op.owner.run")
                         c_objs = [
                             ws_mod.Checkout.from_row({**{k: co[k] for k in ws_mod.OWNER_CHECKOUT_FIELDS}, "base": ""})
                             for co in (owner_data.get("checkouts") or ())
                             if isinstance(co, dict)
                         ]
                         owner_obj = ws_mod.WorkspaceOwner(
-                            str(owner_data.get("run") or run_id),
+                            run_id,
                             str(owner_data.get("repo") or ""),
                             str(owner_data.get("ticket") or ""),
                             c_objs,
                         )
                     ws_store.save_snapshot(ws_row, workspace_op["snapshot"], owner=owner_obj)
             elif op == "release":
+                _check_ws_owner(ws_store.open_for(ws_path.name), run_id)
                 raw_checkouts = workspace_op.get("checkouts")
                 c_objs = (
                     [ws_mod.Checkout.from_row(co) for co in raw_checkouts if isinstance(co, dict)]
                     if isinstance(raw_checkouts, list)
                     else None
                 )
-                excluded = [Path(str(p)) for p in (workspace_op.get("excluded") or ())]
+                excluded = [_safe_ws_path(p) for p in (workspace_op.get("excluded") or ())]
                 ws_store.release(ws_path, c_objs, excluded=excluded, lock=False)
             elif op == "record_release":
                 row_id = workspace_op.get("row_id")
                 ws_row = ws_store.get(int(row_id)) if row_id is not None else ws_store.open_for(ws_path.name)
+                _check_ws_owner(ws_row, run_id)
                 raw_checkouts = workspace_op.get("checkouts") or ()
                 c_objs = [ws_mod.Checkout.from_row(co) for co in raw_checkouts if isinstance(co, dict)]
                 rel = ws_mod.Release(
                     str(workspace_op.get("state") or "removed"),
                     held_by=tuple(str(x) for x in (workspace_op.get("held_by") or ())),
                 )
-                excluded = [Path(str(p)) for p in (workspace_op.get("excluded") or ())]
+                excluded = [_safe_ws_path(p) for p in (workspace_op.get("excluded") or ())]
                 ws_store.record_release(ws_path, c_objs, ws_row, rel, excluded=excluded)
             elif op == "change":
                 row_id = workspace_op.get("row_id")
                 ws_row = ws_store.get(int(row_id)) if row_id is not None else ws_store.open_for(ws_path.name)
+                _check_ws_owner(ws_row, run_id)
                 if ws_row is not None and isinstance(workspace_op.get("fields"), dict):
                     ws_store.change(ws_row, **workspace_op["fields"])
             elif op == "remove":
                 row_id = workspace_op.get("row_id")
                 ws_row = ws_store.get(int(row_id)) if row_id is not None else ws_store.open_for(ws_path.name)
+                _check_ws_owner(ws_row, run_id)
                 if ws_row is not None:
                     ws_store.change(ws_row, state="removed", kept_reason="", held_by=[], bytes=0)
         if feedback_op:
             from .store import feedback as fb_store
 
+            _require_same_run(feedback_op.get("run_id"), run_id, "feedback_op.run_id")
             fb_op = str(feedback_op.get("op") or "")
             if fb_op == "claim_worker":
                 fb_store.claim_worker_comments(
                     str(feedback_op["repo"]),
                     str(feedback_op["ticket"]),
-                    str(feedback_op.get("run_id") or run_id),
+                    run_id,
                 )
             elif fb_op == "settle_worker":
                 fb_store.settle_worker_comments(
-                    str(feedback_op.get("run_id") or run_id),
+                    run_id,
                     str(feedback_op.get("status") or "applied"),
                 )
             elif fb_op == "release_worker":
-                fb_store.release_worker_comments(str(feedback_op.get("run_id") or run_id))
+                fb_store.release_worker_comments(run_id)
         if evidence_op:
             from .store import evidence as ev_store
 
+            _require_same_run(evidence_op.get("run_id"), run_id, "evidence_op.run_id")
             if str(evidence_op.get("op") or "") == "mark_resumed":
                 ev_store.mark_resumed(
                     str(evidence_op["repo"]),
                     str(evidence_op["ticket"]),
-                    str(evidence_op.get("run_id") or run_id),
+                    run_id,
                 )
         if take_passed_over and existing.get("repo") and existing.get("issue"):
             from .store import sources as source_store
@@ -1167,16 +1371,19 @@ def http_run_settle(
     run_id: str,
     body: dict,
 ) -> dict:
+    run_id = safe_run_id(run_id)
     node = str(body.get("node") or "worker")
+    if _has_control(node):
+        raise contract.Problem("invalid_input", "node contains invalid control characters.")
     actor = f"run:{run_id}/{node}"
     status = str(body["status"])
     summary = str(body.get("summary") or "")
     end_line = str(body.get("end_line") or "")
-    extra_fields = dict(body.get("fields") or {})
+    extra_fields = _sanitize_run_fields(dict(body.get("fields") or {}), _PROTECTED_NOTE_FIELDS)
     if summary and "summary" not in extra_fields:
         extra_fields["summary"] = summary[:500]
     finished = util.iso()
-    settle_fields = {"status": status, "finished": finished, **extra_fields}
+    settle_fields = {**extra_fields, "status": status, "finished": finished}
     base_version = body.get("base_version")
     claim_how = str(body.get("claim_how") or "")
     claim_count_attempt = bool(body.get("claim_count_attempt", True))
@@ -1188,9 +1395,12 @@ def http_run_settle(
     with principals.acting(actor), event_store.request_scope(f"lease:{lease_id}"), foundation.tx(fenced=False) as c:
         leases._check_lease_fence_in_tx(c, lease_id, epoch, run_id)
         if device_wait:
+            subject = str(device_wait["subject"])
+            if subject.startswith("run:") and subject != f"run:{run_id}":
+                raise contract.Problem("forbidden", "Lease token may open run waits only for its own run.")
             device_store.open_wait(
                 c,
-                str(device_wait["subject"]),
+                subject,
                 str(device_wait["blocker"]),
                 str(device_wait.get("reason") or "")[:500],
             )
@@ -1259,8 +1469,11 @@ def http_issue_ask_token(
     try_no: int = 1,
     node: str = "worker",
 ) -> dict:
-    if not step.strip():
-        raise contract.Problem("invalid_input", "step is required.")
+    run_id = safe_run_id(run_id)
+    if not step.strip() or _has_control(step) or "/" in step or ":" in step:
+        raise contract.Problem("invalid_input", "step is invalid.")
+    if _has_control(node) or "/" in node:
+        raise contract.Problem("invalid_input", "node is invalid.")
     attempt = max(1, int(try_no or 1))
     actor = f"run:{run_id}/{node or step}"
     expires = util.iso(util.now() + timedelta(minutes=ASK_TOKEN_MINUTES))
@@ -1400,10 +1613,14 @@ def recover_on_start() -> dict[str, int]:
 
 
 def _recover_run_log_in_tx(c: sqlite3.Connection, run_id: str, stream_row: dict | None) -> int:
+    safe_run_id(run_id)
     log_file = paths.RUNS_DIR / run_id / "run.log"
-    if not log_file.is_file():
+    if log_file.is_symlink() or not log_file.is_file():
         return 0
-    raw_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    raw_text = log_file.read_text(encoding="utf-8", errors="replace")
+    raw_lines = raw_text.split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
     last_seq = int(stream_row.get("last_seq") or 0) if stream_row else 0
     if len(raw_lines) <= last_seq:
         return 0
@@ -1481,6 +1698,7 @@ class SpoolSender:
     """Durable per-run stream spool under runs/<id>/spool with background HTTP batch sender."""
 
     def __init__(self, client, run_id: str, token: str, lease_header: str, *, spool_dir: Path | None = None) -> None:
+        safe_run_id(run_id)
         self.client = client
         self.run_id = run_id
         self.token = token
@@ -1497,8 +1715,9 @@ class SpoolSender:
         self._thread: threading.Thread | None = None
 
     def _stream_spool_file(self, stream: str) -> Path:
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", stream)
-        return self.spool_dir / f"{safe}.jsonl"
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", stream).strip(".") or "stream"
+        digest = hashlib.sha256(stream.encode("utf-8", errors="replace")).hexdigest()[:8]
+        return self.spool_dir / f"{safe}-{digest}.jsonl"
 
     def start(self) -> None:
         with self._lock:
@@ -1519,9 +1738,14 @@ class SpoolSender:
                 self._filenames[stream] = filename
             entry = {**item, "seq": seq}
             self.spool_dir.mkdir(parents=True, exist_ok=True)
+            spool_file = self._stream_spool_file(stream)
+            _assert_no_symlink(spool_file)
             spool_record = {"stream": stream, **entry}
-            with self._stream_spool_file(stream).open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(spool_record, ensure_ascii=False, default=str) + "\n")
+            fd = os.open(spool_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, (json.dumps(spool_record, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
             self._pending.setdefault(stream, []).append(entry)
             self._cond.notify_all()
             return seq
@@ -1558,15 +1782,20 @@ class SpoolSender:
 
     def _reload_from_spool(self, stream: str, from_seq: int) -> list[dict]:
         spool_file = self._stream_spool_file(stream)
-        if not spool_file.is_file():
+        if spool_file.is_symlink() or not spool_file.is_file():
             return []
         reloaded: list[dict] = []
-        for raw in spool_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        for raw in spool_file.read_text(encoding="utf-8", errors="replace").split("\n"):
             if not raw.strip():
                 continue
             with suppress(ValueError):
                 row = json.loads(raw)
-                if isinstance(row, dict) and int(row.get("seq") or 0) >= from_seq:
+                if (
+                    isinstance(row, dict)
+                    and row.get("stream") == stream
+                    and type(row.get("seq")) is int
+                    and int(row["seq"]) >= from_seq
+                ):
                     row.pop("stream", None)
                     reloaded.append(row)
         reloaded.sort(key=lambda x: int(x["seq"]))
@@ -1607,6 +1836,8 @@ class SpoolSender:
 
     def _run(self) -> None:
         backoff = 0.05
+        last_gap: tuple[str, int] | None = None
+        gap_repeats = 0
         while True:
             with self._lock:
                 while not self._has_pending_locked() and not self._stop.is_set() and not self._lost:
@@ -1630,6 +1861,8 @@ class SpoolSender:
 
             if status == 200:
                 backoff = 0.05
+                last_gap = None
+                gap_repeats = 0
                 acked = int(data.get("last_seq") or batch[-1]["seq"])
                 with self._lock:
                     self._acked_seq[chosen_stream] = max(self._acked_seq.get(chosen_stream, 0), acked)
@@ -1637,17 +1870,29 @@ class SpoolSender:
                     self._pending[chosen_stream] = remaining
                     self._cond.notify_all()
             elif status == 409 and data.get("code") == "seq_gap":
-                expected = int(data.get("expected_seq") or 1)
+                expected = max(1, _safe_int(data.get("expected_seq"), 1))
                 reloaded = self._reload_from_spool(chosen_stream, expected)
+                gap_key = (chosen_stream, expected)
+                if gap_key == last_gap:
+                    gap_repeats += 1
+                else:
+                    last_gap = gap_key
+                    gap_repeats = 1
+                # Avoid infinite spin if spool lacks expected_seq or gap repeats identically.
+                unrecoverable = not reloaded or int(reloaded[0]["seq"]) > expected
                 with self._lock:
-                    self._pending[chosen_stream] = reloaded
+                    self._pending[chosen_stream] = [] if (unrecoverable and gap_repeats >= 3) else reloaded
                     self._cond.notify_all()
+                if gap_repeats >= 2 or unrecoverable:
+                    with self._lock:
+                        self._cond.wait(timeout=backoff)
+                    backoff = min(0.5, backoff * 2)
             elif status == 410:
                 with self._lock:
                     self._lost = True
                     self._cond.notify_all()
                 return
-            elif status >= 500:
+            elif status >= 500 or status in (408, 429):
                 with self._lock:
                     self._cond.wait(timeout=backoff)
                 backoff = min(0.5, backoff * 2)
