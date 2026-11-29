@@ -1256,6 +1256,8 @@ class Server:
             self.errors.pop(sid, None)
 
     def watch_oncall(self) -> None:
+        if foundation.is_draining():
+            return
         if not self.cfg.oncall.enabled or (self.oncall and not self.oncall.done()):
             return
         if self.code_problem or config.paused(self.cfg, oncall=True):
@@ -1328,7 +1330,7 @@ class Server:
             self.say(f"{sid}: {util.count(len(found), 'new event')}, {util.count(len(items), 'queue item')}")
 
     def dispatch(self, by_name: dict[str, Loop]) -> None:
-        if self.code_problem:
+        if self.code_problem or foundation.is_draining():
             return
         slots = QueueSlots(run_store.runs_marked_running())
         pending = loop_store.pending()
@@ -1804,7 +1806,7 @@ def claim_instance(*, adopt: bool = False) -> list[dict]:
             foreign_rows = [
                 run_store.run_row(r)
                 for r in c.execute(
-                    "SELECT * FROM runs WHERE status = 'running' "
+                    "SELECT * FROM runs WHERE status IN ('running', 'queued') "
                     "AND host IS NOT NULL AND host != '' AND host != ? ORDER BY started, id",
                     (this_host,),
                 ).fetchall()

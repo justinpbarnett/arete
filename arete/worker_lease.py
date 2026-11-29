@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import signal
+import ssl
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ from .store import db as foundation
 
 CLAIM_STDIN_ENV = "ARETE_CLAIM_STDIN"
 LINE_SHAPE = leases.LINE_SHAPE
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _CURRENT_LOCK = threading.Lock()
 _CURRENT_LEASE: AdoptedLease | None = None
 
@@ -42,13 +44,44 @@ class WorkerError(control.Refused):
         self.epoch = epoch
 
 
+def _check_http_token(value: str, label: str) -> str:
+    if not isinstance(value, str) or any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"invalid {label}: contains forbidden control characters")
+    return value
+
+
 class WorkerClient:
     def __init__(self, base_url: str, *, timeout: float = 30.0) -> None:
-        parsed = urlsplit(base_url)
-        self.base_url = base_url.rstrip("/")
+        raw_url = _check_http_token(base_url, "base_url").strip()
+        parsed = urlsplit(raw_url)
+        scheme = (parsed.scheme or "http").lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"unsupported worker URL scheme: {scheme!r}")
+        if parsed.username or parsed.password:
+            raise ValueError("worker URL must not include userinfo")
+        try:
+            parsed_port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"invalid worker URL port: {exc}") from None
+        port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 8797)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"worker URL port out of range: {port}")
+        self.scheme = scheme
+        self.base_url = raw_url.rstrip("/")
         self.host = parsed.hostname or "127.0.0.1"
-        self.port = int(parsed.port or 8797)
+        self.port = port
         self.timeout = timeout
+
+    def _connect(self, timeout: float | None = None) -> http.client.HTTPConnection:
+        eff_timeout = self.timeout if timeout is None else timeout
+        if self.scheme == "https":
+            return http.client.HTTPSConnection(
+                self.host,
+                self.port,
+                timeout=eff_timeout,
+                context=ssl.create_default_context(),
+            )
+        return http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
 
     def request_bytes(
         self,
@@ -62,22 +95,33 @@ class WorkerClient:
         extra_headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> tuple[int, dict]:
+        _check_http_token(method, "method")
+        _check_http_token(path, "path")
+        _check_http_token(bearer, "bearer")
+        _check_http_token(content_type, "content_type")
         headers: dict[str, str] = {
             "Accept": "application/json",
             "Authorization": f"Bearer {bearer}",
         }
         if lease_header:
+            _check_http_token(lease_header, "lease_header")
             headers["X-Arete-Lease"] = lease_header
         if extra_headers:
-            headers.update(extra_headers)
+            for k, v in extra_headers.items():
+                ks = _check_http_token(str(k), "header name")
+                if ":" in ks or any(ch.isspace() for ch in ks):
+                    raise ValueError(f"invalid header name: {ks!r}")
+                headers[ks] = _check_http_token(str(v), f"header {ks}")
         if payload is not None:
             headers["Content-Type"] = content_type
             headers["Content-Length"] = str(len(payload))
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout if timeout is None else timeout)
+        conn = self._connect(timeout=timeout)
         with closing(conn):
             conn.request(method, path, payload, headers)
             with conn.getresponse() as resp:
-                raw = resp.read()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise WorkerError(resp.status, "body_too_large", "Worker listener response exceeded size limit.")
                 try:
                     data = json.loads(raw.decode("utf-8")) if raw else {}
                 except ValueError:
@@ -148,7 +192,7 @@ class WorkerClient:
         timeout = max(5.0, float(hold_seconds) + 10.0)
         return self.request(
             "POST",
-            f"/api/v1/leases/{lease_label}/heartbeat",
+            f"/api/v1/leases/{quote(lease_label, safe='')}/heartbeat",
             {"hold_seconds": float(hold_seconds), "node": node},
             bearer=token,
             lease_header=lease_header,
@@ -170,7 +214,7 @@ class WorkerClient:
             body["streams"] = streams
         return self.request(
             "POST",
-            f"/api/v1/leases/{lease_label}/release",
+            f"/api/v1/leases/{quote(lease_label, safe='')}/release",
             body,
             bearer=token,
             lease_header=lease_header,
@@ -409,6 +453,8 @@ class AdoptedLease:
         )
         if status not in (200, 201):
             raise WorkerError(status, str(data.get("code") or "invalid_input"), str(data.get("detail") or data.get("error") or data))
+        if not data.get("token"):
+            raise WorkerError(502, "invalid_input", "Worker listener returned no ask token.")
         return str(data["token"]), self.client.base_url
 
     def claim_queue(self, item_id: int, *, node: str = "worker") -> bool:

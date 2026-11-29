@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -20,6 +21,10 @@ from urllib.parse import quote, urlsplit
 
 BACKOFF = (1.0, 2.0, 4.0, 10.0)
 BATCH_LIMIT = 250
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_LINE_BYTES = 1024 * 1024
+MAX_MCP_LINE_BYTES = 4 * 1024 * 1024
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 STOP_GRACE_SECONDS = 5.0
 ANSWERED_QUIET_SECONDS = 5.0
 DEFAULT_HEARTBEAT_SECONDS = 20.0
@@ -101,24 +106,45 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
+def _check_http_token(value: str, label: str) -> str:
+    if not isinstance(value, str) or any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"invalid {label}: contains forbidden control characters")
+    return value
+
+
 class Transport:
     def __init__(self, base_url: str, *, timeout: float = 30.0) -> None:
-        self.base_url = base_url.strip().rstrip("/")
+        raw_url = _check_http_token(base_url, "base_url").strip()
+        self.base_url = raw_url.rstrip("/")
         self.timeout = timeout
         if self.base_url.startswith("unix:"):
             raw_path = self.base_url[len("unix:"):]
             if raw_path.startswith("///"):
                 raw_path = raw_path[2:]
+            if not raw_path or "\x00" in raw_path:
+                raise ValueError("invalid unix socket worker URL")
             self.scheme = "unix"
             self.socket_path = raw_path
             self.host = "localhost"
             self.port = 0
         else:
             parsed = urlsplit(self.base_url)
-            self.scheme = (parsed.scheme or "http").lower()
+            scheme = (parsed.scheme or "http").lower()
+            if scheme not in ("http", "https"):
+                raise ValueError(f"unsupported worker URL scheme: {scheme!r}")
+            if parsed.username or parsed.password:
+                raise ValueError("worker URL must not include userinfo")
+            try:
+                parsed_port = parsed.port
+            except ValueError as exc:
+                raise ValueError(f"invalid worker URL port: {exc}") from None
+            port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 8797)
+            if not 1 <= port <= 65535:
+                raise ValueError(f"worker URL port out of range: {port}")
+            self.scheme = scheme
             self.socket_path = ""
             self.host = parsed.hostname or "127.0.0.1"
-            self.port = int(parsed.port or (443 if self.scheme == "https" else 8797))
+            self.port = port
 
     def _connect(self, timeout: float | None = None) -> http.client.HTTPConnection:
         eff_timeout = self.timeout if timeout is None else timeout
@@ -131,7 +157,9 @@ class Transport:
                 timeout=eff_timeout,
                 context=_tls_context(),
             )
-        return http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
+        if self.scheme == "http":
+            return http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
+        raise ValueError(f"unsupported worker URL scheme: {self.scheme!r}")
 
     def request_bytes(
         self,
@@ -145,13 +173,20 @@ class Transport:
         extra_headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> tuple[int, dict[str, object]]:
+        _check_http_token(method, "method")
+        _check_http_token(path, "path")
+        _check_http_token(content_type, "content_type")
         headers: dict[str, str] = {"Accept": "application/json"}
         if bearer:
-            headers["Authorization"] = f"Bearer {bearer}"
+            headers["Authorization"] = f"Bearer {_check_http_token(bearer, 'bearer')}"
         if lease_header:
-            headers["X-Arete-Lease"] = lease_header
+            headers["X-Arete-Lease"] = _check_http_token(lease_header, "lease_header")
         if extra_headers:
-            headers.update(extra_headers)
+            for k, v in extra_headers.items():
+                ks = _check_http_token(str(k), "header name")
+                if ":" in ks or any(ch.isspace() for ch in ks):
+                    raise ValueError(f"invalid header name: {ks!r}")
+                headers[ks] = _check_http_token(str(v), f"header {ks}")
         if payload is not None:
             headers["Content-Type"] = content_type
             headers["Content-Length"] = str(len(payload))
@@ -159,7 +194,9 @@ class Transport:
         with contextlib.closing(conn):
             conn.request(method, path, payload, headers)
             with conn.getresponse() as resp:
-                raw = resp.read()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise http.client.HTTPException("response exceeded maximum allowed size")
                 try:
                     data = json.loads(raw.decode("utf-8")) if raw else {}
                 except ValueError:
@@ -218,7 +255,8 @@ class DeviceSpool:
         self._thread: threading.Thread | None = None
 
     def spool_file(self, stream: str) -> Path:
-        return self.spool_dir / f"{_safe_segment(stream)}.jsonl"
+        digest = hashlib.sha256(stream.encode("utf-8", errors="replace")).hexdigest()[:8]
+        return self.spool_dir / f"{_safe_segment(stream)}-{digest}.jsonl"
 
     def start(self) -> None:
         with self._lock:
@@ -235,9 +273,15 @@ class DeviceSpool:
                 self._filenames[stream] = filename
             entry: dict[str, object] = {**item, "seq": seq}
             self.spool_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            path = self.spool_file(stream)
+            if path.is_symlink():
+                raise OSError(f"refusing symlink spool file: {path}")
             record_line = {"stream": stream, **entry}
-            with self.spool_file(stream).open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record_line, ensure_ascii=False, default=str) + "\n")
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, (json.dumps(record_line, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
             self._pending.setdefault(stream, []).append(entry)
             self._cond.notify_all()
             return seq
@@ -270,15 +314,20 @@ class DeviceSpool:
 
     def _reload_from_spool(self, stream: str, from_seq: int) -> list[dict[str, object]]:
         path = self.spool_file(stream)
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             return []
         reloaded: list[dict[str, object]] = []
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for raw in path.read_text(encoding="utf-8", errors="replace").split("\n"):
             if not raw.strip():
                 continue
             with contextlib.suppress(ValueError):
                 row = json.loads(raw)
-                if isinstance(row, dict) and int(row.get("seq") or 0) >= from_seq:
+                if (
+                    isinstance(row, dict)
+                    and row.get("stream") == stream
+                    and type(row.get("seq")) is int
+                    and int(row["seq"]) >= from_seq
+                ):
                     row.pop("stream", None)
                     reloaded.append(row)
         reloaded.sort(key=lambda x: int(x.get("seq") or 0))
@@ -318,6 +367,8 @@ class DeviceSpool:
     def _run(self) -> None:
         backoff = 0.05
         had_drop = False
+        last_gap: tuple[str, int] | None = None
+        gap_repeats = 0
         while True:
             with self._lock:
                 while not self._has_pending_locked() and not self._stop.is_set() and not self._lost:
@@ -355,6 +406,8 @@ class DeviceSpool:
             if status == 200:
                 backoff = 0.05
                 had_drop = False
+                last_gap = None
+                gap_repeats = 0
                 acked = int(data.get("last_seq") or batch[-1]["seq"])
                 with self._lock:
                     self._acked_seq[chosen] = max(self._acked_seq.get(chosen, 0), acked)
@@ -363,17 +416,29 @@ class DeviceSpool:
                     ]
                     self._cond.notify_all()
             elif status == 409 and data.get("code") == "seq_gap":
-                expected = int(data.get("expected_seq") or 1)
+                raw_exp = data.get("expected_seq")
+                expected = int(raw_exp) if type(raw_exp) is int and raw_exp >= 1 else 1
                 reloaded = self._reload_from_spool(chosen, expected)
+                gap_key = (chosen, expected)
+                if gap_key == last_gap:
+                    gap_repeats += 1
+                else:
+                    last_gap = gap_key
+                    gap_repeats = 1
+                unrecoverable = not reloaded or int(reloaded[0]["seq"]) > expected
                 with self._lock:
-                    self._pending[chosen] = reloaded
+                    self._pending[chosen] = [] if (unrecoverable and gap_repeats >= 3) else reloaded
                     self._cond.notify_all()
+                if gap_repeats >= 2 or unrecoverable:
+                    with self._lock:
+                        self._cond.wait(timeout=backoff)
+                    backoff = min(1.0, backoff * 2)
             elif status == 410:
                 with self._lock:
                     self._lost = True
                     self._cond.notify_all()
                 return
-            elif status >= 500:
+            elif status >= 500 or status in (408, 429):
                 had_drop = True
                 with self._lock:
                     self._cond.wait(timeout=backoff)
@@ -389,9 +454,17 @@ class DeviceSpool:
 
 def _write_private_file(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if path.is_symlink():
+        raise OSError(f"refusing symlink path: {path}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, data)
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
     finally:
         os.close(fd)
 
@@ -580,7 +653,10 @@ def _run_worker(claim_token: str, worker_url: str, engine_sha: str) -> int:
     raw_env = spec.get("env")
     extra_env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
     stdin_b64 = str(spec.get("stdin_b64") or "")
-    stdin_bytes = base64.b64decode(stdin_b64) if stdin_b64 else b""
+    try:
+        stdin_bytes = base64.b64decode(stdin_b64, validate=True) if stdin_b64 else b""
+    except ValueError:
+        stdin_bytes = b""
     timeout = float(spec.get("timeout") or 1800.0)
     merge_stderr = bool(spec.get("merge_stderr", False))
     settle_answer = bool(spec.get("settle_answer", False))
@@ -588,6 +664,8 @@ def _run_worker(claim_token: str, worker_url: str, engine_sha: str) -> int:
     filename = str(spec.get("filename") or "")
     retain_turn = bool(spec.get("retain_turn", False))
     turn_dir_raw = str(spec.get("turn_dir") or "")
+    if "\x00" in turn_dir_raw:
+        return 1
     turn_dir = (
         Path(os.path.expanduser(turn_dir_raw))
         if turn_dir_raw
@@ -652,8 +730,8 @@ def _run_worker(claim_token: str, worker_url: str, engine_sha: str) -> int:
     out_path = turn_dir / "out"
     err_path = turn_dir / "err.log"
     _write_private_file(in_path, stdin_bytes)
-    out_path.write_bytes(b"")
-    err_path.write_bytes(b"")
+    _write_private_file(out_path, b"")
+    _write_private_file(err_path, b"")
 
     child_env = _scoped_env(extra_env)
     returncode = 1
@@ -663,93 +741,107 @@ def _run_worker(claim_token: str, worker_url: str, engine_sha: str) -> int:
     stderr_tail = ""
 
     try:
-        with (
-            in_path.open("rb") as stdin_f,
-            out_path.open("ab") as stdout_f,
-            (contextlib.nullcontext(stdout_f) if merge_stderr else err_path.open("ab")) as stderr_f,
-        ):
-            proc = subprocess.Popen(
-                argv,
-                cwd=cwd,
-                stdin=stdin_f,
-                stdout=stdout_f,
-                stderr=stderr_f,
-                env=child_env,
-                start_new_session=True,
-            )
-            (turn_dir / "pgid").write_text(f"{proc.pid}\n", encoding="utf-8")
+        try:
+            with (
+                in_path.open("rb") as stdin_f,
+                out_path.open("ab") as stdout_f,
+                (contextlib.nullcontext(stdout_f) if merge_stderr else err_path.open("ab")) as stderr_f,
+            ):
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=cwd,
+                    stdin=stdin_f,
+                    stdout=stdout_f,
+                    stderr=stderr_f,
+                    env=child_env,
+                    start_new_session=True,
+                )
+                _write_private_file(turn_dir / "pgid", f"{proc.pid}\n".encode())
 
-            deadline = time.monotonic() + max(1.0, timeout)
-            read_offset = 0
-            pending = b""
-            answered_at: float | None = None
+                deadline = time.monotonic() + max(1.0, timeout)
+                read_offset = 0
+                pending = b""
+                answered_at: float | None = None
 
-            def _emit_line(raw_bytes: bytes) -> None:
-                nonlocal last_seq, answered_at
-                text = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
-                if settle_answer and _is_result_line(text):
-                    answered_at = time.monotonic()
-                if stream.startswith("record:"):
-                    if text.strip():
+                def _emit_line(raw_bytes: bytes) -> None:
+                    nonlocal last_seq, answered_at
+                    text = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if settle_answer and _is_result_line(text):
+                        answered_at = time.monotonic()
+                    if stream.startswith("record:"):
+                        if text.strip():
+                            last_seq = spool.enqueue(stream, {"line": text}, filename=filename)
+                    elif stream == "log":
+                        last_seq = spool.enqueue(stream, {"kind": "out", "text": text, "raw": text}, filename=filename)
+                    else:
                         last_seq = spool.enqueue(stream, {"line": text}, filename=filename)
-                elif stream == "log":
-                    last_seq = spool.enqueue(stream, {"kind": "out", "text": text, "raw": text}, filename=filename)
-                else:
-                    last_seq = spool.enqueue(stream, {"line": text}, filename=filename)
 
-            def _drain_out(final: bool = False) -> bool:
-                nonlocal read_offset, pending
-                got_data = False
-                with out_path.open("rb") as reader:
-                    reader.seek(read_offset)
-                    chunk = reader.read(65536)
-                    while chunk:
-                        got_data = True
-                        read_offset += len(chunk)
-                        pending += chunk
-                        while b"\n" in pending:
-                            line_bytes, pending = pending.split(b"\n", 1)
-                            _emit_line(line_bytes)
+                def _drain_out(final: bool = False) -> bool:
+                    nonlocal read_offset, pending
+                    got_data = False
+                    with out_path.open("rb") as reader:
+                        reader.seek(read_offset)
                         chunk = reader.read(65536)
-                if final and pending:
-                    _emit_line(pending)
-                    pending = b""
-                return got_data
+                        while chunk:
+                            got_data = True
+                            read_offset += len(chunk)
+                            pending += chunk
+                            while b"\n" in pending:
+                                line_bytes, pending = pending.split(b"\n", 1)
+                                while len(line_bytes) > MAX_LINE_BYTES:
+                                    _emit_line(line_bytes[:MAX_LINE_BYTES])
+                                    line_bytes = line_bytes[MAX_LINE_BYTES:]
+                                _emit_line(line_bytes)
+                            while len(pending) >= MAX_LINE_BYTES:
+                                _emit_line(pending[:MAX_LINE_BYTES])
+                                pending = pending[MAX_LINE_BYTES:]
+                            chunk = reader.read(65536)
+                    if final and pending:
+                        while len(pending) > MAX_LINE_BYTES:
+                            _emit_line(pending[:MAX_LINE_BYTES])
+                            pending = pending[MAX_LINE_BYTES:]
+                        if pending:
+                            _emit_line(pending)
+                        pending = b""
+                    return got_data
 
-            while True:
-                got = _drain_out(final=False)
-                if answered_at is not None and got:
-                    answered_at = time.monotonic()
-                if proc.poll() is not None:
-                    _drain_out(final=True)
-                    returncode = int(proc.returncode or 0)
-                    break
-                if stop_event.is_set() or fenced_event.is_set():
-                    _terminate_group(proc)
-                    _drain_out(final=True)
-                    returncode = int(proc.returncode if proc.returncode is not None else 143)
-                    break
-                now_mono = time.monotonic()
-                if now_mono >= deadline:
-                    timed_out = True
-                    _terminate_group(proc)
-                    _drain_out(final=True)
-                    returncode = 124
-                    break
-                if settle_answer and answered_at is not None and (now_mono - answered_at) >= ANSWERED_QUIET_SECONDS:
-                    settling = True
-                    _terminate_group(proc)
-                    _drain_out(final=True)
-                    returncode = 0
-                    break
-                if not got:
-                    time.sleep(0.05)
+                while True:
+                    got = _drain_out(final=False)
+                    if answered_at is not None and got:
+                        answered_at = time.monotonic()
+                    if proc.poll() is not None:
+                        _drain_out(final=True)
+                        returncode = int(proc.returncode or 0)
+                        break
+                    if stop_event.is_set() or fenced_event.is_set():
+                        _terminate_group(proc)
+                        _drain_out(final=True)
+                        returncode = int(proc.returncode if proc.returncode is not None else 143)
+                        break
+                    now_mono = time.monotonic()
+                    if now_mono >= deadline:
+                        timed_out = True
+                        _terminate_group(proc)
+                        _drain_out(final=True)
+                        returncode = 124
+                        break
+                    if settle_answer and answered_at is not None and (now_mono - answered_at) >= ANSWERED_QUIET_SECONDS:
+                        settling = True
+                        _terminate_group(proc)
+                        _drain_out(final=True)
+                        returncode = 0
+                        break
+                    if not got:
+                        time.sleep(0.05)
+        except OSError as exc:
+            returncode = 1
+            stderr_tail = f"worker failed to start command: {exc}"
 
         if settling:
             returncode = 0
-        (turn_dir / "exit").write_text(f"{returncode}\n", encoding="utf-8")
-        (turn_dir / "stopped").write_text("", encoding="utf-8")
-        if not merge_stderr and err_path.is_file():
+        _write_private_file(turn_dir / "exit", f"{returncode}\n".encode())
+        _write_private_file(turn_dir / "stopped", b"")
+        if not stderr_tail and not merge_stderr and err_path.is_file() and not err_path.is_symlink():
             raw_err = err_path.read_bytes()
             stderr_tail = raw_err[-6000:].decode("utf-8", errors="replace")
 
@@ -840,7 +932,7 @@ def _post_remote_ask(args: object, sent_text: str) -> tuple[str, str, bool]:
     run_id = os.environ.get("ARETE_ASK_RUN", "").strip()
     step = os.environ.get("ARETE_ASK_STEP", "").strip() or "ask"
     raw_try = os.environ.get("ARETE_ASK_TRY", "1").strip()
-    try_no = int(raw_try) if raw_try.isdigit() and int(raw_try) > 0 else 1
+    try_no = int(raw_try) if raw_try.isascii() and raw_try.isdigit() and len(raw_try) <= 10 and int(raw_try) > 0 else 1
 
     payload: dict[str, object] = {
         "run_id": run_id,
@@ -853,8 +945,8 @@ def _post_remote_ask(args: object, sent_text: str) -> tuple[str, str, bool]:
             "tried": tried.strip(),
         },
     }
-    transport = Transport(worker_url, timeout=15.0)
     try:
+        transport = Transport(worker_url, timeout=15.0)
         status, data = transport.request(
             "POST",
             "/api/v1/inbox",
@@ -863,7 +955,7 @@ def _post_remote_ask(args: object, sent_text: str) -> tuple[str, str, bool]:
             extra_headers={"X-Arete-Step": step},
             timeout=15.0,
         )
-    except (OSError, http.client.HTTPException) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         return f"Not sent: {exc}", "", True
 
     if status in (200, 201):
@@ -883,7 +975,17 @@ def serve_mcp_ask(stdin: TextIO, stdout: TextIO) -> int:
     schema = spec.get("schema") if isinstance(spec.get("schema"), dict) else DEFAULT_ASK_SCHEMA
     sent_text = str(spec.get("sent") or DEFAULT_ASK_SENT)
 
-    for raw in stdin:
+    while True:
+        raw = stdin.readline(MAX_MCP_LINE_BYTES + 1)
+        if not raw:
+            break
+        if len(raw) > MAX_MCP_LINE_BYTES and not raw.endswith("\n"):
+            # Drain remainder of oversized line and ignore malformed frame.
+            while True:
+                tail = stdin.readline(MAX_MCP_LINE_BYTES)
+                if not tail or tail.endswith("\n"):
+                    break
+            continue
         if not raw.strip():
             continue
         try:
