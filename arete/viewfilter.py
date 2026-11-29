@@ -20,6 +20,11 @@ FIELDS = frozenset((*COLUMN_FIELDS, *SPECIAL_FIELDS))
 
 _BARE_RE = re.compile(r"[A-Za-z0-9_.:-]+")
 _INT_RE = re.compile(r"-?[0-9]+")
+_MAX_FILTER_LEN = 4096
+_MAX_TOKENS = 512
+_MAX_DEPTH = 32
+_MIN_INT64 = -(1 << 63)
+_MAX_INT64 = (1 << 63) - 1
 
 
 class FilterError(ValueError):
@@ -36,10 +41,16 @@ class _Token:
 
 
 def _tokenize(text: str) -> list[_Token]:
+    if len(text) > _MAX_FILTER_LEN:
+        raise FilterError(f"filter exceeds maximum length of {_MAX_FILTER_LEN}", _MAX_FILTER_LEN)
+    if "\x00" in text:
+        raise FilterError("NUL byte is not allowed in filter", text.index("\x00"))
     tokens: list[_Token] = []
     i = 0
     n = len(text)
     while i < n:
+        if len(tokens) >= _MAX_TOKENS:
+            raise FilterError(f"filter exceeds maximum token count of {_MAX_TOKENS}", i)
         ch = text[i]
         if ch.isspace():
             i += 1
@@ -103,9 +114,12 @@ def _tokenize(text: str) -> list[_Token]:
 
 def _sql_literal(field: str, value: str, pos: int) -> str:
     if field in INT_FIELDS:
-        if not _INT_RE.fullmatch(value):
+        if not _INT_RE.fullmatch(value) or len(value.lstrip("-")) > 19:
             raise FilterError(f"field '{field}' requires an integer value, got {value!r}", pos)
-        return str(int(value))
+        num = int(value)
+        if num < _MIN_INT64 or num > _MAX_INT64:
+            raise FilterError(f"field '{field}' integer out of 64-bit range", pos)
+        return str(num)
     return "'" + value.replace("'", "''") + "'"
 
 
@@ -113,6 +127,7 @@ class _Parser:
     def __init__(self, tokens: list[_Token]):
         self.tokens = tokens
         self.index = 0
+        self.depth = 0
 
     def peek(self) -> _Token:
         return self.tokens[self.index]
@@ -152,12 +167,18 @@ class _Parser:
     def parse_primary(self) -> str:
         tok = self.peek()
         if tok.kind == "LPAREN":
+            self.depth += 1
+            if self.depth > _MAX_DEPTH:
+                raise FilterError(f"filter nesting exceeds maximum depth of {_MAX_DEPTH}", tok.pos)
             self.advance()
-            inner = self.parse_or()
-            if self.peek().kind != "RPAREN":
-                raise FilterError("expected ')'", self.peek().pos)
-            self.advance()
-            return f"({inner})"
+            try:
+                inner = self.parse_or()
+                if self.peek().kind != "RPAREN":
+                    raise FilterError("expected ')'", self.peek().pos)
+                self.advance()
+                return f"({inner})"
+            finally:
+                self.depth -= 1
         return self.parse_clause()
 
     def parse_value(self) -> tuple[str, int]:

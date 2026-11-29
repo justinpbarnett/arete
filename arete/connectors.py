@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import sqlite3
@@ -106,8 +107,28 @@ def _content_version(name: str, raw: bytes) -> str:
     return f"connector/{name}@{hashlib.sha256(raw).hexdigest()[:12]}"
 
 
+_BLOCKED_HOSTS = frozenset(("metadata.google.internal", "metadata.goog", "instance-data"))
+_EC2_IPV6_METADATA = ipaddress.IPv6Address("fd00:ec2::254")
+
+
 def _is_loopback(host: str | None) -> bool:
     return (host or "").lower() in _LOOPBACK_HOSTS
+
+
+def _validate_endpoint_host(host: str) -> None:
+    if "%" in host:
+        raise ValueError("endpoint host must not contain an IPv6 zone identifier")
+    lower = host.rstrip(".").lower()
+    if not lower or lower in _BLOCKED_HOSTS:
+        raise ValueError("endpoint host is blocked")
+    try:
+        addr = ipaddress.ip_address(lower)
+    except ValueError:
+        return
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_link_local or addr.is_unspecified or addr == _EC2_IPV6_METADATA:
+        raise ValueError("endpoint IP address is not allowed")
 
 
 def normalize_endpoint(endpoint: str, *, service: str, allow_empty: bool = False) -> str:
@@ -118,11 +139,18 @@ def normalize_endpoint(endpoint: str, *, service: str, allow_empty: bool = False
         raise ValueError(f"{service} connector requires a non-empty endpoint URL")
     if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
         raise ValueError("endpoint must not contain whitespace or control characters")
-    parts = urlsplit(text)
-    if parts.username is not None or parts.password is not None:
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError as err:
+        raise ValueError(f"endpoint is not a valid URL: {err}") from err
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("endpoint port must be between 1 and 65535")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc or "\\" in parts.netloc:
         raise ValueError("endpoint must not contain embedded credentials")
     if parts.scheme not in ("http", "https") or not parts.netloc or not parts.hostname:
         raise ValueError("endpoint must be a full HTTP(S) URL")
+    _validate_endpoint_host(parts.hostname)
     if parts.query or parts.fragment:
         raise ValueError("endpoint must not contain a query string or fragment")
     if parts.scheme == "http" and not _is_loopback(parts.hostname):
@@ -174,8 +202,11 @@ def contains_credential_literal(raw_text: str = "", data: object = None) -> str 
     if isinstance(data, dict):
         endpoint = data.get("endpoint")
         if isinstance(endpoint, str):
-            parts = urlsplit(endpoint.strip())
-            if parts.username is not None or parts.password is not None:
+            try:
+                parts = urlsplit(endpoint.strip())
+            except ValueError:
+                parts = None
+            if parts is not None and (parts.username is not None or parts.password is not None):
                 return "literal credential values are forbidden (embedded URL credentials)"
         raw_secrets = data.get("secrets")
         if isinstance(raw_secrets, dict):
@@ -409,7 +440,10 @@ def _check_account_scope(
     raw = (usage_scope or "").strip()
     if not raw:
         return None
-    norm_ep = normalize_endpoint(endpoint, service=service, allow_empty=True) if endpoint else ""
+    try:
+        norm_ep = normalize_endpoint(endpoint, service=service, allow_empty=True) if endpoint else ""
+    except ValueError as err:
+        return f"connector endpoint is invalid: {err}"
     ep_parts = urlsplit(norm_ep) if norm_ep else None
     ep_host = (ep_parts.hostname or "").lower() if ep_parts else ""
     ep_netloc = (ep_parts.netloc or "").lower() if ep_parts else ""
@@ -903,9 +937,11 @@ def discover_accounts(
     endpoint: str | None = None,
 ) -> list[dict]:
     """Strictly read-only account discovery and status check. Never writes or initiates login."""
+    service_filter = (service or "").strip().lower() or None
+    if endpoint is not None and str(endpoint).strip():
+        normalize_endpoint(str(endpoint), service=service_filter or "connector", allow_empty=True)
     if not paths.DB_FILE.exists():
         return []
-    service_filter = (service or "").strip().lower() or None
     if service_filter and service_filter not in SUPPORTED_SERVICES:
         return []
     try:
