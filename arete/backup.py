@@ -25,6 +25,50 @@ SNAPSHOT = re.compile(r"^arete-(\d{8}T\d{6})(\d{6})?Z-([a-z][a-z0-9-]*)\.db$")
 REASON = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 ARCHIVE = re.compile(r"^config-(\d{4}-\d{2}-\d{2})\.(?:bundle|tar\.gz)$")
 SQLITE_MAGIC = b"SQLite format 3\x00"
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TIME_GLOB_SQL = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z"
+_TIME_TRIGGER_RE = re.compile(
+    r'^CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"?[A-Za-z_][A-Za-z0-9_]*"?)\s+'
+    r'BEFORE\s+(?:INSERT|UPDATE(?:\s+OF\s+[^;]+?)?)\s+ON\s+(?:"?[A-Za-z_][A-Za-z0-9_]*"?)\s+'
+    r'WHEN\s+.+?\s+BEGIN\s+SELECT\s+RAISE\s*\(\s*ABORT\s*,\s*\'[A-Za-z0-9_]+:\s*timestamp must have UTC iso shape\'\s*\)\s*;\s*END$',
+    re.IGNORECASE | re.DOTALL,
+)
+_KNOWN_MIGRATION_VIEWS: frozenset[tuple[str, str]] = frozenset({
+    ("approvals", "approvals"),
+    ("proposals", "proposals"),
+    ("triage", "triage"),
+    ("vms", "vms"),
+})
+_KNOWN_MIGRATION_TRIGGERS: frozenset[tuple[str, str]] = frozenset({
+    ("approvals_copy", "approvals"),
+    ("approvals_mirror", "outbox"),
+    ("approvals_instead_insert", "approvals"),
+    ("approvals_instead_update", "approvals"),
+    ("evals_cost_nusd_mirror_ins", "evals"),
+    ("evals_cost_nusd_mirror_upd", "evals"),
+    ("principals_gate", "principals"),
+    ("principals_gate_update", "principals"),
+    ("proposals_instead_insert", "proposals"),
+    ("proposals_instead_update", "proposals"),
+    ("runs_cost_nusd_mirror_ins", "runs"),
+    ("runs_cost_nusd_mirror_upd", "runs"),
+    ("runs_seq_fill", "runs"),
+    ("runs_stop_version", "runs"),
+    ("runs_task_required", "runs"),
+    ("steps_cost_nusd_mirror_ins", "steps"),
+    ("steps_cost_nusd_mirror_upd", "steps"),
+    ("steps_payer_floor", "steps"),
+    ("steps_payer_floor_update", "steps"),
+    ("task_comments_num_fill", "task_comments"),
+    ("tasks_num_fill", "tasks"),
+    ("versioned_api_grace_insert", "schema_meta"),
+    ("versioned_api_grace_update", "schema_meta"),
+})
+_FORBIDDEN_SCHEMA_KEYWORDS = re.compile(
+    r"\b(?:ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|LOAD_EXTENSION|CREATE\s+VIRTUAL\s+TABLE)\b",
+    re.IGNORECASE,
+)
+_VALID_SQLITE_PAGE_SIZES = frozenset({512, 1024, 2048, 4096, 8192, 16384, 32768, 65536})
 LAST = "last.json"
 LOCK = threading.RLock()
 IN_FLIGHT: set[Path] = set()
@@ -38,7 +82,10 @@ class Refused(Exception):
 def stamp_of(p: Path) -> datetime | None:
     if not (found := SNAPSHOT.match(p.name)):
         return None
-    return datetime.strptime(found.group(1) + (found.group(2) or "000000"), "%Y%m%dT%H%M%S%f").replace(tzinfo=UTC)
+    try:
+        return datetime.strptime(found.group(1) + (found.group(2) or "000000"), "%Y%m%dT%H%M%S%f").replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def snapshots(folder: Path | None = None) -> list[Path]:
@@ -90,18 +137,75 @@ def apply_metadata(target, data):
     return foundation.apply_restore_metadata(target, data)
 
 
+def _validate_sqlite_header(p: Path) -> str | None:
+    size = p.stat().st_size
+    if size == 0:
+        return "empty file"
+    with p.open("rb") as f:
+        head = f.read(100)
+    if len(head) < 100 or head[:16] != SQLITE_MAGIC:
+        return "not a database"
+    raw_page_size = int.from_bytes(head[16:18], "big")
+    page_size = 65536 if raw_page_size == 1 else raw_page_size
+    if page_size not in _VALID_SQLITE_PAGE_SIZES:
+        return "invalid sqlite page size"
+    page_count = int.from_bytes(head[28:32], "big")
+    if size < page_count * page_size:
+        return "file is shorter than its header says"
+    return None
+
+
+def validate_untrusted_schema(conn: sqlite3.Connection) -> None:
+    """Reject malicious SQLite triggers, views, virtual tables, or unsafe identifiers."""
+    conn.execute("PRAGMA trusted_schema = OFF")
+    conn.execute("PRAGMA cell_size_check = ON")
+    rows = conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall()
+    table_names: list[str] = []
+    for row in rows:
+        obj_type = str(row[0] or "")
+        name = str(row[1] or "")
+        tbl_name = str(row[2] or "")
+        sql = "" if row[3] is None else str(row[3])
+        if obj_type not in ("table", "index", "view", "trigger"):
+            raise Refused(f"unsupported sqlite_master object type {obj_type!r}")
+        if not name.startswith("sqlite_") and not _IDENT_RE.fullmatch(name):
+            raise Refused(f"unsafe sqlite object name {name!r}")
+        if not tbl_name.startswith("sqlite_") and not _IDENT_RE.fullmatch(tbl_name):
+            raise Refused(f"unsafe sqlite table target {tbl_name!r}")
+        if sql and _FORBIDDEN_SCHEMA_KEYWORDS.search(sql):
+            raise Refused(f"forbidden SQL construct in {obj_type} {name!r}")
+        if obj_type == "table" and not name.startswith("sqlite_"):
+            table_names.append(name)
+        elif obj_type == "view":
+            if (name, tbl_name) not in _KNOWN_MIGRATION_VIEWS:
+                raise Refused(f"unexpected sqlite view {name!r} on {tbl_name!r}")
+            if ";" in sql.rstrip().rstrip(";"):
+                raise Refused(f"unsafe multi-statement sqlite view {name!r}")
+        elif obj_type == "trigger":
+            if name.endswith(("_time_insert", "_time_update")):
+                if not _TIME_TRIGGER_RE.fullmatch(sql.strip()):
+                    raise Refused(f"unexpected timestamp trigger body in {name!r}")
+            elif (name, tbl_name) in _KNOWN_MIGRATION_TRIGGERS:
+                if name.startswith("versioned_api_grace_") and (
+                    "schema_meta" not in sql or "RAISE(ABORT" not in sql
+                ):
+                    raise Refused(f"tampered schema_meta trigger {name!r}")
+            else:
+                raise Refused(f"unexpected sqlite trigger {name!r} on {tbl_name!r}")
+
+    for table in table_names:
+        cols = conn.execute(f"PRAGMA table_info({foundation.quoted(table)})").fetchall()
+        for col in cols:
+            col_name = str(col[1] or "")
+            if not _IDENT_RE.fullmatch(col_name):
+                raise Refused(f"unsafe column name {col_name!r} in table {table!r}")
+
+
 def inspect(p: Path, check: bool = True) -> dict:
     found = {"quick_check": "", "counts": {}}
     try:
-        size = p.stat().st_size
-        with p.open("rb") as f:
-            head = f.read(100)
-        if size == 0 or head[:16] != SQLITE_MAGIC:
-            found["quick_check"] = "not a database" if size else "empty file"
-            return found
-        page_size = int.from_bytes(head[16:18], "big") or 65536
-        if size < int.from_bytes(head[28:32], "big") * page_size:
-            found["quick_check"] = "file is shorter than its header says"
+        if header_err := _validate_sqlite_header(p):
+            found["quick_check"] = header_err
             return found
         found.update(foundation.inspect_database(p, check))
     except (sqlite3.Error, OSError, PermissionError) as e:
@@ -172,10 +276,16 @@ def retain(folder: Path) -> None:
         pinned = foundation.latest_migration_backup()
     keep = set(every[-KEEP_NEWEST:])
     first_day = (util.now() - timedelta(days=KEEP_DAYS - 1)).date()
-    newest_of_day = {stamp_of(p).date(): p for p in every}
+    newest_of_day = {stamp.date(): p for p in every if (stamp := stamp_of(p)) is not None}
     keep |= {p for day, p in newest_of_day.items() if day >= first_day}
-    old_archives = [p for p in folder.iterdir() if (m := ARCHIVE.match(p.name))
-                    and datetime.strptime(m.group(1), "%Y-%m-%d").date() < first_day]
+    old_archives: list[Path] = []
+    for p in folder.iterdir():
+        if m := ARCHIVE.match(p.name):
+            try:
+                if datetime.strptime(m.group(1), "%Y-%m-%d").date() < first_day:
+                    old_archives.append(p)
+            except ValueError:
+                continue
     for p in [p for p in every if p not in keep] + old_archives:
         if p not in IN_FLIGHT and p.name != pinned:
             p.unlink(missing_ok=True)
@@ -305,16 +415,26 @@ SIDECARS = ("", "-journal", "-wal", "-shm")
 
 
 @contextmanager
-def private_database(source: Path):
+def private_database(source: Path, *, validate_schema: bool = False):
     with tempfile.TemporaryDirectory(prefix="arete-probe-") as folder:
         target = Path(folder) / "arete.db"
         for suffix in SIDECARS:
             original = Path(str(source) + suffix)
+            if original.is_symlink():
+                raise Refused(f"{original} must not be a symlink")
             if original.exists():
+                if not original.is_file():
+                    raise Refused(f"{original} is not a regular file")
                 shutil.copyfile(original, Path(str(target) + suffix))
+        if validate_schema:
+            if header_err := _validate_sqlite_header(target):
+                raise Refused(f"{source} is invalid: {header_err}")
         conn = foundation.connect_db(target)
         try:
+            conn.execute("PRAGMA trusted_schema = OFF")
             foundation.check_readable(conn)
+            if validate_schema:
+                validate_untrusted_schema(conn)
             yield conn
         finally:
             conn.close()
@@ -459,9 +579,9 @@ def prepare_restore(source, current):
     staged = live.with_name(live.name + ".restoring-" + token)
     prepared = False
     try:
-        if not source.is_file():
-            raise Refused(f"{source} is not a file")
-        with private_database(source) as conn:
+        if source.is_symlink() or not source.is_file():
+            raise Refused(f"{source} is not a regular file")
+        with private_database(source, validate_schema=True) as conn:
             if foundation.quick_check(conn) != ["ok"]:
                 raise Refused(f"{source} failed its check")
             snap_meta, held = metadata(conn), sequences(conn)
@@ -477,8 +597,12 @@ def prepare_restore(source, current):
                 identity = new_identity()
             except ValueError as e:
                 raise Refused(str(e)) from e
-        epoch = 1 + max(int(snap_meta.get("restore_epoch", 0)),
-                        int((current or {}).get("meta", {}).get("restore_epoch", 0)), receipt_epoch())
+        try:
+            snap_epoch = int(snap_meta.get("restore_epoch", 0))
+            curr_epoch = int((current or {}).get("meta", {}).get("restore_epoch", 0))
+        except (TypeError, ValueError, OverflowError) as e:
+            raise Refused(f"{source}: invalid restore_epoch metadata: {e}") from e
+        epoch = 1 + max(snap_epoch, curr_epoch, receipt_epoch())
         data = {"state": "prepared", "stage": staged.name, "inode": staged.stat().st_ino,
                 "archive": live.name + ".before-restore-" + token,
                 "inventory": [s for s in SIDECARS if Path(str(live) + s).exists()],

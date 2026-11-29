@@ -155,7 +155,13 @@ def _step_takes_tree(step_name: str) -> bool:
     return step_name in _TREE_STEPS
 
 
-def _validate_placeholders(value: object, where: str, depth: int, errors: list[str]) -> None:
+_MAX_ADW_DEPTH = 32
+
+
+def _validate_placeholders(value: object, where: str, depth: int, errors: list[str], *, value_depth: int = 0) -> None:
+    if value_depth > _MAX_ADW_DEPTH:
+        errors.append(f"{where}: value nesting exceeds maximum depth of {_MAX_ADW_DEPTH}")
+        return
     if isinstance(value, str):
         if value.startswith("@") and value not in AT_PLACEHOLDERS:
             errors.append(f"{where}: unknown placeholder {value!r}")
@@ -174,10 +180,10 @@ def _validate_placeholders(value: object, where: str, depth: int, errors: list[s
                 errors.append(f"{where}: placeholder {token!r} requires an enclosing repeat")
     elif isinstance(value, list):
         for i, item in enumerate(value):
-            _validate_placeholders(item, f"{where}[{i}]", depth, errors)
+            _validate_placeholders(item, f"{where}[{i}]", depth, errors, value_depth=value_depth + 1)
     elif isinstance(value, dict):
         for k, v in value.items():
-            _validate_placeholders(v, f"{where}.{k}", depth, errors)
+            _validate_placeholders(v, f"{where}.{k}", depth, errors, value_depth=value_depth + 1)
 
 
 def _validate_condition(cond: object, where: str, errors: list[str]) -> None:
@@ -185,12 +191,14 @@ def _validate_condition(cond: object, where: str, errors: list[str]) -> None:
         errors.append(f"{where}.when: unknown condition {cond!r}; expected one of {', '.join(sorted(CONDITIONS))}")
 
 
-def _validate_step_list(entries: object, where: str, depth: int, errors: list[str], *, allow_empty: bool = False) -> None:
+def _validate_step_list(
+    entries: object, where: str, depth: int, errors: list[str], *, allow_empty: bool = False, nest: int = 0
+) -> None:
     if not isinstance(entries, list) or (not allow_empty and not entries):
         errors.append(f"{where} must be a non-empty list of steps")
         return
     for idx, entry in enumerate(entries):
-        _validate_entry(entry, f"{where}[{idx}]", depth, errors)
+        _validate_entry(entry, f"{where}[{idx}]", depth, errors, nest=nest)
 
 
 def _validate_do(entry: dict, where: str, depth: int, errors: list[str]) -> None:
@@ -209,7 +217,10 @@ def _validate_do(entry: dict, where: str, depth: int, errors: list[str]) -> None
             _validate_placeholders(value, f"{where}.{key}", depth, errors)
 
 
-def _validate_entry(entry: object, where: str, depth: int, errors: list[str]) -> None:
+def _validate_entry(entry: object, where: str, depth: int, errors: list[str], *, nest: int = 0) -> None:
+    if depth > _MAX_ADW_DEPTH or nest > _MAX_ADW_DEPTH:
+        errors.append(f"{where}: control nesting exceeds maximum depth of {_MAX_ADW_DEPTH}")
+        return
     if not isinstance(entry, dict):
         errors.append(f"{where} must be a table")
         return
@@ -245,9 +256,9 @@ def _validate_entry(entry: object, where: str, depth: int, errors: list[str]) ->
             errors.append(f"{where}.first must be a do entry")
         else:
             _validate_do(first, f"{where}.first", depth + 1, errors)
-        _validate_step_list(entry.get("repeat"), f"{where}.repeat", depth + 1, errors, allow_empty=False)
+        _validate_step_list(entry.get("repeat"), f"{where}.repeat", depth + 1, errors, allow_empty=False, nest=nest + 1)
         if "else" in entry:
-            _validate_step_list(entry.get("else"), f"{where}.else", depth + 1, errors, allow_empty=False)
+            _validate_step_list(entry.get("else"), f"{where}.else", depth + 1, errors, allow_empty=False, nest=nest + 1)
     elif has_then:
         extra = set(entry) - _WHEN_BLOCK_KEYS
         if extra:
@@ -256,7 +267,7 @@ def _validate_entry(entry: object, where: str, depth: int, errors: list[str]) ->
             errors.append(f"{where}: when-block requires 'when'")
         else:
             _validate_condition(entry["when"], where, errors)
-        _validate_step_list(entry.get("then"), f"{where}.then", depth, errors, allow_empty=False)
+        _validate_step_list(entry.get("then"), f"{where}.then", depth, errors, allow_empty=False, nest=nest + 1)
     elif has_finish:
         if "when" in entry:
             _validate_condition(entry["when"], where, errors)
@@ -543,15 +554,21 @@ def validate_triggers(
             if has_every == has_cron:
                 problems.append(f"{loc}: schedule trigger {tid!r} must set exactly one of 'every' or 'cron'")
             elif has_every:
-                try:
-                    cron.seconds(trig["every"])
-                except cron.BadSchedule as error:
-                    problems.append(f"{loc}.every: {error}")
+                if not isinstance(trig["every"], str):
+                    problems.append(f"{loc}.every: interval must be a string")
+                else:
+                    try:
+                        cron.seconds(trig["every"])
+                    except cron.BadSchedule as error:
+                        problems.append(f"{loc}.every: {error}")
             else:
-                try:
-                    cron.parse(trig["cron"])
-                except cron.BadSchedule as error:
-                    problems.append(f"{loc}.cron: {error}")
+                if not isinstance(trig["cron"], str):
+                    problems.append(f"{loc}.cron: cron expression must be a string")
+                else:
+                    try:
+                        cron.parse(trig["cron"])
+                    except cron.BadSchedule as error:
+                        problems.append(f"{loc}.cron: {error}")
             warnings.append({
                 "code": "inactive",
                 "path": f"{where}#trigger.{tid}",
@@ -798,14 +815,16 @@ def load_routes(cfg: config.Config | None = None, *, config_dir: Path | None = N
     return _with_implicit_trigger_rules(routes, config_dir=config_dir) if include_triggers else routes
 
 
-def _adw_has_step(steps: list[dict] | tuple[dict, ...], step_name: str) -> bool:
+def _adw_has_step(steps: list[dict] | tuple[dict, ...], step_name: str, *, depth: int = 0) -> bool:
+    if depth > _MAX_ADW_DEPTH:
+        return False
     for entry in steps:
         if entry.get("do") == step_name:
             return True
         if "first" in entry and entry["first"].get("do") == step_name:
             return True
         for key in ("repeat", "else", "then"):
-            if key in entry and _adw_has_step(entry[key], step_name):
+            if key in entry and _adw_has_step(entry[key], step_name, depth=depth + 1):
                 return True
     return False
 
@@ -823,7 +842,9 @@ def first_roles(adw_obj: Adw) -> tuple[str, ...]:
     return tuple(dict.fromkeys(roles))
 
 
-def _resolve_value(value: object, frames: list[dict]) -> object:
+def _resolve_value(value: object, frames: list[dict], *, depth: int = 0) -> object:
+    if depth > _MAX_ADW_DEPTH:
+        raise ValueError(f"ADW value nesting exceeds maximum depth of {_MAX_ADW_DEPTH}")
     if isinstance(value, str):
         cur = frames[-1] if frames else None
         outer = frames[-2] if len(frames) >= 2 else None
@@ -850,13 +871,15 @@ def _resolve_value(value: object, frames: list[dict]) -> object:
             out = out.replace("{outer.prev}", str(outer["try"] - 1))
         return out
     if isinstance(value, list):
-        return [_resolve_value(item, frames) for item in value]
+        return [_resolve_value(item, frames, depth=depth + 1) for item in value]
     if isinstance(value, dict):
-        return {k: _resolve_value(v, frames) for k, v in value.items()}
+        return {k: _resolve_value(v, frames, depth=depth + 1) for k, v in value.items()}
     return value
 
 
-def _outline_steps(entries: list[dict] | tuple[dict, ...], frames: list[dict]) -> list[dict]:
+def _outline_steps(entries: list[dict] | tuple[dict, ...], frames: list[dict], *, depth: int = 0) -> list[dict]:
+    if depth > _MAX_ADW_DEPTH:
+        raise ValueError(f"ADW outline nesting exceeds maximum depth of {_MAX_ADW_DEPTH}")
     nodes: list[dict] = []
     for entry in entries:
         if "do" in entry:
@@ -881,9 +904,9 @@ def _outline_steps(entries: list[dict] | tuple[dict, ...], frames: list[dict]) -
                 "tries": entry["tries"],
                 "min": int(entry.get("min", 0)),
                 "until": entry["until"],
-                "first": _outline_steps([entry["first"]], first_frame)[0],
-                "repeat": _outline_steps(entry["repeat"], repeat_frame),
-                "else": _outline_steps(entry.get("else", []), first_frame),
+                "first": _outline_steps([entry["first"]], first_frame, depth=depth + 1)[0],
+                "repeat": _outline_steps(entry["repeat"], repeat_frame, depth=depth + 1),
+                "else": _outline_steps(entry.get("else", []), first_frame, depth=depth + 1),
             }
             if "when" in entry:
                 node["when"] = entry["when"]
@@ -892,7 +915,7 @@ def _outline_steps(entries: list[dict] | tuple[dict, ...], frames: list[dict]) -
             nodes.append({
                 "kind": "when",
                 "when": entry["when"],
-                "then": _outline_steps(entry["then"], frames),
+                "then": _outline_steps(entry["then"], frames, depth=depth + 1),
             })
         elif "finish" in entry:
             node = {"kind": "finish", "finish": entry["finish"]}

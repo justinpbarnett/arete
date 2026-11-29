@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from urllib.parse import quote
 
 from .. import client, config, exports, install, util
+
+_SAFE_NAME_PART = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _configured_server_url() -> str:
@@ -81,13 +85,28 @@ def cmd_export(args) -> int:
     blob = client.field(blob_resp, "blob")
     data_str = client.field(blob, "data", "blob.data", kind=str)
     encoding = str(blob.get("encoding") or "utf-8")
-    raw = base64.b64decode(data_str) if encoding == "base64" else data_str.encode("utf-8")
+    if encoding == "base64":
+        try:
+            raw = base64.b64decode(data_str, validate=True)
+        except (binascii.Error, ValueError) as err:
+            print(f"arete export: downloaded blob {blob_sha} has invalid base64: {err}", file=sys.stderr)
+            return 1
+    elif encoding == "utf-8":
+        raw = data_str.encode("utf-8")
+    else:
+        print(f"arete export: downloaded blob {blob_sha} has unsupported encoding {encoding!r}", file=sys.stderr)
+        return 1
     if hashlib.sha256(raw).hexdigest() != blob_sha:
         print(f"arete export: downloaded blob {blob_sha} failed sha256 verification", file=sys.stderr)
         return 1
 
-    tag = manifest.get("instance_tag") or "instance"
-    out_path = Path(args.out).expanduser() if args.out else Path.cwd() / f"arete-{tag}-{exp_id}.tar"
+    raw_tag = str(manifest.get("instance_tag") or "instance") if isinstance(manifest, dict) else "instance"
+    safe_tag = raw_tag if _SAFE_NAME_PART.fullmatch(raw_tag) else "instance"
+    safe_exp = exp_id if _SAFE_NAME_PART.fullmatch(exp_id) else "export"
+    out_path = Path(args.out).expanduser() if args.out else Path.cwd() / f"arete-{safe_tag}-{safe_exp}.tar"
+    if out_path.is_symlink():
+        print(f"arete export: refusing to write through symlink {out_path}", file=sys.stderr)
+        return 1
     util.write_bytes_atomic(out_path, raw)
 
     if is_move:

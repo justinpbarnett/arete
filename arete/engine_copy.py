@@ -61,8 +61,9 @@ def _make_readonly(root: Path, *, include_root: bool = True) -> None:
 def _remove_tree(root: Path) -> None:
     if not root.exists() and not root.is_symlink():
         return
-    if root.is_symlink():
-        root.unlink(missing_ok=True)
+    if root.is_symlink() or not root.is_dir():
+        with contextlib.suppress(OSError):
+            root.unlink(missing_ok=True)
         return
     with contextlib.suppress(OSError):
         os.chmod(root, 0o700)
@@ -71,8 +72,10 @@ def _remove_tree(root: Path) -> None:
         with contextlib.suppress(OSError):
             os.chmod(cur, 0o700)
         for d in subdirs:
-            with contextlib.suppress(OSError):
-                os.chmod(cur / d, 0o700)
+            sub = cur / d
+            if not sub.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(sub, 0o700)
         for name in files:
             entry = cur / name
             if not entry.is_symlink():
@@ -115,10 +118,33 @@ def _extract_git_tree(source_root: Path, sha: str, stage: Path) -> bool:
     return (stage / "arete" / "__init__.py").is_file()
 
 
+def _validate_working_tree(src_pkg: Path) -> None:
+    pkg_resolved = src_pkg.resolve()
+    for current, subdirs, files in os.walk(src_pkg, topdown=True, followlinks=False):
+        cur = Path(current)
+        # Skip __pycache__ directories during validation just as copytree ignores them.
+        subdirs[:] = [d for d in subdirs if d != "__pycache__"]
+        for name in (*subdirs, *files):
+            if name.endswith((".pyc", ".pyo")):
+                continue
+            entry = cur / name
+            st = entry.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                resolved = entry.resolve(strict=True)
+                if not resolved.is_relative_to(pkg_resolved):
+                    raise ValueError(f"unsafe symlink in engine source: {entry}")
+                target_st = resolved.stat()
+                if not (stat.S_ISREG(target_st.st_mode) or stat.S_ISDIR(target_st.st_mode)):
+                    raise ValueError(f"unsupported symlink target in engine source: {entry}")
+            elif not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                raise ValueError(f"unsupported special file in engine source: {entry}")
+
+
 def _copy_working_tree(source_root: Path, stage: Path) -> None:
     src_pkg = source_root / "arete"
-    if not src_pkg.is_dir():
+    if not src_pkg.is_dir() or src_pkg.is_symlink():
         raise FileNotFoundError(f"engine package not found at {src_pkg}")
+    _validate_working_tree(src_pkg)
     shutil.copytree(
         src_pkg,
         stage / "arete",
@@ -127,29 +153,36 @@ def _copy_working_tree(source_root: Path, stage: Path) -> None:
     )
 
 
+def _is_valid_copy(target: Path) -> bool:
+    return not target.is_symlink() and target.is_dir() and (target / "arete" / "__init__.py").is_file()
+
+
 def ensure(sha: str, source_root: Path | None = None) -> Path:
     sha = safe_sha(sha)
     base = engine_dir()
     base.mkdir(parents=True, exist_ok=True)
     target = base / sha
-    if (target / "arete" / "__init__.py").is_file():
+    if _is_valid_copy(target):
         return target
     src = (source_root or codebase.CHECKOUT).resolve()
     paths.LOCKS_DIR.mkdir(parents=True, exist_ok=True)
     with util.lock(LOCK_NAME, wait=True):
-        if (target / "arete" / "__init__.py").is_file():
+        if _is_valid_copy(target):
             return target
+        if target.exists() or target.is_symlink():
+            _remove_tree(target)
         stage = base / f"{STAGE_PREFIX}{sha}-{os.getpid()}-{secrets.token_hex(4)}"
         try:
             stage.mkdir(parents=True, exist_ok=True)
             if not _extract_git_tree(src, sha, stage):
                 _copy_working_tree(src, stage)
             (stage / ".engine_sha").write_text(f"{sha}\n", encoding="utf-8")
+            # Keep stage root writable across rename; APFS/BSD rejects os.rename() on 0o555 dirs.
             _make_readonly(stage, include_root=False)
             try:
                 os.rename(stage, target)
             except OSError:
-                if (target / "arete" / "__init__.py").is_file():
+                if _is_valid_copy(target):
                     _remove_tree(stage)
                     return target
                 raise
@@ -184,13 +217,14 @@ def prune_unused(*, conn=None) -> list[str]:
             name = entry.name
             if name.startswith(STAGE_PREFIX):
                 with contextlib.suppress(OSError):
-                    if now_ts - entry.stat().st_mtime > STAGE_GRACE_SECONDS:
+                    if entry.is_symlink() or (now_ts - entry.lstat().st_mtime > STAGE_GRACE_SECONDS):
                         _remove_tree(entry)
                 continue
-            if name in active:
+            if name in active and not entry.is_symlink():
                 continue
             _remove_tree(entry)
-            removed.append(name)
+            if not entry.exists() and not entry.is_symlink():
+                removed.append(name)
     return removed
 
 

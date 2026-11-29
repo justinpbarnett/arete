@@ -8,6 +8,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from pathlib import Path
 
 from . import paths, record, util
@@ -33,11 +34,59 @@ _BARE_TOML_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _CONTENT_VERSION_RE = re.compile(r"^prices/(models|billing)@([0-9a-f]{12})$")
 
 
+def nonnegative_int(value: object) -> int | None:
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
+def _require_nonnegative_int(value: object, name: str) -> int:
+    parsed = nonnegative_int(value)
+    if parsed is None:
+        raise ValueError(f"{name}: must be a nonnegative integer, not {value!r}")
+    return parsed
+
+
+def finite_nonnegative_float(value: object, *, max_val: float = MAX_PRICE) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0 or num > max_val:
+        return None
+    return num
+
+
+def nusd_from_usd(usd: object, *, max_val: float = MAX_PRICE) -> int | None:
+    num = finite_nonnegative_float(usd, max_val=max_val)
+    if num is None:
+        return None
+    try:
+        dec = Decimal(str(num)) * Decimal(1_000_000_000)
+        return int(dec.to_integral_value(rounding=ROUND_HALF_EVEN))
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+
+
 @dataclass(frozen=True)
 class BillingRate:
     input: float | None = None
     output: float | None = None
     unit: str = "per_million_tokens"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.unit, str) or self.unit not in UNITS:
+            raise ValueError(f"billing unit must be one of {', '.join(UNITS)}, not {self.unit!r}")
+        for comp in ("input", "output"):
+            raw = getattr(self, comp)
+            if raw is None:
+                continue
+            val = finite_nonnegative_float(raw)
+            if val is None:
+                raise ValueError(f"billing {comp} rate must be a finite nonnegative number <= {MAX_PRICE:g}, not {raw!r}")
+            object.__setattr__(self, comp, val)
 
     def per_million(self) -> tuple[float | None, float | None]:
         scale = UNITS[self.unit]
@@ -46,12 +95,23 @@ class BillingRate:
             None if self.output is None else self.output * scale,
         )
 
-    def cost_usd(self, tokens_in: int, tokens_out: int) -> float:
+    def _cost_decimal_usd(self, tokens_in: int, tokens_out: int) -> Decimal:
+        tin = _require_nonnegative_int(tokens_in, "tokens_in")
+        tout = _require_nonnegative_int(tokens_out, "tokens_out")
         r_in, r_out = self.per_million()
-        return (tokens_in * (r_in or 0.0) + tokens_out * (r_out or 0.0)) / 1_000_000
+        d_in = Decimal(str(r_in)) if r_in is not None else Decimal(0)
+        d_out = Decimal(str(r_out)) if r_out is not None else Decimal(0)
+        return (Decimal(tin) * d_in + Decimal(tout) * d_out) / Decimal(1_000_000)
+
+    def cost_usd(self, tokens_in: int, tokens_out: int) -> float:
+        val = float(self._cost_decimal_usd(tokens_in, tokens_out))
+        if not math.isfinite(val):
+            raise ValueError("cost_usd overflowed finite float range")
+        return val
 
     def cost_nusd(self, tokens_in: int, tokens_out: int) -> int:
-        return int(util.nusd(self.cost_usd(tokens_in, tokens_out)) or 0)
+        nusd_dec = self._cost_decimal_usd(tokens_in, tokens_out) * Decimal(1_000_000_000)
+        return int(nusd_dec.to_integral_value(rounding=ROUND_HALF_EVEN))
 
 
 @dataclass(frozen=True)
@@ -432,10 +492,15 @@ def load_billing(config_dir: Path | None = None, *, cfg=None, config_commit: str
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError, TypeError):
             pass
     if cfg is not None:
-        compat_models = {
-            name: BillingRate(input=rate[0], output=rate[1])
-            for name, rate in (cfg.pricing or {}).items()
-        }
+        compat_models: dict[str, BillingRate] = {}
+        for name, rate in (cfg.pricing or {}).items():
+            if not isinstance(rate, (list, tuple)) or len(rate) < 2:
+                continue
+            r_in = None if rate[0] is None else finite_nonnegative_float(rate[0])
+            r_out = None if rate[1] is None else finite_nonnegative_float(rate[1])
+            if (rate[0] is not None and r_in is None) or (rate[1] is not None and r_out is None):
+                continue
+            compat_models[name] = BillingRate(input=r_in, output=r_out)
         return BillingPolicy(
             models=compat_models,
             local_providers=tuple(cfg.local_providers or ("ollama",)),
@@ -539,6 +604,8 @@ def load_version(selector: str) -> tuple[str, dict | BillingPolicy]:
     from .store import config as config_store
     from .store import db as foundation
 
+    if not isinstance(selector, str) or "\x00" in selector:
+        raise ValueError("price_version must be a valid string")
     raw_sel = selector.strip()
     if not raw_sel:
         raise ValueError("price_version must be nonempty")
@@ -657,42 +724,68 @@ def per_million_usd(quote: dict) -> tuple:
                  for name in COMPONENTS)
 
 
-def reference_usd(quote: dict | None, tokens_in: int, tokens_out: int, cache_read: int,
-                  cache_write: int) -> float | None:
+def _reference_decimal_usd(
+    quote: dict | None, tokens_in: int, tokens_out: int, cache_read: int, cache_write: int
+) -> Decimal | None:
     if not quote:
         return None
-    fresh = tokens_in - cache_read - cache_write
+    tin = nonnegative_int(tokens_in)
+    tout = nonnegative_int(tokens_out)
+    cr = nonnegative_int(cache_read)
+    cw = nonnegative_int(cache_write)
+    if tin is None or tout is None or cr is None or cw is None:
+        return None
+    fresh = tin - cr - cw
     if fresh < 0:
         return None
-    total = 0.0
-    for count, rate in zip((fresh, tokens_out, cache_read, cache_write), per_million_usd(quote), strict=True):
+    total = Decimal(0)
+    for count, rate in zip((fresh, tout, cr, cw), per_million_usd(quote), strict=True):
         if count > 0:
-            if rate is None:
+            r_val = finite_nonnegative_float(rate)
+            if r_val is None:
                 return None
-            total += count * rate
-    return round(total / 1e6, 6) if math.isfinite(total) else None
+            total += Decimal(count) * Decimal(str(r_val))
+    return total / Decimal(1_000_000)
+
+
+def reference_usd(quote: dict | None, tokens_in: int, tokens_out: int, cache_read: int,
+                  cache_write: int) -> float | None:
+    dec = _reference_decimal_usd(quote, tokens_in, tokens_out, cache_read, cache_write)
+    if dec is None:
+        return None
+    try:
+        val = float(round(dec, 6))
+    except (OverflowError, InvalidOperation):
+        return None
+    return val if math.isfinite(val) else None
 
 
 def reference_nusd(quote: dict | None, tokens_in: int, tokens_out: int, cache_read: int,
                    cache_write: int) -> int | None:
-    if not quote:
+    dec = _reference_decimal_usd(quote, tokens_in, tokens_out, cache_read, cache_write)
+    if dec is None:
         return None
-    fresh = tokens_in - cache_read - cache_write
-    if fresh < 0:
-        return None
-    total = 0.0
-    for count, rate in zip((fresh, tokens_out, cache_read, cache_write), per_million_usd(quote), strict=True):
-        if count > 0:
-            if rate is None:
-                return None
-            total += count * rate
-    if not math.isfinite(total):
-        return None
-    return util.nusd(total / 1e6)
+    nusd_dec = dec * Decimal(1_000_000_000)
+    return int(nusd_dec.to_integral_value(rounding=ROUND_HALF_EVEN))
 
 
 def _provider_of_model(model: str) -> str:
     return model.partition("/")[0] if "/" in model else ""
+
+
+def _valid_openrouter_rates(rates: Sequence[float | None]) -> tuple[float | None, ...] | None:
+    if not isinstance(rates, (list, tuple)) or len(rates) != 4:
+        return None
+    cleaned: list[float | None] = []
+    for r in rates:
+        if r is None:
+            cleaned.append(None)
+        else:
+            val = finite_nonnegative_float(r)
+            if val is None:
+                return None
+            cleaned.append(val)
+    return tuple(cleaned)
 
 
 def price_call(
@@ -713,31 +806,38 @@ def price_call(
 ) -> ChargeOutcome:
     from . import agent
 
+    tin = _require_nonnegative_int(tokens_in, "tokens_in")
+    tout = _require_nonnegative_int(tokens_out, "tokens_out")
+    cr = _require_nonnegative_int(cache_read, "cache_read")
+    cw = _require_nonnegative_int(cache_write, "cache_write")
     eff_provider = provider or _provider_of_model(model)
     if runner == agent.REPLAY:
-        cost_n = util.nusd(0.0 if provider_cost_usd is None else provider_cost_usd)
+        cost_n = 0 if provider_cost_usd is None else nusd_from_usd(provider_cost_usd)
         return ChargeOutcome(cost_nusd=cost_n, paid_nusd=0, auth_mode=auth_mode, price_version="replay")
     if selected_local:
         return ChargeOutcome(cost_nusd=0, paid_nusd=0, auth_mode="local", price_version="local")
     if openrouter_rates is not None:
-        usd = agent.token_cost(openrouter_rates, tokens_in, tokens_out, cache_read, cache_write)
-        cost_n = util.nusd(usd)
+        valid_rates = _valid_openrouter_rates(openrouter_rates)
+        if valid_rates is None:
+            return ChargeOutcome(cost_nusd=None, paid_nusd=None, auth_mode=auth_mode, price_version="compat:unknown")
+        usd = agent.token_cost(valid_rates, tin, tout, cr, cw)
+        cost_n = nusd_from_usd(usd)
         paid_n = _paid_for_mode(cost_n, runner, eff_provider, auth_mode, strict_unknown=strict_unknown_auth)
         return ChargeOutcome(cost_nusd=cost_n, paid_nusd=paid_n, auth_mode=auth_mode, price_version="compat:openrouter")
     if runner == "pi" and auth_mode == "subscription":
-        cost_n = util.nusd(0.0 if provider_cost_usd is None else provider_cost_usd)
+        cost_n = 0 if provider_cost_usd is None else nusd_from_usd(provider_cost_usd)
         return ChargeOutcome(cost_nusd=cost_n, paid_nusd=0, auth_mode="subscription", price_version="provider")
     if policy is not None:
         found = policy.lookup(runner, model)
         if found is not None:
             _, rate = found
-            cost_n = rate.cost_nusd(tokens_in, tokens_out)
+            cost_n = rate.cost_nusd(tin, tout)
             pv = policy.content_version if policy.content_version else "compat:pricing"
             paid_n = _paid_for_mode(cost_n, runner, eff_provider, auth_mode, strict_unknown=strict_unknown_auth)
             return ChargeOutcome(cost_nusd=cost_n, paid_nusd=paid_n, auth_mode=auth_mode, price_version=pv)
         if runner == "pi" and eff_provider in policy.local_providers:
             return ChargeOutcome(cost_nusd=0, paid_nusd=0, auth_mode="local", price_version="local")
-    cost_n = util.nusd(provider_cost_usd)
+    cost_n = nusd_from_usd(provider_cost_usd)
     pv = "provider" if cost_n is not None else "compat:unknown"
     paid_n = _paid_for_mode(cost_n, runner, eff_provider, auth_mode, strict_unknown=strict_unknown_auth)
     return ChargeOutcome(cost_nusd=cost_n, paid_nusd=paid_n, auth_mode=auth_mode, price_version=pv)
@@ -849,9 +949,14 @@ def policy_from_billing_context(ctx: dict) -> BillingPolicy:
                 unit = str(item.get("unit") or "per_million_tokens")
                 if unit not in UNITS:
                     unit = "per_million_tokens"
+                raw_in, raw_out = item.get("input"), item.get("output")
+                r_in = None if raw_in is None else finite_nonnegative_float(raw_in)
+                r_out = None if raw_out is None else finite_nonnegative_float(raw_out)
+                if (raw_in is not None and r_in is None) or (raw_out is not None and r_out is None):
+                    raise ValueError(f"billing_context model {key!r} has invalid rate")
                 models[str(key)] = BillingRate(
-                    input=item.get("input"),
-                    output=item.get("output"),
+                    input=r_in,
+                    output=r_out,
                     unit=unit,
                 )
     raw_local = ctx.get("local_providers")
@@ -871,12 +976,12 @@ def price_turn(header: dict, ev: dict, *, billing_ctx: dict | None = None) -> Ch
     ctx = billing_ctx if isinstance(billing_ctx, dict) else (
         header.get("billing_context") if isinstance(header.get("billing_context"), dict) else None
     )
-    tin = int(ev.get("tokens_in") or 0)
-    tout = int(ev.get("tokens_out") or 0)
-    cr = int(ev.get("cache_read") or 0)
-    cw = int(ev.get("cache_write") or 0)
+    tin = _require_nonnegative_int(0 if ev.get("tokens_in") is None else ev.get("tokens_in"), "tokens_in")
+    tout = _require_nonnegative_int(0 if ev.get("tokens_out") is None else ev.get("tokens_out"), "tokens_out")
+    cr = _require_nonnegative_int(0 if ev.get("cache_read") is None else ev.get("cache_read"), "cache_read")
+    cw = _require_nonnegative_int(0 if ev.get("cache_write") is None else ev.get("cache_write"), "cache_write")
     ev_cost = ev.get("cost_usd")
-    provider_cost = float(ev_cost) if ev_cost is not None else None
+    provider_cost = finite_nonnegative_float(ev_cost) if ev_cost is not None else None
     if ctx is not None:
         policy = policy_from_billing_context(ctx)
         runner = str(ctx.get("runner") or header.get("runner") or "")
@@ -906,11 +1011,12 @@ def price_turn(header: dict, ev: dict, *, billing_ctx: dict | None = None) -> Ch
     provider = str(ev.get("provider") or header.get("provider") or "")
     auth_mode = str(header.get("auth_mode") or "")
     rate = header.get("pricing_rate")
-    compat_models = (
-        {model or header.get("model") or "": BillingRate(input=rate[0], output=rate[1])}
-        if isinstance(rate, (list, tuple)) and len(rate) >= 2
-        else {}
-    )
+    compat_models: dict[str, BillingRate] = {}
+    if isinstance(rate, (list, tuple)) and len(rate) >= 2:
+        r_in = None if rate[0] is None else finite_nonnegative_float(rate[0])
+        r_out = None if rate[1] is None else finite_nonnegative_float(rate[1])
+        if (rate[0] is None or r_in is not None) and (rate[1] is None or r_out is not None):
+            compat_models = {model or header.get("model") or "": BillingRate(input=r_in, output=r_out)}
     policy = BillingPolicy(models=compat_models, local_providers=(), content_version="", source="compat")
     usage_rates = header.get("usage_rates")
     return price_call(
@@ -952,10 +1058,15 @@ def review(snapshot: dict, now: datetime) -> list[dict]:
 def moved(old, new) -> bool:
     if old is None or new is None:
         return old is not new
-    if old == new:
+    if isinstance(old, bool) or isinstance(new, bool):
+        raise ValueError("price comparison values cannot be bool")
+    old_f, new_f = float(old), float(new)
+    if not (math.isfinite(old_f) and math.isfinite(new_f)):
+        raise ValueError("price comparison values must be finite")
+    if old_f == new_f:
         return False
-    change, threshold = abs(new - old), MATERIAL_SHARE * abs(old)
-    return old == 0 or change >= threshold or math.isclose(change, threshold, rel_tol=1e-9)
+    change, threshold = abs(new_f - old_f), MATERIAL_SHARE * abs(old_f)
+    return old_f == 0 or change >= threshold or math.isclose(change, threshold, rel_tol=1e-9)
 
 
 def current(snapshot: dict, name: str, now: datetime) -> dict:

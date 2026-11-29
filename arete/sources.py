@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import config, configrepo, cron, events, factory_control, gh, jira, paths, util
+from . import config, configrepo, cron, events, factory_control, gh, jira, paths, scrub, util
 from .loops import Loop, as_list, blank, github_remote
 from .store import db as foundation
 from .store import intake as intake_store
@@ -901,7 +901,7 @@ def poll(
     except Exception as e:
         if isinstance(e, factory.Off):
             raise
-        err_text = f"{type(e).__name__}: {util.first_line(str(e), 300)}"
+        err_text = f"{type(e).__name__}: {scrub.text(util.first_line(str(e), 300), 'source', src.id)}"
         rate = _extract_rate(rate_box, e)
         next_streak = (int(known["error_streak"]) if known and known.get("error_streak") is not None else 0) + 1
         backoff_s = compute_backoff(every(src.definition), next_streak, rate.get("retry_after") if rate else None)
@@ -1118,7 +1118,7 @@ def poll(
     except Exception as e:
         if isinstance(e, factory.Off):
             raise
-        err_text = f"{type(e).__name__}: {util.first_line(str(e), 300)}"
+        err_text = f"{type(e).__name__}: {scrub.text(util.first_line(str(e), 300), 'source', src.id)}"
         try:
             with foundation.tx() as c:
                 source_store.record_poll_error(c, src.id, started, err_text, rate=rate)
@@ -1157,7 +1157,7 @@ def dry_run(src: Src, cfg: config.Config) -> dict:
                 "source": src.id,
                 "dry_run": True,
                 "ok": False,
-                "error": str(e),
+                "error": scrub.text(util.first_line(str(e), 300), "source", src.id),
                 "items": [],
                 "would_rescope": False,
                 "check": None,
@@ -1183,7 +1183,7 @@ def dry_run(src: Src, cfg: config.Config) -> dict:
             "source": src.id,
             "dry_run": True,
             "ok": False,
-            "error": f"{type(e).__name__}: {util.first_line(str(e), 300)}",
+            "error": f"{type(e).__name__}: {scrub.text(util.first_line(str(e), 300), 'source', src.id)}",
             "items": [],
             "would_rescope": would_rescope,
             "check": None,
@@ -1413,7 +1413,7 @@ class GitHub(Source):
             try:
                 viewer = client.viewer() if "issue" in watch else {}
                 me = str(viewer.get("login") or viewer.get("slug") or "") if isinstance(viewer, dict) else ""
-                limit = int(source.get("limit", 30))
+                limit = max(1, int(source.get("limit", 30)))
                 for name in self.repos(source, src.repo):
                     repo = github_name(cfg, name)
                     if "ci_red" in watch:

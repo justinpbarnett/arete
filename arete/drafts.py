@@ -354,8 +354,11 @@ def list_drafts(
             if len(states) == 1 and "," in states[0]:
                 states = tuple(s.strip() for s in states[0].split(",") if s.strip())
             if states:
-                clauses.append(f"state IN ({','.join('?' for _ in states)})")
-                args.extend(states)
+                valid_states = tuple(dict.fromkeys(s for s in states if s in STATES))
+                if not valid_states:
+                    return []
+                clauses.append(f"state IN ({','.join('?' for _ in valid_states)})")
+                args.extend(valid_states)
         if kind:
             clauses.append("kind = ?")
             args.append(kind)
@@ -366,7 +369,7 @@ def list_drafts(
             clauses.append("author = ?")
             args.append(author)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        args.append(limit)
+        args.append(max(1, min(int(limit), 1000)))
         rows = c.execute(
             f"SELECT * FROM config_drafts{where} ORDER BY id DESC LIMIT ?",  # noqa: S608
             args,
@@ -705,15 +708,41 @@ def record_check_proposal(
 # Config item path resolution, drafting, checking, activation, rollback, try
 # ---------------------------------------------------------------------------
 
+def _safe_config_rel(rel: str, root: Path | None = None) -> str:
+    from . import configcheck
+
+    try:
+        return configcheck.validate_config_rel(rel, root)
+    except ValueError as err:
+        raise contract.Problem("validation", str(err)) from None
+
+
+def _validate_git_ref_token(value: str, label: str) -> str:
+    text = str(value).strip()
+    if (
+        not text
+        or text.startswith("-")
+        or ".." in text
+        or "@{" in text
+        or "\x00" in text
+        or "\\" in text
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+    ):
+        raise contract.Problem("validation", f"Invalid git reference {text!r} for {label}.")
+    return text
+
+
 def default_path(kind: str, name: str) -> str:
     if kind not in configkinds.REGISTRY:
         raise contract.Problem("not_found", f"Unknown config kind {kind}")
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        raise contract.Problem("validation", f"Invalid config item name {name!r}.")
     if kind == "step_settings":
         if name == "defaults":
             return "config.toml"
         if name == configkinds.DEFAULTS_LAYER_ADDRESS:
             return "layers/defaults/config.toml"
-        return f"layers/{name}/config.toml"
+        return _safe_config_rel(f"layers/{name}/config.toml")
     if kind == "attention":
         return "attention.toml"
     if kind == "retention":
@@ -721,18 +750,18 @@ def default_path(kind: str, name: str) -> str:
     if kind == "prompt":
         if name.endswith(".append") and "." in name[:-7]:
             repo, _, prompt_name = name[:-7].partition(".")
-            return f"layers/{repo}/prompts/{prompt_name}.append.md"
-        return f"prompts/{name}.md"
+            return _safe_config_rel(f"layers/{repo}/prompts/{prompt_name}.append.md")
+        return _safe_config_rel(f"prompts/{name}.md")
     if kind == "loop":
         if "." in name:
             # Handle escaped repo name if present, else split on first single dot.
             parts = name.split(".")
             if len(parts) == 2:
-                return f"layers/{parts[0]}/loops/{parts[1]}/loop.toml"
-        return f"loops/{name}/loop.toml"
+                return _safe_config_rel(f"layers/{parts[0]}/loops/{parts[1]}/loop.toml")
+        return _safe_config_rel(f"loops/{name}/loop.toml")
     entry = configkinds.REGISTRY[kind]
     first = entry.home[0]
-    return first.pattern.replace("{name}", name)
+    return _safe_config_rel(first.pattern.replace("{name}", name))
 
 
 def _unified_diff(path: str, old_bytes: bytes | None, new_text: str | None) -> str:
@@ -796,7 +825,9 @@ def _prepare_prompt_draft(
         else:
             raise contract.Problem("validation", f"Unsupported config draft level {clean_level!r}.", path="level")
 
-    rel = path or default_path("prompt", name)
+    rel = _safe_config_rel(path or default_path("prompt", name))
+    if not isinstance(body, str):
+        raise contract.Problem("validation", "Prompt body must be a string.")
     if is_layer or rel.startswith("layers/") or name.endswith(".append"):
         try:
             fm, _ = prompts.parse(body)
@@ -834,12 +865,13 @@ def create_and_check(
 
     if kind not in configkinds.REGISTRY:
         raise contract.Problem("not_found", f"Unknown config kind {kind}")
-    if kind == "prompt":
+    root = paths.CONFIG_DIR.resolve()
+    if kind == "prompt" and body is not None:
         name, rel, body = _prepare_prompt_draft(name, body, path=path, level=level)
     else:
-        rel = path or default_path(kind, name)
+        rel = _safe_config_rel(path or default_path(kind, name), root)
+    rel = _safe_config_rel(rel, root)
     actor = author or principals.current()
-    root = paths.CONFIG_DIR.resolve()
     old_bytes = configrepo.live_bytes(rel, root) if configrepo.is_repo(root) else (
         (root / rel).read_bytes() if (root / rel).is_file() else None
     )
@@ -989,7 +1021,7 @@ def _matches_base_version(base_version: str | int, live_ver: int, live_row: dict
     if isinstance(base_version, int) and not isinstance(base_version, bool):
         return base_version == live_ver
     text = str(base_version).strip()
-    if text.isascii() and text.isdecimal():
+    if text.isascii() and text.isdecimal() and len(text) <= 18:
         return int(text) == live_ver
     return live_row is not None and text in (live_row.get("version"), live_row.get("commit_sha"))
 
@@ -1008,13 +1040,18 @@ def _arm_activation_spec(draft: dict, root: Path) -> tuple[str, str, list[str]] 
     ev = draft.get("evidence")
     if not isinstance(ev, dict) or not ev.get("arm_commit"):
         return None
-    arm_commit = configrepo.resolve_ref(str(ev["arm_commit"]), root)
+    raw_arm_commit = _validate_git_ref_token(str(ev["arm_commit"]), "arm_commit")
+    arm_commit = configrepo.resolve_ref(raw_arm_commit, root)
     if not arm_commit:
         raise contract.Problem("validation", f"Arm commit {ev['arm_commit']!r} is missing from the config repo.")
-    arm_base = str(ev.get("arm_base") or configrepo.parent_sha(arm_commit, root))
+    raw_arm_base = ev.get("arm_base")
+    if raw_arm_base:
+        arm_base = _validate_git_ref_token(str(raw_arm_base), "arm_base")
+    else:
+        arm_base = configrepo.parent_sha(arm_commit, root)
     raw_files = ev.get("arm_files")
     arm_files = (
-        [str(p) for p in raw_files if isinstance(p, str) and p]
+        [_safe_config_rel(str(p), root) for p in raw_files if isinstance(p, str) and p]
         if isinstance(raw_files, list) and raw_files
         else configrepo.commit_changed_paths(arm_commit, root, base=arm_base)
     )
@@ -1615,8 +1652,10 @@ def _resolve_try_step(spec: object) -> tuple[str, str, str, int | None]:
         raw_sid = spec.get("step_id")
         if isinstance(raw_sid, int) and not isinstance(raw_sid, bool):
             return _resolve_try_step(raw_sid)
-        if isinstance(raw_sid, str) and raw_sid.strip().isdecimal():
-            return _resolve_try_step(int(raw_sid.strip()))
+        if isinstance(raw_sid, str):
+            sid_text = raw_sid.strip()
+            if sid_text.isascii() and sid_text.isdecimal() and len(sid_text) <= 18:
+                return _resolve_try_step(int(sid_text))
         run_id = str(spec.get("run") or spec.get("run_id") or "").strip()
         step_name = str(spec.get("step") or spec.get("node") or "").strip()
         repo = str(spec.get("repo") or "").strip()
@@ -1645,7 +1684,7 @@ def _resolve_try_step(spec: object) -> tuple[str, str, str, int | None]:
             row = run_store.run_get(run_id)
             repo = str(row.get("repo") or "") if row else ""
             return repo, step_name, run_id, None
-        if text.isdecimal():
+        if text.isascii() and text.isdecimal() and len(text) <= 18:
             return _resolve_try_step(int(text))
         return "", text, "", None
     raise contract.Problem("validation", f"Unsupported step selector {spec!r}")
@@ -2053,7 +2092,7 @@ def start_config_ask(
         "--kind", kind,
         "--name", name,
         "--base-version", str(base_version),
-        "--instruction", clean_instruction,
+        f"--instruction={clean_instruction}",
     ]
     if level:
         args.extend(["--level", level])

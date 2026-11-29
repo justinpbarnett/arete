@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import tomllib
 from contextlib import suppress
@@ -19,6 +20,95 @@ DEFAULT_PROMPT = "intake_extract"
 DEFAULT_SCHEMA = "intake_extract"
 
 _NAME_RE = re.compile(rf"^{configkinds.NAME_PATTERN}$")
+_MAX_REGEX_LEN = 500
+_MAX_TITLE_MATCH_LEN = 4096
+
+
+def _is_multi_quantifier(pattern: str, idx: int) -> tuple[bool, int]:
+    """Check if pattern[idx:] starts with a repetition quantifier capable of >1 match."""
+    n = len(pattern)
+    if idx >= n:
+        return False, idx
+    ch = pattern[idx]
+    if ch in "*+":
+        nxt = idx + 1
+        if nxt < n and pattern[nxt] in "?+":
+            nxt += 1
+        return True, nxt
+    if ch == "{":
+        close = pattern.find("}", idx + 1)
+        if close != -1:
+            body = pattern[idx + 1 : close]
+            parts = body.split(",", 1)
+            if len(parts) == 2 and parts[0].isascii() and parts[0].isdigit():
+                upper = parts[1].strip()
+                if not upper or (upper.isascii() and upper.isdigit() and int(upper) > 1):
+                    nxt = close + 1
+                    if nxt < n and pattern[nxt] in "?+":
+                        nxt += 1
+                    return True, nxt
+    return False, idx
+
+
+def _compile_safe_regex(pattern: str, *, label: str = "title_regex") -> re.Pattern[str]:
+    """Compile a regex while rejecting catastrophic backtracking patterns (ReDoS)."""
+    if not isinstance(pattern, str) or len(pattern) > _MAX_REGEX_LEN:
+        raise ValueError(f"{label} exceeds maximum length of {_MAX_REGEX_LEN}")
+    if "\x00" in pattern:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    compiled = re.compile(pattern)
+    # Track group stack: [has_repeat, has_alt]
+    stack: list[list[bool]] = [[False, False]]
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            continue
+        if ch == "(":
+            if len(stack) >= 16:
+                raise ValueError(f"{label} nesting depth exceeds limit")
+            stack.append([False, False])
+            i += 1
+            continue
+        if ch == ")":
+            if len(stack) > 1:
+                inner_repeat, inner_alt = stack.pop()
+                is_rep, nxt = _is_multi_quantifier(pattern, i + 1)
+                if is_rep and (inner_repeat or inner_alt):
+                    raise ValueError(f"{label} contains unsafe nested quantifiers")
+                if is_rep or inner_repeat:
+                    stack[-1][0] = True
+                i = nxt
+                continue
+            i += 1
+            continue
+        if ch == "|":
+            stack[-1][1] = True
+            i += 1
+            continue
+        is_rep, nxt = _is_multi_quantifier(pattern, i)
+        if is_rep:
+            stack[-1][0] = True
+            i = nxt
+            continue
+        i += 1
+    return compiled
 
 
 @dataclass(frozen=True)
@@ -141,9 +231,9 @@ def validate_rule(
     match_cfg = normalized.get("match")
     if isinstance(match_cfg, dict) and isinstance(match_cfg.get("title_regex"), str):
         try:
-            re.compile(match_cfg["title_regex"])
-        except re.error as err:
-            raise ValueError(f"{label}.match.title_regex is not a valid regex: {err}") from err
+            _compile_safe_regex(match_cfg["title_regex"], label=f"{label}.match.title_regex")
+        except (re.error, ValueError) as err:
+            raise ValueError(f"{label}.match.title_regex is not a valid safe regex: {err}") from err
 
     allowed_kinds = tuple(str(k) for k in (normalized.get("candidate_kinds") or ()))
     allowed_actions = tuple(str(a) for a in (normalized.get("candidate_actions") or ()))
@@ -245,15 +335,25 @@ def _rule_matches(rule: IntakeRule, item: dict) -> bool:
         return False
     match_cfg = rule.match
     if match_cfg:
-        title = str(item.get("title") or "")
+        title = str(item.get("title") or "")[:_MAX_TITLE_MATCH_LEN]
         if "title_contains" in match_cfg and str(match_cfg["title_contains"]).lower() not in title.lower():
             return False
-        if "title_regex" in match_cfg and not re.search(str(match_cfg["title_regex"]), title):
-            return False
+        if "title_regex" in match_cfg:
+            try:
+                pat = _compile_safe_regex(str(match_cfg["title_regex"]))
+            except (re.error, ValueError):
+                return False
+            if not pat.search(title):
+                return False
         if "author" in match_cfg and str(item.get("author") or "") != str(match_cfg["author"]):
             return False
-        if "trust" in match_cfg and str(item.get("trust") or "untrusted") not in match_cfg["trust"]:
-            return False
+        if "trust" in match_cfg:
+            trust_cfg = match_cfg["trust"]
+            allowed_trust = (trust_cfg,) if isinstance(trust_cfg, str) else trust_cfg
+            if not isinstance(allowed_trust, (list, tuple, set, frozenset)):
+                return False
+            if str(item.get("trust") or "untrusted") not in allowed_trust:
+                return False
     return True
 
 
@@ -298,8 +398,14 @@ def resolve_prompt_and_schema(
     root = (config_dir or paths.CONFIG_DIR).resolve()
     prompt_name = rule.prompt if rule is not None else DEFAULT_PROMPT
     schema_name = rule.schema if rule is not None else DEFAULT_SCHEMA
+    if not _NAME_RE.fullmatch(prompt_name):
+        raise ValueError(f"intake_extract prompt {prompt_name!r} has invalid name")
+    if not _NAME_RE.fullmatch(schema_name):
+        raise ValueError(f"intake_extract schema {schema_name!r} has invalid name")
 
-    cfg_prompt = root / "prompts" / f"{prompt_name}.md"
+    cfg_prompt = (root / "prompts" / f"{prompt_name}.md").resolve()
+    if not cfg_prompt.is_relative_to((root / "prompts").resolve()):
+        raise ValueError(f"intake_extract prompt {prompt_name!r} escapes prompts directory")
     eng_prompt = paths.PROMPTS_DIR / f"{prompt_name}.md"
     if cfg_prompt.is_file():
         raw = cfg_prompt.read_bytes()
@@ -332,7 +438,9 @@ def resolve_prompt_and_schema(
     else:
         raise ValueError(f"intake_extract prompt {prompt_name!r} does not exist")
 
-    cfg_schema = root / "schemas" / f"{schema_name}.json"
+    cfg_schema = (root / "schemas" / f"{schema_name}.json").resolve()
+    if not cfg_schema.is_relative_to((root / "schemas").resolve()):
+        raise ValueError(f"intake_extract schema {schema_name!r} escapes schemas directory")
     eng_schema = paths.SCHEMAS_DIR / f"{schema_name}.json"
     if cfg_schema.is_file():
         raw_s = cfg_schema.read_bytes()
@@ -406,7 +514,13 @@ def apply_rule_to_candidates(
 
         match_task = str(raw_c["match_task"]).strip() if isinstance(raw_c.get("match_task"), str) and raw_c["match_task"].strip() else None
         raw_conf = raw_c.get("match_confidence")
-        match_conf = float(raw_conf) if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool) else None
+        match_conf = (
+            float(raw_conf)
+            if isinstance(raw_conf, (int, float))
+            and not isinstance(raw_conf, bool)
+            and math.isfinite(float(raw_conf))
+            else None
+        )
         if match_conf is not None:
             match_conf = max(0.0, min(1.0, match_conf))
 

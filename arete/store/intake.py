@@ -21,7 +21,8 @@ MINER_CUTOVER_META_KEY = "miner_cutover"
 MINER_CONSUMER = "miner"
 
 INLINE_RAW_LIMIT = 256 * 1024
-ID_RE = re.compile(r"^IN-(\d+)$", re.IGNORECASE)
+MAX_INT64 = (1 << 63) - 1
+ID_RE = re.compile(r"^IN-([1-9][0-9]{0,17})$", re.IGNORECASE)
 STATUSES = frozenset(("new", "held", "extracted", "linked", "dismissed", "refused"))
 TRUST_LEVELS = frozenset(("untrusted", "internal", "owner"))
 CANDIDATE_STATES = frozenset(("proposed", "accepted", "linked", "dismissed"))
@@ -92,16 +93,16 @@ def format_id(item_id: int) -> str:
 
 def parse_id(value: str | int | None) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
-        return value if value > 0 else None
+        return value if 0 < value <= MAX_INT64 else None
     if not isinstance(value, str):
         return None
     text = value.strip()
     if match := ID_RE.fullmatch(text):
         num = int(match.group(1))
-        return num if num > 0 else None
-    if text.isascii() and text.isdecimal():
+        return num if 0 < num <= MAX_INT64 else None
+    if text.isascii() and text.isdecimal() and len(text) <= 18:
         num = int(text)
-        return num if num > 0 else None
+        return num if 0 < num <= MAX_INT64 else None
     return None
 
 

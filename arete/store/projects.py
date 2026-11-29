@@ -404,7 +404,12 @@ def entity_history(
     limit: int = 100,
     after: int | None = None,
 ) -> tuple[list[dict], int | None]:
-    epoch = str(conn.execute("SELECT value FROM schema_meta WHERE key = 'restore_epoch'").fetchone()[0])
+    if isinstance(limit, bool):
+        raise ValueError("limit must be an integer")
+    if after is not None and isinstance(after, bool):
+        raise ValueError("after must be an integer")
+    epoch_row = conn.execute("SELECT value FROM schema_meta WHERE key = 'restore_epoch'").fetchone()
+    epoch = str(epoch_row[0]) if epoch_row is not None else "0"
     limit = max(1, min(500, int(limit)))
     if after is not None:
         rows = conn.execute(

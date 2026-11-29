@@ -9,6 +9,7 @@ import statistics
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
 
 from . import attention, config, control, derived, jev_verdicts, prices, principals, run_lines, util
 from . import derived_stores as _derived_stores  # noqa: F401
@@ -18,6 +19,7 @@ from .store import inbox as inbox_store
 
 CHARTS = ("shipped", "flow", "needs-you", "cost", "grid", "burnup", "evals", "jev", "cycle", "faults")
 DEFAULT_DAYS = 7.0
+MAX_WINDOW_DAYS = 36_500.0
 COST_GROUPINGS = ("step", "kind", "model", "route", "day", "runner", "loop")
 SHIPPED_STATUSES = frozenset(("pr", "merged", "done"))
 FAILED_STATUSES = frozenset(("failed", "rejected", "interrupted"))
@@ -71,10 +73,29 @@ def _has_money_expand(conn: sqlite3.Connection) -> bool:
     return foundation.migration_applied(foundation.MONEY_EXPAND_SCHEMA, conn)
 
 
-def _window(days: float | None) -> tuple[float, str]:
-    d = DEFAULT_DAYS if days is None else float(days)
-    if not math.isfinite(d) or d < 0:
+def _validate_days(days: float | None, default: float = DEFAULT_DAYS) -> float:
+    if days is None:
+        return default
+    if isinstance(days, bool) or not isinstance(days, (int, float)):
         raise ValueError("days must be a finite nonnegative number")
+    try:
+        d = float(days)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("days must be a finite nonnegative number") from exc
+    if not math.isfinite(d) or d < 0 or d > MAX_WINDOW_DAYS:
+        raise ValueError(f"days must be a finite number between 0 and {MAX_WINDOW_DAYS:g}")
+    return d
+
+
+def _nusd_to_usd(nusd: int) -> float:
+    val = float(Decimal(nusd) / Decimal(1_000_000_000))
+    if not math.isfinite(val):
+        raise ValueError("nanodollar value out of finite float range")
+    return val
+
+
+def _window(days: float | None) -> tuple[float, str]:
+    d = _validate_days(days, DEFAULT_DAYS)
     try:
         return d, util.iso(util.now() - timedelta(days=d))
     except (OverflowError, ValueError) as exc:
@@ -144,6 +165,16 @@ def _route_info(row: dict) -> dict[str, str]:
     }
 
 
+def _safe_nonneg_int(val: object) -> int:
+    if isinstance(val, bool):
+        return 0
+    if type(val) is int:
+        return max(0, val)
+    if isinstance(val, float) and math.isfinite(val) and val >= 0:
+        return int(val)
+    return 0
+
+
 def _reprice_step(
     row: dict,
     kind: str,
@@ -153,10 +184,10 @@ def _reprice_step(
     model = str(row.get("model") or "")
     provider = str(row.get("provider") or "")
     auth_mode = str(row.get("auth_mode") or "")
-    tin = int(row.get("tokens_in") or 0)
-    tout = int(row.get("tokens_out") or 0)
-    cr = int(row.get("cache_read") or 0)
-    cw = int(row.get("cache_write") or 0)
+    tin = _safe_nonneg_int(row.get("tokens_in"))
+    tout = _safe_nonneg_int(row.get("tokens_out"))
+    cr = _safe_nonneg_int(row.get("cache_read"))
+    cw = _safe_nonneg_int(row.get("cache_write"))
     if kind == "models" and isinstance(rates_obj, dict):
         ts = str(row.get("ts") or "")
         try:
@@ -165,18 +196,18 @@ def _reprice_step(
             at = util.now()
         if at.tzinfo is None:
             at = at.replace(tzinfo=UTC)
-        quote = prices.applied(rates_obj, runner, (model,), at, tin if int(row.get("turns") or 0) <= 1 else None)
+        quote = prices.applied(rates_obj, runner, (model,), at, tin if _safe_nonneg_int(row.get("turns")) <= 1 else None)
         ref_nusd = prices.reference_nusd(quote, tin, tout, cr, cw)
         if ref_nusd is None:
             return None, None, quote
         paid_nusd = 0 if auth_mode in ("subscription", "local") or runner in ("replay", "guard") else ref_nusd
         return ref_nusd, paid_nusd, quote
     if kind == "billing" and isinstance(rates_obj, prices.BillingPolicy):
-        rec_cost = (
-            int(row["cost_nusd"]) / 1_000_000_000
-            if row.get("cost_nusd") is not None
-            else float(row.get("cost_usd") or 0.0)
-        )
+        raw_cn = row.get("cost_nusd")
+        if isinstance(raw_cn, int) and not isinstance(raw_cn, bool):
+            rec_cost: float | None = _nusd_to_usd(max(0, raw_cn))
+        else:
+            rec_cost = prices.finite_nonnegative_float(row.get("cost_usd"))
         outcome = prices.price_call(
             runner=runner,
             model=model,
@@ -207,7 +238,7 @@ def _query_cost(
     if by is not None and by not in COST_GROUPINGS:
         raise ValidationError(f"cannot group costs by {by}; pick one of {', '.join(COST_GROUPINGS)}")
     if since_override is not None:
-        win_days = DEFAULT_DAYS if days is None else float(days)
+        win_days = _validate_days(days, DEFAULT_DAYS)
         since = since_override
     else:
         win_days, since = _window(days)
@@ -449,8 +480,9 @@ def _query_cost(
         if not isinstance(recorded, dict):
             continue
         for cause in waits:
-            if type(recorded.get(cause)) in (int, float):
-                waits[cause] += recorded[cause]
+            raw_wait = recorded.get(cause)
+            if type(raw_wait) in (int, float) and math.isfinite(float(raw_wait)) and float(raw_wait) >= 0:
+                waits[cause] += float(raw_wait)
 
     series: dict[str, object] = {
         "days": win_days,
@@ -548,19 +580,13 @@ def _query_shipped(
     since_override: str | None = None,
 ) -> dict[str, object]:
     if since_override is not None:
-        win_days = 14.0 if days is None else float(days)
+        win_days = _validate_days(days, 14.0)
         since = since_override
         first_day = util.parse_iso(since).astimezone().date()
         day_count = max(1, int(round(win_days)))
         day_keys = [(first_day + timedelta(days=n)).isoformat() for n in range(day_count)]
     else:
-        win_days = 14.0 if days is None else float(days)
-        if not math.isfinite(win_days) or win_days < 0:
-            raise ValueError("days must be a finite nonnegative number")
-        day_count = max(1, int(math.ceil(win_days)))
-        first_day = datetime.now().astimezone().date() - timedelta(days=day_count - 1)
-        day_keys = [(first_day + timedelta(days=n)).isoformat() for n in range(day_count)]
-        since = util.iso(datetime.combine(first_day, time.min).astimezone().astimezone(UTC))
+        win_days, day_keys, since = _day_window(days, default=14.0)
 
     paid_expr = "COALESCE(SUM(s.paid_nusd), 0)" if _has_money_backfill(conn) else "0"
     rows = [
@@ -654,7 +680,7 @@ def _query_needs_you(
     since_override: str | None = None,
 ) -> dict[str, object]:
     if since_override is not None:
-        win_days = DEFAULT_DAYS if days is None else float(days)
+        win_days = _validate_days(days, DEFAULT_DAYS)
         since = since_override
     else:
         win_days, since = _window(days)
@@ -772,7 +798,7 @@ def _query_evals(
     since_override: str | None = None,
 ) -> dict[str, object]:
     if since_override is not None:
-        win_days = 14.0 if days is None else float(days)
+        win_days = _validate_days(days, 14.0)
         since = since_override
     else:
         win_days, since = _window(14.0 if days is None else days)
@@ -806,11 +832,21 @@ def _query_evals(
     }
 
 
+def _safe_json_dict(raw: object) -> dict:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _query_jev(conn: sqlite3.Connection, *, days: float | None = None) -> dict[str, object]:
     win_days, since = _window(days)
     cfg = config.load_or_problem()[0]
     rows = [
-        {**dict(r), "answers": json.loads(r["answers"]) if r["answers"] else {}}
+        {**dict(r), "answers": _safe_json_dict(r["answers"])}
         for r in conn.execute("SELECT * FROM verdicts WHERE at >= ? ORDER BY at", (since,))
     ]
     kinds: dict[str, dict] = {}
@@ -896,25 +932,33 @@ def _query_jev(conn: sqlite3.Connection, *, days: float | None = None) -> dict[s
 
 
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
-    if not sorted_vals:
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(float(pct)) or not 0.0 <= float(pct) <= 1.0:
+        raise ValueError(f"pct must be in [0, 1], not {pct!r}")
+    clean = [
+        float(v)
+        for v in sorted_vals
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    ]
+    if not clean:
         return 0.0
-    if len(sorted_vals) == 1:
-        return round(float(sorted_vals[0]), 2)
-    pos = (len(sorted_vals) - 1) * pct
+    if len(clean) == 1:
+        return round(clean[0], 2)
+    pos = (len(clean) - 1) * float(pct)
     lo = int(pos)
-    hi = min(lo + 1, len(sorted_vals) - 1)
+    hi = min(lo + 1, len(clean) - 1)
     frac = pos - lo
-    return round(float(sorted_vals[lo]) + (float(sorted_vals[hi]) - float(sorted_vals[lo])) * frac, 2)
+    return round(clean[lo] + (clean[hi] - clean[lo]) * frac, 2)
 
 
 def _day_window(days: float | None, default: float = 14.0) -> tuple[float, list[str], str]:
-    win_days = default if days is None else float(days)
-    if not math.isfinite(win_days) or win_days < 0:
-        raise ValueError("days must be a finite nonnegative number")
+    win_days = _validate_days(days, default)
     day_count = max(1, int(math.ceil(win_days)))
-    first_day = datetime.now().astimezone().date() - timedelta(days=day_count - 1)
-    day_keys = [(first_day + timedelta(days=n)).isoformat() for n in range(day_count)]
-    since = util.iso(datetime.combine(first_day, time.min).astimezone().astimezone(UTC))
+    try:
+        first_day = datetime.now().astimezone().date() - timedelta(days=day_count - 1)
+        day_keys = [(first_day + timedelta(days=n)).isoformat() for n in range(day_count)]
+        since = util.iso(datetime.combine(first_day, time.min).astimezone().astimezone(UTC))
+    except OverflowError as exc:
+        raise ValueError(f"cannot look back {win_days:g} days: {exc}") from exc
     return win_days, day_keys, since
 
 
@@ -1072,8 +1116,14 @@ def _query_cycle(
         if not ready_at or not done_at:
             continue
         try:
-            hours = (util.parse_iso(str(done_at)) - util.parse_iso(str(ready_at))).total_seconds() / 3600.0
-        except ValueError:
+            ready_dt = util.parse_iso(str(ready_at))
+            done_dt = util.parse_iso(str(done_at))
+            if ready_dt.tzinfo is None:
+                ready_dt = ready_dt.replace(tzinfo=UTC)
+            if done_dt.tzinfo is None:
+                done_dt = done_dt.replace(tzinfo=UTC)
+            hours = (done_dt - ready_dt).total_seconds() / 3600.0
+        except (ValueError, TypeError):
             continue
         if hours < 0:
             continue
@@ -1180,9 +1230,7 @@ def _query_step_grid(
 ) -> dict[str, object]:
     from . import floor as floor_mod
 
-    win_days = 30.0 if days is None else float(days)
-    if not math.isfinite(win_days) or win_days < 0:
-        raise ValueError("days must be a finite nonnegative number")
+    win_days = _validate_days(days, 30.0)
     adw_rows = conn.execute(
         "SELECT DISTINCT adw FROM runs WHERE COALESCE(adw, '') != '' AND kind = 'pipeline' ORDER BY adw"
     ).fetchall()
@@ -1271,8 +1319,18 @@ def insights_screen(conn: sqlite3.Connection, *, days: float | None = 30.0) -> d
             (month_since,),
         ).fetchone()[0]
     )
-    daily_budget = float(cfg.daily_budget_usd) if cfg.daily_budget_usd else 120.0
-    month_budget = round(daily_budget * 30.0, 2) if cfg.daily_budget_usd else 2400.0
+    raw_budget = cfg.daily_budget_usd
+    if (
+        isinstance(raw_budget, (int, float))
+        and not isinstance(raw_budget, bool)
+        and math.isfinite(float(raw_budget))
+        and float(raw_budget) > 0
+    ):
+        daily_budget = float(raw_budget)
+        month_budget = round(daily_budget * 30.0, 2)
+    else:
+        daily_budget = 120.0
+        month_budget = 2400.0
 
     raised_counts: Counter[str] = Counter()
     standing_counts = dict.fromkeys(day_keys, 0)
@@ -1373,6 +1431,8 @@ def query(
 ) -> tuple[dict[str, object], str]:
     if chart not in CHARTS:
         raise ValueError(f"unknown insight chart {chart!r}; pick one of {', '.join(CHARTS)}")
+    if min_seq is not None and (type(min_seq) is not int or min_seq < 0):
+        raise ValueError(f"min_seq must be a nonnegative integer, not {min_seq!r}")
     if conn is None:
         with foundation.one_read() as read_conn:
             return query(
