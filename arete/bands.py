@@ -44,14 +44,46 @@ def parse_provider_target(target: str) -> str:
     return line_id
 
 
+def _valid_band_pair(bounds: object) -> tuple[float, float] | None:
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+        return None
+    raw_lo, raw_hi = bounds[0], bounds[1]
+    if isinstance(raw_lo, bool) or isinstance(raw_hi, bool):
+        return None
+    if not isinstance(raw_lo, (int, float)) or not isinstance(raw_hi, (int, float)):
+        return None
+    try:
+        lo, hi = float(raw_lo), float(raw_hi)
+    except (OverflowError, ValueError):
+        return None
+    if not (math.isfinite(lo) and math.isfinite(hi)) or lo < 0 or hi < lo:
+        return None
+    return lo, hi
+
+
 def percentile(sorted_vals: Sequence[float], pct: float) -> int:
-    if len(sorted_vals) == 1:
-        return max(0, round(sorted_vals[0]))
-    pos = (len(sorted_vals) - 1) * pct
+    if not sorted_vals:
+        raise ValueError("percentile requires at least one value")
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+        raise ValueError(f"pct must be a finite number in [0, 1], not {pct!r}")
+    pct_f = float(pct)
+    if not math.isfinite(pct_f) or pct_f < 0.0 or pct_f > 1.0:
+        raise ValueError(f"pct must be in [0, 1], not {pct!r}")
+    clean: list[float] = []
+    for v in sorted_vals:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"percentile values must be numeric, not {v!r}")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"percentile values must be finite, not {v!r}")
+        clean.append(fv)
+    if len(clean) == 1:
+        return max(0, round(clean[0]))
+    pos = (len(clean) - 1) * pct_f
     lo = int(pos)
-    hi = min(lo + 1, len(sorted_vals) - 1)
+    hi = min(lo + 1, len(clean) - 1)
     frac = pos - lo
-    return max(0, round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac))
+    return max(0, round(clean[lo] + (clean[hi] - clean[lo]) * frac))
 
 
 def _canonical_band(raw: object) -> dict[str, list[int | float]]:
@@ -59,10 +91,10 @@ def _canonical_band(raw: object) -> dict[str, list[int | float]]:
         return {}
     out: dict[str, list[int | float]] = {}
     for node in sorted(raw):
-        bounds = raw[node]
-        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+        pair = _valid_band_pair(raw[node])
+        if pair is None:
             continue
-        lo, hi = float(bounds[0]), float(bounds[1])
+        lo, hi = pair
         out[str(node)] = [int(lo) if lo.is_integer() else lo, int(hi) if hi.is_integer() else hi]
     return out
 
@@ -100,7 +132,10 @@ def compute_line_band(conn: sqlite3.Connection, line_id: str) -> tuple[dict[str,
         node = str(row["node_name"] or "").strip()
         if not node:
             continue
-        sec = float(row["seconds"])
+        raw_sec = row["seconds"]
+        if isinstance(raw_sec, bool) or not isinstance(raw_sec, (int, float)):
+            continue
+        sec = float(raw_sec)
         if not math.isfinite(sec) or sec < 0:
             continue
         bucket = per_node.setdefault(node, [])
@@ -178,12 +213,17 @@ def run_eta(
     partial = False
     remaining = 0.0
 
-    running_band = band.get(running_node)
-    if running_band is not None and len(running_band) == 2:
-        hi = float(running_band[1])
+    running_pair = _valid_band_pair(band.get(running_node))
+    if running_pair is not None:
+        hi = running_pair[1]
         elapsed = 0.0
         raw_sec = running_step.get("seconds")
-        if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and raw_sec > 0:
+        if (
+            isinstance(raw_sec, (int, float))
+            and not isinstance(raw_sec, bool)
+            and math.isfinite(float(raw_sec))
+            and float(raw_sec) > 0
+        ):
             elapsed = float(raw_sec)
         else:
             started_stamp = running_step.get("queued_at") or running_step.get("ts")
@@ -198,13 +238,19 @@ def run_eta(
     for step in step_rows[running_idx + 1:]:
         if _step_status(step) != "queued":
             continue
-        q_band = band.get(_step_node(step))
-        if q_band is not None and len(q_band) == 2:
-            remaining += (float(q_band[0]) + float(q_band[1])) / 2.0
+        q_pair = _valid_band_pair(band.get(_step_node(step)))
+        if q_pair is not None:
+            remaining += (q_pair[0] + q_pair[1]) / 2.0
         else:
             partial = True
 
-    return util.iso(current + timedelta(seconds=round(remaining))), partial
+    if not math.isfinite(remaining):
+        return None, True
+    try:
+        eta_dt = current + timedelta(seconds=round(remaining))
+    except OverflowError:
+        return None, True
+    return util.iso(eta_dt), partial
 
 
 def recompute(

@@ -14,6 +14,8 @@ from .store import derived as derived_store
 from .store import events
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_WHERE_TERM_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*=\s*\?\s*$")
+_AND_SPLIT_RE = re.compile(r"\s+AND\s+", re.IGNORECASE)
 _EMPTY_COLUMNS: Mapping[str, tuple[str, ...]] = {}
 
 
@@ -64,7 +66,7 @@ class Provider:
     enumerate_names: Callable[[sqlite3.Connection], Sequence[str]] | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name.strip():
+        if not isinstance(self.name, str) or not self.name.strip() or "\x00" in self.name:
             raise ValueError("derived provider name must be a non-empty string")
         if type(self.code_version) is not int or self.code_version < 1:
             raise ValueError(f"derived provider {self.name!r}: code_version must be an int >= 1")
@@ -138,10 +140,37 @@ class DoctorTarget:
     required_by: tuple[str, ...] = ()
 
 
-def _ident(name: str) -> str:
+def validate_ident(name: str) -> str:
     if not isinstance(name, str) or not _IDENT_RE.fullmatch(name):
         raise ValueError(f"invalid SQL identifier: {name!r}")
     return foundation.quoted(name)
+
+
+def _ident(name: str) -> str:
+    return validate_ident(name)
+
+
+def _validated_where_clause(where: str, params: Sequence[object]) -> str:
+    if not where:
+        if params:
+            raise ValueError("exact_table_diff params provided without where clause")
+        return ""
+    if not isinstance(where, str) or "\x00" in where:
+        raise ValueError("exact_table_diff where clause must be a safe string")
+    terms = _AND_SPLIT_RE.split(where.strip())
+    quoted_terms: list[str] = []
+    for term in terms:
+        m = _WHERE_TERM_RE.fullmatch(term)
+        if not m:
+            raise ValueError(f"exact_table_diff where clause only supports '<col> = ?' predicates: {where!r}")
+        ident_parts = m.group(1).split(".")
+        quoted_ident = ".".join(validate_ident(part) for part in ident_parts)
+        quoted_terms.append(f"{quoted_ident} = ?")
+    if len(params) != len(quoted_terms):
+        raise ValueError(
+            f"exact_table_diff parameter count mismatch (expected {len(quoted_terms)}, got {len(params)})"
+        )
+    return " WHERE " + " AND ".join(quoted_terms)
 
 
 def table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -198,8 +227,10 @@ def exact_table_diff(
     keys = tuple(columns) if key_columns is None else tuple(key_columns)
     if not keys:
         raise ValueError("exact_table_diff requires at least one key column")
+    if type(sample_limit) is not int or sample_limit < 0:
+        raise ValueError(f"invalid sample_limit: {sample_limit!r}")
     keys_q = ", ".join(_ident(c) for c in keys)
-    where_sql = f" WHERE {where}" if where else ""
+    where_sql = _validated_where_clause(where, params)
     base_sql = (
         f"SELECT {keys_q} FROM ("  # noqa: S608
         f"  SELECT {cols_q} FROM main.{live_q}{where_sql}"
@@ -582,8 +613,11 @@ class Registry:
                 raise ValueError(f"derived provider {store_name!r} returned invalid diff_rows {report.diff_rows!r}")
             mark = provider.source_mark(conn, store_name) if report.source_mark is None else report.source_mark
         finally:
-            conn.execute("ROLLBACK TO SAVEPOINT derived_check")
-            conn.execute("RELEASE SAVEPOINT derived_check")
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT derived_check")
+                conn.execute("RELEASE SAVEPOINT derived_check")
+            except sqlite3.Error:
+                pass
         detail = report.detail or (
             f"{report.diff_rows} diff {'row' if report.diff_rows == 1 else 'rows'}"
             if report.diff_rows
