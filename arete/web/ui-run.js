@@ -16,6 +16,7 @@ import { safeLink } from "./ui-operations.js";
 import { RunWaterfall } from "./ui-run-waterfall.js";
 import { RunSteer, waitingTarget } from "./ui-run-steer.js";
 import { RunSandbox, loadSandbox } from "./ui-run-sandbox.js";
+import { replaceHash } from "./ui-safe.js";
 import { sessionIdleHours, fetchSessionChoices } from "./ui-sessions.js";
 
 const html = htm.bind(h);
@@ -69,7 +70,7 @@ export function applyQueue(view) {
   if (JSON.stringify(rows) !== JSON.stringify(queue.state.rows)) queue.setRows(rows);
   const route = parse(location.hash);
   const first = GROUPS.flatMap((name) => queue.rows().filter((row) => row.group === name))[0];
-  if (route.screen === "run" && !route.path[0] && first) location.replace(hashOf(first.id));
+  if (route.screen === "run" && !route.path[0] && first) replaceHash(hashOf(first.id));
 }
 
 let focus = null;

@@ -14,7 +14,6 @@ import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from urllib.request import urlopen
 
 from . import config, delegation, gh, jev, paths, principals, slots, steps, util, verify, workspace
 from .review import Review
@@ -344,7 +343,8 @@ def healthy() -> str:
             and server.get("scheme") == "https" and server.get("state") == str(paths.STATE_DIR)
             and server.get("config") == str(paths.CONFIG_FILE) and server.get("pid") == beat.get("pid")
             and util.pid_alive(server.get("pid")), "the local service is not healthy")
-    with urlopen(f"https://{server['host']}:{server['port']}/api/meta", timeout=10) as response:
+    with util.urlopen_http(f"https://{server['host']}:{server['port']}/api/meta", timeout=10,
+                           schemes=("https",)) as response:
         require(response.status == 200 and json.load(response)["schema"]["version"] == beat["schema"],
                 "the dashboard API did not confirm the healthy schema")
     return beat["at"]

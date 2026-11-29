@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -308,11 +309,15 @@ def _run(
             judge = None
             if sys.platform == "linux":
                 token = jev.worker_key() if worker_jev or openrouter else ""
-                if token and api_key == token:
+                token_bytes = token.encode("utf-8")
+                if token and hmac.compare_digest((api_key or "").encode("utf-8"), token_bytes):
                     return Result(ok=False, session=resume,
                                   error="Confined Claude requires a provider credential separate from the JEV credential")
                 if token:
-                    env = {name: value for name, value in env.items() if value != token}
+                    env = {
+                        name: value for name, value in env.items()
+                        if not hmac.compare_digest(value.encode("utf-8"), token_bytes)
+                    }
                 if token and worker_jev:
                     try:
                         roots = (Path(cwd).resolve(), *(Path(root).resolve() for root in add_dirs or ()))

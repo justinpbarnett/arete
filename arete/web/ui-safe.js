@@ -30,6 +30,12 @@ export function safeHashPath(hash, fallback = undefined) {
   return normalized;
 }
 
+export function replaceHash(hash) {
+  const safe = safeHashPath(hash);
+  if (safe && typeof location !== "undefined") location.replace(safe);
+  return safe;
+}
+
 export function safeHref(href, { allowHash = true, allowSameOriginPath = false, protocols = ["https:", "http:"] } = {}) {
   if (typeof href !== "string") return undefined;
   const trimmed = href.trim();

@@ -16,12 +16,53 @@ ENVIRON_OWNERS = frozenset({"arete/environment.py", "arete/scrub.py"})
 # Only store/db.py owns the main DB; cohorts.py owns the separate owner-state cohorts.sqlite;
 # serve_guard.py runs before the arete package loads during startup/rollback checks.
 SQLITE_CONNECT_OWNERS = frozenset({"arete/store/db.py", "arete/cohorts.py", "arete/serve_guard.py"})
+URLOPEN_OWNERS = frozenset({"arete/util.py"})
+BOUNDED_DECOMPRESS_FILES = frozenset({
+    "arete/run_streams.py",
+    "arete/worker_listener.py",
+    "arete/dashboard.py",
+    "arete/api.py",
+    "arete/exports.py",
+})
+SPLITLINES_FORBIDDEN_FILES = frozenset({"arete/run_streams.py", "arete/worker_listener.py"})
+ASCII_DIGIT_GUARD_FILES = frozenset({
+    "arete/api.py",
+    "arete/devices.py",
+    "arete/worker_listener.py",
+    "arete/remote_worker.py",
+    "arete/drafts.py",
+    "arete/viewfilter.py",
+    "arete/lines.py",
+})
+OS_SPAWN_FUNCS = frozenset({
+    "system", "popen", "spawnl", "spawnle", "spawnlp", "spawnlpe",
+    "spawnv", "spawnve", "spawnvp", "spawnvpe",
+})
+SENSITIVE_SECRET_SUBSTRINGS = (
+    "secret", "signature", "hmac", "passcode", "pairing_code", "bearer",
+    "api_key", "webhook_key", "signing_key", "capability",
+    "auth_token", "access_token", "session_token", "refresh_token",
+    "csrf_token", "pairing_token", "fence_token", "supplied_token", "client_token",
+    "expected_sig", "expected_hmac", "expected_digest", "stored_digest",
+    "expected_proof", "stored_proof",
+)
+SENSITIVE_PATH_SUFFIXES = ("_dir", "_path", "_file", "_url", "_header", "_name")
+SENSITIVE_COMPARE_PARTNERS = frozenset({
+    "expected", "stored", "supplied", "received", "candidate", "actual",
+    "secret", "key", "token", "api_key", "value", "computed", "digest",
+})
 UNSAFE_DESER_CALLS = {
     "pickle": frozenset({"load", "loads"}),
     "marshal": frozenset({"load", "loads"}),
 }
 SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"})
 CONFLICT_MARKER = re.compile(r"^(?:<{7} |>{7} )")
+RAW_FETCH_OWNERS = frozenset({
+    "arete/web/ui-request.js",
+    "arete/web/ui-write.js",
+    "arete/web/browser-auth.js",
+    "arete/web/sw.js",
+})
 
 REGEX_PRECEDERS = frozenset("=([{,;?:!&|~+-*%^<>")
 REGEX_KEYWORDS = frozenset({
@@ -43,6 +84,24 @@ JS_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
      "use `textContent` or DOM/Preact builders"),
 )
 JS_JAVASCRIPT_URL = re.compile(r"\bjavascript\s*:", re.IGNORECASE)
+JS_NEW_URL = re.compile(r"\bnew\s+URL\s*\(")
+JS_WINDOW_OPEN = re.compile(r"\b(?:window|globalThis)(?:\s*\?\.)?\s*\.\s*open(?:\s*\?\.)?\s*\(")
+JS_TARGET_BLANK_TAG = re.compile(r"<[a-zA-Z][^>]*\btarget\s*=\s*(['\"])_blank\1[^>]*>", re.DOTALL)
+JS_TARGET_BLANK_OBJ = re.compile(r"\btarget\s*:\s*(['\"])_blank\1")
+JS_REL_NOOPENER = re.compile(r"\brel\b[^;\n>]*\bnoopener\b")
+JS_INLINE_STYLE = re.compile(r"(?<![\w-])style\s*=")
+JS_HTML_STYLE = re.compile(r"<[^>]*\sstyle\s*=")
+JS_RAW_FETCH = re.compile(r"(?:(?<![.\w$])|(?:\b(?:globalThis|window|self)\s*\.\s*))fetch\s*\(")
+JS_MUTATING_METHOD = re.compile(r"\bmethod\s*:\s*['\"](?:POST|PUT|DELETE|PATCH)['\"]", re.IGNORECASE)
+JS_STALE_CLASSIC = re.compile(r"(?:\bin classic\b|href\s*=\s*['\"]/classic\b|/#incident/)", re.IGNORECASE)
+JS_DECODE_URI_COMPONENT = re.compile(r"(?<![.\w$])decodeURIComponent\s*\(")
+JS_LOCATION_NAV = re.compile(
+    r"\b(?:(?:window|document|globalThis)\s*\.\s*)?location(?:\s*\?\.)?\s*\.\s*(?:href\s*=(?!=)|(?:assign|replace)\s*\()",
+)
+JS_SAFE_LOCATION_LITERAL = re.compile(
+    r"\b(?:(?:window|document|globalThis)\s*\.\s*)?location(?:\s*\?\.)?\s*\.\s*"
+    r"(?:href\s*=\s*(['\"])[/#][^\"'`${}\n]*\1|(?:assign|replace)\s*\(\s*(['\"])[/#][^\"'`${}\n]*\2\s*\))",
+)
 
 
 def _prev_token_allows_regex(out: list[str]) -> bool:
@@ -198,6 +257,79 @@ def strip_js(src: str) -> str:
     return stripped
 
 
+def _check_web_html_and_js_sinks(rel: str, raw: str, stripped: str, strings: list[tuple[int, str]]) -> list[str]:
+    errors: list[str] = []
+    raw_lines = raw.splitlines()
+    stripped_lines = stripped.splitlines()
+
+    if rel != "arete/web/ui-safe.js":
+        for lineno, line in enumerate(stripped_lines, 1):
+            if JS_NEW_URL.search(line):
+                raw_line = raw_lines[lineno - 1] if lineno <= len(raw_lines) else ""
+                if rel == "arete/web/sw.js" and "self.location.origin" in raw_line:
+                    continue
+                errors.append(f"{rel}:{lineno}: JS009 Use `ui-safe.js` URL helpers instead of raw `new URL()`")
+
+    for match in JS_TARGET_BLANK_TAG.finditer(raw):
+        if not JS_REL_NOOPENER.search(match.group(0)):
+            lineno = raw.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel}:{lineno}: JS010 `target=\"_blank\"` must include `rel=\"noopener ...\"`")
+
+    for lineno, line in enumerate(raw_lines, 1):
+        if JS_TARGET_BLANK_OBJ.search(line) and not JS_REL_NOOPENER.search(line):
+            errors.append(f"{rel}:{lineno}: JS010 `target: \"_blank\"` must include `rel` with `noopener`")
+        if JS_WINDOW_OPEN.search(line) and "noopener" not in line:
+            errors.append(f"{rel}:{lineno}: JS010 `window.open()` must include `noopener` in window features")
+        if JS_STALE_CLASSIC.search(line):
+            errors.append(f"{rel}:{lineno}: JS013 Remove stale classic UI link or `/#incident/` reference")
+
+    for lineno, text in strings:
+        if JS_JAVASCRIPT_URL.search(text):
+            errors.append(f"{rel}:{lineno}: JS008 Avoid `javascript:` URLs")
+        if JS_INLINE_STYLE.search(text):
+            errors.append(f"{rel}:{lineno}: JS011 Avoid inline `style=` attributes (violates CSP)")
+
+    if rel not in RAW_FETCH_OWNERS:
+        for lineno, line in enumerate(stripped_lines, 1):
+            if JS_RAW_FETCH.search(line) and not re.search(r"\bfunction\s+fetch\s*\(", line):
+                errors.append(
+                    f"{rel}:{lineno}: JS012 Use `webFetch` from `ui-request.js` instead of raw `fetch()`",
+                )
+    elif rel == "arete/web/sw.js":
+        for lineno, line in enumerate(raw_lines, 1):
+            if JS_MUTATING_METHOD.search(line):
+                errors.append(f"{rel}:{lineno}: JS012 `sw.js` may only perform GET `fetch()` requests")
+
+    if rel != "arete/web/ui-safe.js":
+        for lineno, line in enumerate(stripped_lines, 1):
+            if JS_DECODE_URI_COMPONENT.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: JS014 Use `safeDecodeURIComponent()` from `ui-safe.js` "
+                    "instead of bare `decodeURIComponent()`",
+                )
+            if JS_LOCATION_NAV.search(line):
+                raw_line = raw_lines[lineno - 1] if lineno <= len(raw_lines) else ""
+                if not JS_SAFE_LOCATION_LITERAL.search(raw_line):
+                    errors.append(
+                        f"{rel}:{lineno}: JS015 Use `ui-safe.js` navigation helpers instead of direct `location` mutation",
+                    )
+    return errors
+
+
+def check_html_source(rel: str, raw: str) -> list[str]:
+    errors: list[str] = []
+    for match in JS_TARGET_BLANK_TAG.finditer(raw):
+        if not JS_REL_NOOPENER.search(match.group(0)):
+            lineno = raw.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel}:{lineno}: JS010 `target=\"_blank\"` must include `rel=\"noopener ...\"`")
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        if JS_HTML_STYLE.search(line):
+            errors.append(f"{rel}:{lineno}: JS011 Avoid inline `style=` attributes in HTML (violates CSP)")
+        if JS_STALE_CLASSIC.search(line):
+            errors.append(f"{rel}:{lineno}: JS013 Remove stale classic UI link or `/#incident/` reference")
+    return errors
+
+
 def check_js_source(rel: str, raw: str) -> list[str]:
     errors: list[str] = []
     strings: list[tuple[int, str]] = []
@@ -208,25 +340,27 @@ def check_js_source(rel: str, raw: str) -> list[str]:
                 if code == "JS005" and re.search(r"\bnull\s*$", line[:match.start()]):
                     continue
                 errors.append(f"{rel}:{lineno}: {code} {message}")
-    if not rel.startswith("tests/"):
-        for lineno, text in strings:
-            if JS_JAVASCRIPT_URL.search(text):
-                errors.append(f"{rel}:{lineno}: JS008 Avoid `javascript:` URLs")
+    if rel.startswith("arete/web/"):
+        errors.extend(_check_web_html_and_js_sinks(rel, raw, stripped, strings))
     return errors
 
 
 def check_js_files() -> list[str]:
     errors: list[str] = []
     web_js = sorted(p for p in (ROOT / "arete" / "web").glob("*.js") if not p.name.startswith("vendor"))
+    web_html = sorted((ROOT / "arete" / "web").glob("*.html"))
     test_mjs = sorted((ROOT / "tests").glob("*.mjs"))
 
     for path in (*web_js, *test_mjs):
         rel = path.relative_to(ROOT).as_posix()
         errors.extend(check_js_source(rel, path.read_text(encoding="utf-8")))
+    for path in web_html:
+        rel = path.relative_to(ROOT).as_posix()
+        errors.extend(check_html_source(rel, path.read_text(encoding="utf-8")))
 
     node = shutil.which("node")
     if node:
-        for path in test_mjs:
+        for path in (*web_js, *test_mjs):
             proc = subprocess.run([node, "--check", str(path)], capture_output=True, text=True, check=False)
             if proc.returncode != 0:
                 rel = path.relative_to(ROOT).as_posix()
@@ -267,6 +401,80 @@ def _safe_yaml_loader(node: ast.AST | None) -> bool:
     return False
 
 
+def _requires_ascii_digit_guard(rel: str) -> bool:
+    return rel in ASCII_DIGIT_GUARD_FILES or rel.startswith(("arete/store/", "arete/intake_"))
+
+
+def _is_tar_filter_data(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg == "filter" and isinstance(kw.value, ast.Constant) and kw.value.value == "data":
+            return True
+    return False
+
+
+def _expr_calls_isascii(expr: ast.AST, target: ast.AST) -> bool:
+    target_dump = ast.dump(target)
+    target_name = target.id if isinstance(target, ast.Name) else None
+    for sub in ast.walk(expr):
+        if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "isascii" and not sub.args and not sub.keywords):
+            recv = sub.func.value
+            if ast.dump(recv) == target_dump:
+                return True
+            if (target_name is not None and isinstance(recv, ast.NamedExpr)
+                    and recv.target.id == target_name):
+                return True
+    return False
+
+
+def _has_ascii_guard(call: ast.Call, parents: tuple[ast.AST, ...]) -> bool:
+    assert isinstance(call.func, ast.Attribute)
+    target = call.func.value
+    for ancestor in reversed(parents):
+        if isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+            break
+        if isinstance(ancestor, (ast.BoolOp, ast.IfExp, ast.comprehension, ast.Assert, ast.Assign, ast.Return)):
+            if _expr_calls_isascii(ancestor, target):
+                return True
+        elif isinstance(ancestor, (ast.If, ast.While)):
+            if _expr_calls_isascii(ancestor.test, target):
+                return True
+    return False
+
+
+def _ident_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id.lower()
+    if isinstance(node, ast.Attribute):
+        return node.attr.lower()
+    return None
+
+
+def _is_hmac_digest_call(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == "hmac"
+            and node.func.attr == "digest")
+
+
+def _is_sensitive_compare(left: ast.AST, right: ast.AST) -> bool:
+    if isinstance(left, ast.Constant) or isinstance(right, ast.Constant):
+        return False
+    if _is_hmac_digest_call(left) or _is_hmac_digest_call(right):
+        return True
+    ln, rn = _ident_name(left), _ident_name(right)
+    for name in (ln, rn):
+        if name and not name.endswith(SENSITIVE_PATH_SUFFIXES) and any(s in name for s in SENSITIVE_SECRET_SUBSTRINGS):
+            return True
+    if ln == "token" and rn and not rn.endswith(SENSITIVE_PATH_SUFFIXES) and (
+        rn in SENSITIVE_COMPARE_PARTNERS or any(p in rn for p in SENSITIVE_COMPARE_PARTNERS)
+    ):
+        return True
+    return bool(
+        rn == "token" and ln and not ln.endswith(SENSITIVE_PATH_SUFFIXES)
+        and (ln in SENSITIVE_COMPARE_PARTNERS or any(p in ln for p in SENSITIVE_COMPARE_PARTNERS)),
+    )
+
+
 def check_python_source(rel: str, text: str) -> list[str]:
     errors: list[str] = []
     tree = ast.parse(text, filename=rel)
@@ -279,9 +487,18 @@ def check_python_source(rel: str, text: str) -> list[str]:
     sqlite_connect_aliases: set[str] = set()
     unsafe_deser_aliases: dict[str, str] = {}
     yaml_load_aliases: set[str] = set()
+    os_spawn_aliases: dict[str, str] = {}
+    unpack_archive_aliases: set[str] = set()
+    urlopen_aliases: set[str] = set()
+    urllib_request_aliases: set[str] = set()
+    decompress_aliases: dict[str, str] = {}
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "urllib.request":
+                    urllib_request_aliases.add(alias.asname or "urllib.request")
+        elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             if not in_store and mod in ("store.db", "arete.store.db"):
                 bad = [alias.name for alias in node.names if alias.name in FORBIDDEN_DB_IMPORTS]
@@ -299,10 +516,28 @@ def check_python_source(rel: str, text: str) -> list[str]:
                 for alias in node.names:
                     if alias.name == "environ":
                         environ_aliases.add(alias.asname or alias.name)
+                    elif alias.name in OS_SPAWN_FUNCS:
+                        os_spawn_aliases[alias.asname or alias.name] = alias.name
             elif mod == "sqlite3":
                 for alias in node.names:
                     if alias.name == "connect":
                         sqlite_connect_aliases.add(alias.asname or alias.name)
+            elif mod == "shutil":
+                for alias in node.names:
+                    if alias.name == "unpack_archive":
+                        unpack_archive_aliases.add(alias.asname or alias.name)
+            elif mod == "urllib.request":
+                for alias in node.names:
+                    if alias.name == "urlopen":
+                        urlopen_aliases.add(alias.asname or alias.name)
+            elif mod == "urllib":
+                for alias in node.names:
+                    if alias.name == "request":
+                        urllib_request_aliases.add(alias.asname or alias.name)
+            elif mod in ("zlib", "gzip"):
+                for alias in node.names:
+                    if alias.name == "decompress":
+                        decompress_aliases[alias.asname or alias.name] = f"{mod}.decompress"
             elif mod in UNSAFE_DESER_CALLS:
                 for alias in node.names:
                     if alias.name in UNSAFE_DESER_CALLS[mod]:
@@ -312,8 +547,12 @@ def check_python_source(rel: str, text: str) -> list[str]:
                     if alias.name == "load":
                         yaml_load_aliases.add(alias.asname or alias.name)
 
-    # Walk with enclosing function name so scratch.spawn's validated **kwargs wrapper is recognized.
-    def visit(node: ast.AST, func_name: str = "") -> None:
+    ascii_guard_required = _requires_ascii_digit_guard(rel)
+    decompress_bounded = rel in BOUNDED_DECOMPRESS_FILES
+    splitlines_forbidden = rel in SPLITLINES_FORBIDDEN_FILES
+
+    # Walk with enclosing function name and ancestor stack for contextual AST checks.
+    def visit(node: ast.AST, func_name: str = "", parents: tuple[ast.AST, ...] = ()) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             func_name = node.name
 
@@ -389,6 +628,87 @@ def check_python_source(rel: str, text: str) -> list[str]:
                         "use `yaml.safe_load()`",
                     )
 
+            # ARETE007: unsafe archive extraction
+            if isinstance(fn, ast.Attribute) and fn.attr in ("extract", "extractall"):
+                if not _is_tar_filter_data(node):
+                    errors.append(
+                        f"{rel}:{node.lineno}: ARETE007 Unsafe archive `.{fn.attr}()` without "
+                        "`filter='data'` is forbidden",
+                    )
+            elif (
+                (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                 and fn.value.id == "shutil" and fn.attr == "unpack_archive")
+                or (isinstance(fn, ast.Name) and fn.id in unpack_archive_aliases)
+            ):
+                errors.append(f"{rel}:{node.lineno}: ARETE007 `shutil.unpack_archive()` is forbidden in `arete/`")
+
+            # ARETE009: os.system / os.popen / os.spawn*
+            if (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "os" and fn.attr in OS_SPAWN_FUNCS):
+                errors.append(f"{rel}:{node.lineno}: ARETE009 `os.{fn.attr}()` is forbidden; use `subprocess`")
+            elif isinstance(fn, ast.Name) and fn.id in os_spawn_aliases:
+                errors.append(
+                    f"{rel}:{node.lineno}: ARETE009 `os.{os_spawn_aliases[fn.id]}()` is forbidden; use `subprocess`",
+                )
+
+            # ARETE010: raw urllib.request.urlopen outside arete/util.py
+            if rel not in URLOPEN_OWNERS:
+                is_raw_urlopen = (
+                    (isinstance(fn, ast.Name) and fn.id in urlopen_aliases)
+                    or (isinstance(fn, ast.Attribute) and fn.attr == "urlopen" and (
+                        (isinstance(fn.value, ast.Name) and fn.value.id in urllib_request_aliases)
+                        or (isinstance(fn.value, ast.Attribute) and isinstance(fn.value.value, ast.Name)
+                            and fn.value.value.id == "urllib" and fn.value.attr == "request")
+                    ))
+                )
+                if is_raw_urlopen:
+                    errors.append(
+                        f"{rel}:{node.lineno}: ARETE010 Raw `urlopen()` is forbidden outside `arete/util.py`; "
+                        "use `util.urlopen_http()`",
+                    )
+
+            # ARETE011: unbounded zlib.decompress / gzip.decompress in streaming/boundary modules
+            if decompress_bounded:
+                unbounded_name: str | None = None
+                if (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                        and fn.value.id in ("zlib", "gzip") and fn.attr == "decompress"):
+                    unbounded_name = f"{fn.value.id}.decompress"
+                elif isinstance(fn, ast.Name) and fn.id in decompress_aliases:
+                    unbounded_name = decompress_aliases[fn.id]
+                if unbounded_name:
+                    errors.append(
+                        f"{rel}:{node.lineno}: ARETE011 Unbounded `{unbounded_name}()` is forbidden in `{rel}`; "
+                        "use `zlib.decompressobj(...).decompress(..., max_length=...)`",
+                    )
+
+            # ARETE012: .isdigit()/.isdecimal()/.isnumeric() without .isascii() guard
+            if (ascii_guard_required and isinstance(fn, ast.Attribute)
+                    and fn.attr in ("isdigit", "isdecimal", "isnumeric")
+                    and not node.args and not node.keywords):
+                if not _has_ascii_guard(node, parents):
+                    errors.append(
+                        f"{rel}:{node.lineno}: ARETE012 `.{fn.attr}()` in `{rel}` requires an `.isascii()` guard "
+                        "(Unicode digits like `²` or `٣` pass `.isdigit()`)",
+                    )
+
+            # ARETE013: .splitlines() in streaming/JSONL line counters
+            if splitlines_forbidden and isinstance(fn, ast.Attribute) and fn.attr == "splitlines":
+                errors.append(
+                    f"{rel}:{node.lineno}: ARETE013 `.splitlines()` is forbidden in `{rel}`; "
+                    "split explicitly on `\\n`",
+                )
+
+        # ARETE008: timing-unsafe == / != on sensitive auth/secret/token/signature variables
+        if isinstance(node, ast.Compare):
+            vals = [node.left, *node.comparators]
+            for idx, op in enumerate(node.ops):
+                if isinstance(op, (ast.Eq, ast.NotEq)) and _is_sensitive_compare(vals[idx], vals[idx + 1]):
+                    errors.append(
+                        f"{rel}:{node.lineno}: ARETE008 Direct `==`/`!=` on sensitive auth/secret value; "
+                        "use `hmac.compare_digest()` or `secrets.compare_digest()`",
+                    )
+                    break
+
         # ARETE004: {**os.environ, ...}
         if isinstance(node, ast.Dict) and rel not in ENVIRON_OWNERS:
             for key, value in zip(node.keys, node.values, strict=True):
@@ -398,8 +718,9 @@ def check_python_source(rel: str, text: str) -> list[str]:
                         "`arete/environment.py` and `arete/scrub.py`; build a scoped env instead",
                     )
 
+        next_parents = (*parents, node)
         for child in ast.iter_child_nodes(node):
-            visit(child, func_name)
+            visit(child, func_name, next_parents)
 
     visit(tree)
     return errors

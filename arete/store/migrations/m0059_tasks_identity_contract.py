@@ -249,7 +249,7 @@ def apply(conn) -> None:
         if tnum is None:
             if m := re.fullmatch(r"T-([0-9]+)", raw_task):
                 tnum = int(m.group(1))
-            elif raw_task.isdigit():
+            elif raw_task.isascii() and raw_task.isdigit():
                 tnum = int(raw_task)
             else:
                 continue

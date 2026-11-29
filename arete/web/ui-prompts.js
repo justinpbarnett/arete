@@ -9,6 +9,7 @@ import { onLiveEvent } from "./ui-live.js";
 import { notice, staleWrite } from "./ui-notice.js";
 import { webFetch } from "./ui-request.js";
 import { Empty, Fault, Gate, Loading } from "./ui-states.js";
+import { replaceHash } from "./ui-safe.js";
 import {
   PromptEditorPanel,
   dirtyRevision,
@@ -579,7 +580,7 @@ async function loadPrompts(route, background = false) {
     const first = promptList.rows()[0] ?? items[0];
     if (first && typeof location !== "undefined") {
       promptsView.value = { ...promptsView.peek(), items, loops, drafts, usedBy: usedBy ?? previous.usedBy, listError, settled: true };
-      location.replace(api.hash(first.path));
+      replaceHash(api.hash(first.path));
       return;
     }
   }
