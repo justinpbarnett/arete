@@ -177,7 +177,8 @@ def ensure(sha: str, source_root: Path | None = None) -> Path:
             if not _extract_git_tree(src, sha, stage):
                 _copy_working_tree(src, stage)
             (stage / ".engine_sha").write_text(f"{sha}\n", encoding="utf-8")
-            _make_readonly(stage, include_root=True)
+            # Keep stage root writable across rename; APFS/BSD rejects os.rename() on 0o555 dirs.
+            _make_readonly(stage, include_root=False)
             try:
                 os.rename(stage, target)
             except OSError:
@@ -185,6 +186,7 @@ def ensure(sha: str, source_root: Path | None = None) -> Path:
                     _remove_tree(stage)
                     return target
                 raise
+            _strip_write(target)
             return target
         except BaseException:
             _remove_tree(stage)
