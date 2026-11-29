@@ -10,6 +10,7 @@ import { pushUndo } from "./ui-undo.js";
 import { refreshKeybar, selectItem, syncList } from "./ui-keys.js";
 import { onInboxEvent } from "./ui-live.js";
 import { Empty, Fault, Loading } from "./ui-states.js";
+import { safeHashPath } from "./ui-safe.js";
 
 const html = htm.bind(h);
 
@@ -1196,7 +1197,8 @@ export class TriageFocus extends Component {
       openReason: openReasonDrawer,
       setInlineStatus: (text, err = false) => setInlineStatus(item.id, text, err),
       openHash: (hash) => {
-        if (hash && globalThis.location) globalThis.location.hash = hash;
+        const safe = safeHashPath(hash);
+        if (safe && globalThis.location) globalThis.location.hash = safe;
       },
       formatAge: (iso) => formatAge(iso, now),
       formatStamp,

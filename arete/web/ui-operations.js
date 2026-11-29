@@ -4,16 +4,10 @@ import { isPublication, prepareWrite, sendPublication, sendWrite } from "./ui-wr
 import { notice } from "./ui-notice.js";
 import { Empty, Fault, Loading } from "./ui-states.js";
 
+import { safeExternalUrl, safeHref } from "./ui-safe.js";
+
 export const html = htm.bind(h);
-export function safeLink(url) {
-  if (typeof url !== "string" || !url || /[\u0000-\u0020\u007f]/.test(url)) return undefined;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : undefined;
-  } catch {
-    return undefined;
-  }
-}
+export const safeLink = safeExternalUrl;
 
 export function Read({ resource, what, retry, children }) {
   return html`${resource?.error ? html`<${Fault} what=${what} fault=${resource.error} retry=${retry} />` : null}
@@ -27,11 +21,14 @@ export function Panel({ panel, title, retry, children }) {
 
 export function Rows({ id, rows, open, empty }) {
   if (!rows.length) return html`<${Empty} what=${empty} />`;
-  return html`<div class="ops-rows" data-list=${id}>${rows.map((row) => html`
-    <a key=${row.id} href=${row.href} data-row="" data-item=${row.id} aria-current=${row.id === open ? "page" : undefined}>
+  return html`<div class="ops-rows" data-list=${id}>${rows.map((row) => {
+    const href = row.href ? safeHref(row.href) : undefined;
+    return html`
+    <a key=${row.id} href=${href} data-row="" data-item=${row.id} aria-current=${row.id === open ? "page" : undefined}>
       <span class="ops-row-main"><span class="ops-row-title">${row.title}</span><small>${row.context}</small></span>
       <span class="ops-row-state">${row.state}</span>
-    </a>`)}</div>`;
+    </a>`;
+  })}</div>`;
 }
 
 export function Text({ text }) {

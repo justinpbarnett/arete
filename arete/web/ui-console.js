@@ -5,6 +5,7 @@ import { webFetch } from "./ui-request.js";
 import { prepareWrite, sendPublication, sendWrite } from "./ui-write.js";
 import { notice } from "./ui-notice.js";
 import { safeLink } from "./ui-operations.js";
+import { isSafeKey, stripUnsafeKeys } from "./ui-safe.js";
 
 const html = htm.bind(h);
 
@@ -37,7 +38,7 @@ function writeStore(key, value) {
 function readUnsent() {
   try {
     const parsed = JSON.parse(localStorage.getItem(UNSENT_KEY) || "{}");
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? stripUnsafeKeys(parsed) : {};
   } catch {
     return {};
   }
@@ -46,8 +47,8 @@ function readUnsent() {
 function writeUnsent(map) {
   try {
     const kept = {};
-    for (const [key, value] of Object.entries(map)) {
-      if (typeof value === "string" && value) kept[key] = value;
+    for (const [key, value] of Object.entries(map ?? {})) {
+      if (isSafeKey(key) && typeof value === "string" && value) kept[key] = value;
     }
     if (Object.keys(kept).length) localStorage.setItem(UNSENT_KEY, JSON.stringify(kept));
     else localStorage.removeItem(UNSENT_KEY);
@@ -244,7 +245,7 @@ export async function pollChat() {
       patch({ openChat: activeId, unsent, chat: null, draftResult: null, chatResult: null, sessionResult: null });
       writeStore(CHAT_KEY, activeId ? String(activeId) : "");
     }
-    const shown = activeId ? await readJson(`/api/chats/${activeId}`) : null;
+    const shown = activeId ? await readJson(`/api/chats/${encodeURIComponent(activeId)}`) : null;
     if (mine !== pollToken || !consoleOpen.peek() || activeId !== consoleState.peek().openChat) return;
     busy = Boolean(shown?.busy || chats.some((item) => item.busy || item.running_sessions));
     patch({ chats, projects, chat: shown, loaded: true, busy, readError: "" });

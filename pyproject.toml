@@ -45,18 +45,33 @@ select = [
     "SIM117",  # combine nested with statements
     "SIM905",  # static str.split()
     "RUF006",  # asyncio dangling task
+    "RUF008",  # mutable dataclass default
+    "RUF009",  # function call in dataclass default
     "RUF010",  # explicit f-string conversion flag
     "RUF012",  # mutable class attribute defaults
     "RUF013",  # implicit Optional
     "RUF015",  # unnecessary iterable allocation for first element
+    "RUF016",  # slice in indexed access
     "RUF019",  # unnecessary key check before dict.get
     "RUF024",  # mutable object passed to dict.fromkeys
+    "RUF026",  # default_factory keyword argument in dataclass.field
+    "RUF028",  # invalid formatter suppression comment
+    "RUF032",  # decimal-from-float-literal
+    "RUF033",  # post-init-default
     "RUF034",  # useless if-else with identical arms
+    "RUF043",  # pytest-raises-ambiguous-pattern
+    "RUF048",  # map-int-version-parsing
+    "RUF049",  # dataclass-enum
     # Security rules (Bandit / S)
     "S102",    # disallow exec()
     "S103",    # disallow permissive chmod
+    "S104",    # disallow hardcoded bind all interfaces (0.0.0.0)
+    "S107",    # disallow hardcoded password function defaults
     "S108",    # flag hardcoded /tmp paths
     "S110",    # disallow bare try-except-pass
+    "S112",    # disallow bare try-except-continue
+    "S113",    # require explicit timeout on requests calls
+    "S202",    # disallow tarfile unsafe extraction (require filter='data')
     "S301",    # disallow pickle
     "S303",    # disallow insecure hash functions
     "S304",    # disallow insecure ciphers
@@ -83,8 +98,12 @@ select = [
     "S508",    # disallow insecure SNMP version
     "S509",    # disallow weak SNMP crypto
     "S602",    # disallow subprocess shell=True
+    "S604",    # disallow shell=True on any call
+    "S605",    # disallow starting a process with a shell
     "S608",    # audit SQL string interpolation
+    "S609",    # disallow unix command wildcard injection
     "S611",    # disallow raw SQL extras
+    "S612",    # disallow insecure logging.config.listen
     "S701",    # disallow disabled template autoescape
 ]
 ignore = ["BLE001"]

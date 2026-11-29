@@ -3,6 +3,7 @@ import htm from "./vendor-htm.js";
 import { Empty } from "./ui-states.js";
 import { onStreamEvent } from "./ui-live.js";
 import { webFetch } from "./ui-request.js";
+import { isSafeKey } from "./ui-safe.js";
 
 const html = htm.bind(h);
 
@@ -195,7 +196,9 @@ export function applyWaterfallEvent(state, event, runId, now = Date.now()) {
     const stepName = data.step || data.node || "";
     const nextTurns = { ...state.liveTurns };
     const target = stepName || state.activeKey || "__active__";
-    nextTurns[target] = (nextTurns[target] || 0) + 1;
+    if (!isSafeKey(target)) return state;
+    const prevCount = Object.hasOwn(nextTurns, target) ? nextTurns[target] : 0;
+    nextTurns[target] = prevCount + 1;
     return { ...state, liveTurns: nextTurns };
   }
   if (event.kind === "run.ended" && (data.id === runId || event.subject === `run:${runId}`)) {

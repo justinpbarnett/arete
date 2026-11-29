@@ -1,4 +1,5 @@
 import { webFetch } from "./ui-request.js";
+import { safeDecodeURIComponent } from "./ui-safe.js";
 
 export const screens = ["floor", "triage", "board", "task", "run", "intake", "outbox", "prompts", "adws", "insights", "settings"];
 
@@ -25,9 +26,7 @@ const LEGACY_SCREENS = {
 export function parse(hash) {
   const raw = String(hash ?? "").replace(/^#/, "").split("/");
   const head = raw[0];
-  const parts = raw.slice(1).map((part) => {
-    try { return decodeURIComponent(part); } catch { return part; }
-  });
+  const parts = raw.slice(1).map((part) => safeDecodeURIComponent(part));
   let screen;
   let path;
   let extra = null;

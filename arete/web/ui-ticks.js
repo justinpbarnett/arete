@@ -1,6 +1,7 @@
 import { h } from "./vendor-preact.js";
 import htm from "./vendor-htm.js";
 import { dayLabel } from "./ui-charts.js";
+import { clampFiniteInt, finiteNumber } from "./ui-safe.js";
 
 const html = htm.bind(h);
 
@@ -13,10 +14,10 @@ export function stationTickClass(state) {
 }
 
 export function WipTicks({ running = 0, waiting = 0, limit = 1 }) {
-  const runCount = Math.max(0, Number(running) || 0);
-  const waitCount = Math.max(0, Number(waiting) || 0);
-  const cap = Math.max(1, Number(limit) || 1);
-  const total = Math.max(cap, runCount + waitCount);
+  const runCount = clampFiniteInt(running, 0, 0, 200);
+  const waitCount = clampFiniteInt(waiting, 0, 0, 200);
+  const cap = clampFiniteInt(limit, 1, 1, 200);
+  const total = Math.min(200, Math.max(cap, runCount + waitCount));
   const cells = [];
   for (let i = 0; i < total; i++) {
     const cls = i < runCount ? "run" : i < runCount + waitCount ? "ny" : "";
@@ -38,9 +39,10 @@ export function StationTicks({ stations = [] }) {
 }
 
 export function BudgetTicks({ spent = 0, budget = 120, cells = 10 }) {
-  const total = Math.max(1, Number(cells) || 10);
-  const cap = Number(budget) > 0 ? Number(budget) : 120;
-  const amount = Math.max(0, Number(spent) || 0);
+  const total = clampFiniteInt(cells, 10, 1, 100);
+  const rawBudget = finiteNumber(budget, 120);
+  const cap = rawBudget > 0 ? rawBudget : 120;
+  const amount = Math.max(0, finiteNumber(spent, 0));
   const filled = Math.max(0, Math.min(total, Math.round((amount / cap) * total)));
   const perCell = Math.round(cap / total);
   const title = `One cell per $${perCell} of the day's budget`;
@@ -51,29 +53,30 @@ export function BudgetTicks({ spent = 0, budget = 120, cells = 10 }) {
 
 export function normalizeBand(band) {
   if (Array.isArray(band) && band.length >= 2) {
-    const lo = Math.max(0, Number(band[0]) || 0);
-    const hi = Math.max(lo, Number(band[1]) || 0);
+    const lo = Math.max(0, finiteNumber(band[0], 0));
+    const hi = Math.max(lo, finiteNumber(band[1], 0));
     return [lo, hi];
   }
   if (band && typeof band === "object") {
-    const lo = Math.max(0, Number(band.p10 ?? band.lo ?? band.min ?? 0) || 0);
-    const hi = Math.max(lo, Number(band.p90 ?? band.hi ?? band.max ?? lo) || lo);
+    const lo = Math.max(0, finiteNumber(band.p10 ?? band.lo ?? band.min ?? 0, 0));
+    const hi = Math.max(lo, finiteNumber(band.p90 ?? band.hi ?? band.max ?? lo, lo));
     return [lo, hi];
   }
   return [0, 0];
 }
 
 export function normalizeSparkSeries(counts = [], dates = [], length = 14) {
-  const raw = Array.isArray(counts) ? counts.map((v) => Math.max(0, Number(v) || 0)) : [];
+  const len = clampFiniteInt(length, 14, 1, 365);
+  const raw = Array.isArray(counts) ? counts.map((v) => Math.max(0, finiteNumber(v, 0))) : [];
   const rawDates = Array.isArray(dates) ? dates.map((d) => String(d ?? "")) : [];
-  const vals = raw.length >= length ? raw.slice(-length) : [...Array(length - raw.length).fill(0), ...raw];
-  const days = rawDates.length >= length ? rawDates.slice(-length) : [...Array(length - rawDates.length).fill(""), ...rawDates];
+  const vals = raw.length >= len ? raw.slice(-len) : [...Array(len - raw.length).fill(0), ...raw];
+  const days = rawDates.length >= len ? rawDates.slice(-len) : [...Array(len - rawDates.length).fill(""), ...rawDates];
   return { vals, days };
 }
 
 export function Spark14d({ counts = [], dates = [], band = null, width = 64, height = 22, label = "14 day throughput" }) {
-  const w = Math.max(24, Number(width) || 64);
-  const hgt = Math.max(12, Number(height) || 22);
+  const w = Math.max(24, Math.min(2048, finiteNumber(width, 64)));
+  const hgt = Math.max(12, Math.min(512, finiteNumber(height, 22)));
   const { vals, days } = normalizeSparkSeries(counts, dates, 14);
   const [low, high] = normalizeBand(band);
   const max = Math.max(1, ...vals, high);

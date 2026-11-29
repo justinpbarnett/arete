@@ -393,7 +393,7 @@ def next_read_stamp(c, cur_name: str, stamp: str) -> str:
     if prev_val and read_stamp <= prev_val:
         if "#" in prev_val:
             base, seq_s = prev_val.rsplit("#", 1)
-            next_seq = int(seq_s) + 1 if seq_s.isdigit() else 1
+            next_seq = int(seq_s) + 1 if seq_s.isascii() and seq_s.isdigit() else 1
             read_stamp = f"{base}#{next_seq}"
         else:
             read_stamp = f"{prev_val}#1"

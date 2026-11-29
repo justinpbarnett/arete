@@ -1,3 +1,5 @@
+import { finiteNumber } from "./ui-safe.js";
+
 export const ZOOM_MIN = 0.4;
 export const ZOOM_MAX = 1.5;
 export const FIT_MIN = 0.25;
@@ -22,8 +24,9 @@ export function createCanvasView() {
     if (!vp || !geo.W || !geo.H) return;
     const cw = vp.clientWidth || 800;
     const ch = vp.clientHeight || 600;
-    state.x = Math.min(cw - CLAMP_MARGIN, Math.max(CLAMP_MARGIN - geo.W * state.k, state.x));
-    state.y = Math.min(ch - CLAMP_MARGIN, Math.max(CLAMP_MARGIN - geo.H * state.k, state.y));
+    state.k = Math.min(ZOOM_MAX, Math.max(FIT_MIN, finiteNumber(state.k, 1)));
+    state.x = Math.min(cw - CLAMP_MARGIN, Math.max(CLAMP_MARGIN - geo.W * state.k, finiteNumber(state.x, 0)));
+    state.y = Math.min(ch - CLAMP_MARGIN, Math.max(CLAMP_MARGIN - geo.H * state.k, finiteNumber(state.y, 0)));
   }
 
   function apply() {
@@ -54,9 +57,11 @@ export function createCanvasView() {
     if (!vp) return;
     const cw = vp.clientWidth || 800;
     const ch = vp.clientHeight || 600;
-    state.k = Math.min(ZOOM_MAX, Math.max(floor, k == null ? state.k : k));
-    state.x = cw / 2 - gx * state.k;
-    state.y = ch / 2 - gy * state.k;
+    const safeK = finiteNumber(k == null ? state.k : k, state.k);
+    const safeFloor = finiteNumber(floor, ZOOM_MIN);
+    state.k = Math.min(ZOOM_MAX, Math.max(safeFloor, safeK));
+    state.x = cw / 2 - finiteNumber(gx, 0) * state.k;
+    state.y = ch / 2 - finiteNumber(gy, 0) * state.k;
     apply();
   }
 
@@ -88,12 +93,15 @@ export function createCanvasView() {
   }
 
   function zoomAt(px, py, nextK) {
-    const nk = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, nextK));
-    const gx = (px - state.x) / state.k;
-    const gy = (py - state.y) / state.k;
+    const curK = state.k > 0 && Number.isFinite(state.k) ? state.k : 1;
+    const nk = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, finiteNumber(nextK, curK)));
+    const sx = finiteNumber(px, 0);
+    const sy = finiteNumber(py, 0);
+    const gx = (sx - state.x) / curK;
+    const gy = (sy - state.y) / curK;
     state.k = nk;
-    state.x = px - gx * nk;
-    state.y = py - gy * nk;
+    state.x = sx - gx * nk;
+    state.y = sy - gy * nk;
     apply();
   }
 
@@ -186,13 +194,15 @@ export function createCanvasView() {
     const vp = viewport;
     if (!vp || !vp.contains(event.target)) return;
     event.preventDefault();
+    const dx = finiteNumber(event.deltaX, 0);
+    const dy = finiteNumber(event.deltaY, 0);
     if (event.ctrlKey) {
       const rect = vp.getBoundingClientRect();
-      zoomAt(event.clientX - rect.left, event.clientY - rect.top, state.k * Math.exp(-event.deltaY * 0.01));
+      zoomAt(event.clientX - rect.left, event.clientY - rect.top, state.k * Math.exp(-dy * 0.01));
       return;
     }
-    state.x -= event.deltaX + (event.shiftKey ? event.deltaY : 0);
-    state.y -= event.shiftKey ? 0 : event.deltaY;
+    state.x -= dx + (event.shiftKey ? dy : 0);
+    state.y -= event.shiftKey ? 0 : dy;
     apply();
   }
 

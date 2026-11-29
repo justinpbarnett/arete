@@ -3,6 +3,7 @@ import { Menu } from "./ui-menu.js";
 import { syncList, selectItem, selectedItem, pane } from "./ui-keys.js";
 import { actions, perform } from "./ui-actions.js";
 import { Empty } from "./ui-states.js";
+import { isSafeKey } from "./ui-safe.js";
 
 export const shortCount = (n, total) => total == null ? String(n) : `${n}/${total}`;
 export const longCount = (n, total) => total == null ? String(n) : `${n} of ${total}`;
@@ -11,26 +12,29 @@ const compare = (a, b) => typeof a === "number" && typeof b === "number" ? a - b
 
 export function createList(options) {
   const listeners = new Set();
-  const state = { rows: [...options.rows], query: "", facets: {}, group: options.group ?? "", sort: options.sort ?? "source", toggle: true,
+  const state = { rows: [...(options?.rows ?? [])], query: "", facets: {}, group: options?.group ?? "", sort: options?.sort ?? "source", toggle: true,
     detail: null, draft: false, stale: {}, parked: [] };
-  for (const [key, values] of Object.entries(options.selected ?? {})) state.facets[key] = [...values];
+  for (const [key, values] of Object.entries(options?.selected ?? {})) {
+    if (isSafeKey(key)) state.facets[key] = [...values];
+  }
   const update = (change) => {
     for (const listener of listeners) listener(true);
     Object.assign(state, change);
     for (const listener of listeners) listener(false);
   };
-  const matches = (row, omit) => textOf(row).includes(state.query.toLowerCase())
+  const matches = (row, omit) => textOf(row).includes(String(state.query ?? "").toLowerCase())
     && (!options.toggle || state.toggle || options.toggle.matches(row))
-    && Object.entries(state.facets).every(([key, values]) => key === omit || !values.length || values.includes(row[key]));
+    && Object.entries(state.facets).every(([key, values]) => key === omit || !values.length
+      || (Object.hasOwn(row, key) && values.includes(row[key])));
   const api = {
     options, state,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    setRows(rows) { update({ rows: [...rows] }); },
-    setQuery(query) { update({ query }); },
+    setRows(rows) { update({ rows: [...(rows ?? [])] }); },
+    setQuery(query) { update({ query: String(query ?? "") }); },
     setSort(sort) { update({ sort }); },
     setGroup(group) { update({ group }); },
     setToggle(toggle) { update({ toggle }); },
-    stale(id, current) { update({ stale: { ...state.stale, [id]: current ?? {} } }); },
+    stale(id, current) { if (isSafeKey(id)) update({ stale: { ...state.stale, [id]: current ?? {} } }); },
     counts() {
       const high = state.rows.filter((row) => row.priority === "HIGH").length;
       const med = state.rows.filter((row) => row.priority === "MED").length;
@@ -62,10 +66,11 @@ export function createList(options) {
       } };
     },
     pick(key, value) {
-      const values = state.facets[key] ?? [];
+      if (!isSafeKey(key)) return;
+      const values = Object.hasOwn(state.facets, key) ? state.facets[key] : [];
       update({ facets: { ...state.facets, [key]: values.includes(value) ? values.filter((v) => v !== value) : [...values, value] } });
     },
-    facetCount(key, value) { return state.rows.filter((row) => matches(row, key) && row[key] === value).length; },
+    facetCount(key, value) { return state.rows.filter((row) => matches(row, key) && Object.hasOwn(row, key) && row[key] === value).length; },
     rows() {
       const rows = state.rows.filter((row) => row.new || matches(row));
       const sort = options.sorts?.find((one) => one.id === state.sort);
@@ -82,7 +87,8 @@ export function createList(options) {
         buckets.get(key).push(row);
       }
       const rank = { HIGH: 0, MED: 1, LOW: 2 };
-      const groups = [...buckets].sort(([a], [b]) => state.group === "priority" ? compare(rank[a] ?? 3, rank[b] ?? 3) : compare(a, b));
+      const groups = [...buckets].sort(([a], [b]) => state.group === "priority"
+        ? compare(Object.hasOwn(rank, a) ? rank[a] : 3, Object.hasOwn(rank, b) ? rank[b] : 3) : compare(a, b));
       return rows.some((row) => row.new) ? [["New", rows.filter((row) => row.new)], ...groups] : groups;
     },
     open(row) { update({ detail: row, draft: false }); options.onOpen?.(row); },

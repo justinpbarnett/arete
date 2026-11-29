@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -716,7 +717,7 @@ def verify_pre_commit_hook() -> int:
             expected = marker.read_text().strip()
         except OSError:
             expected = ""
-        if (expected or token) and token != expected:
+        if (expected or token) and not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
             print(
                 "Refused unfenced commit on branch live. Leave edits in the working tree for arete "
                 "(or commit through arete/configrepo) so instance and config-repo locks are held.",

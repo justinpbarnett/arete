@@ -4,6 +4,7 @@ import { prepareWrite, sendWrite } from "./ui-write.js";
 import { notice, succeeded, failed } from "./ui-notice.js";
 import { run as runRoutes } from "./ui-data.js";
 import { pushUndo } from "./ui-undo.js";
+import { safeHashPath } from "./ui-safe.js";
 
 export const reasonBox = signal(null);
 export const fixture = signal(null);
@@ -60,7 +61,7 @@ export async function dispatch(action, context = {}, reason = "") {
         } catch (error) { if (error.conflict) context.stale?.(error.current); throw error; }
         transition.undo?.();
       } : null,
-      restore: context.restore ?? (() => { if (hash != null) location.hash = hash; }) });
+      restore: context.restore ?? (() => { const safe = safeHashPath(hash); if (safe) location.hash = safe; }) });
     replay = request;
     last = { action, reason, compatible: context.compatible };
     succeeded(action.explanation && action.name !== "checks" ? `${label} (cannot be undone)` : label, !(action.explanation && action.name !== "checks"));

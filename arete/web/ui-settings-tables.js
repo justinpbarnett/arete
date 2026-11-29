@@ -8,6 +8,7 @@ import { pushUndo } from "./ui-undo.js";
 import { Fault, Loading } from "./ui-states.js";
 import { registerSettingsSection, refreshSettingsSecrets } from "./ui-settings.js";
 import { SettingsTableFrame, registerSettingsForm } from "./ui-settings-frame.js";
+import { isSafeKey, safeSetProp, stripUnsafeKeys } from "./ui-safe.js";
 
 const html = htm.bind(h);
 
@@ -122,7 +123,7 @@ function parseTomlValue(raw) {
       const idx = pair.indexOf("=");
       if (idx < 0) continue;
       const key = pair.slice(0, idx).trim().replace(/^['"]|['"]$/g, "");
-      if (key) out[key] = parseTomlValue(pair.slice(idx + 1));
+      safeSetProp(out, key, parseTomlValue(pair.slice(idx + 1)));
     }
     return out;
   }
@@ -152,13 +153,13 @@ function bracketBalance(text) {
 }
 
 export function parseToml(text) {
-  if (text && typeof text === "object" && !Array.isArray(text)) return { ...text };
+  if (text && typeof text === "object" && !Array.isArray(text)) return stripUnsafeKeys(text);
   if (typeof text !== "string") return {};
   const trimmed = text.trim();
   if (trimmed.startsWith("{")) {
     try {
       const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return stripUnsafeKeys(parsed);
     } catch {
       return {};
     }
@@ -173,7 +174,7 @@ export function parseToml(text) {
     if (pendingKey) {
       pendingVal += ` ${clean}`;
       if (bracketBalance(pendingVal) <= 0) {
-        current[pendingKey] = parseTomlValue(pendingVal);
+        safeSetProp(current, pendingKey, parseTomlValue(pendingVal));
         pendingKey = "";
         pendingVal = "";
       }
@@ -181,9 +182,13 @@ export function parseToml(text) {
     }
     if (clean.startsWith("[") && clean.endsWith("]") && !clean.startsWith("[[")) {
       const path = clean.slice(1, -1).trim().split(".").map((part) => part.trim().replace(/^['"]|['"]$/g, "")).filter(Boolean);
+      if (!path.length || path.some((segment) => !isSafeKey(segment))) {
+        current = Object.create(null);
+        continue;
+      }
       current = root;
       for (const segment of path) {
-        if (!current[segment] || typeof current[segment] !== "object" || Array.isArray(current[segment])) {
+        if (!Object.hasOwn(current, segment) || !current[segment] || typeof current[segment] !== "object" || Array.isArray(current[segment])) {
           current[segment] = {};
         }
         current = current[segment];
@@ -198,7 +203,7 @@ export function parseToml(text) {
       pendingKey = key;
       pendingVal = rhs;
     } else {
-      current[key] = parseTomlValue(rhs);
+      safeSetProp(current, key, parseTomlValue(rhs));
     }
   }
   return root;
@@ -1023,13 +1028,13 @@ export function cloneRoleOverrides(overrides) {
   const models = {};
   if (overrides?.models && typeof overrides.models === "object") {
     for (const [k, v] of Object.entries(overrides.models)) {
-      models[k] = String(v);
+      if (isSafeKey(k)) models[k] = String(v);
     }
   }
   const steps = {};
   if (overrides?.steps && typeof overrides.steps === "object") {
     for (const [physKey, table] of Object.entries(overrides.steps)) {
-      if (!table || typeof table !== "object") continue;
+      if (!isSafeKey(physKey) || !table || typeof table !== "object") continue;
       const entry = {};
       for (const field of ["runner", "model", "effort"]) {
         if (Object.hasOwn(table, field) && typeof table[field] === "string") {

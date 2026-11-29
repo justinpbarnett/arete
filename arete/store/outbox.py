@@ -654,9 +654,9 @@ def newest_sent_board_issue(repo: str, connect=reader) -> int | None:
             "ORDER BY id DESC LIMIT 1",
             (f"github:{repo}", f"board:{repo}:create:%"),
         ).fetchone()
-        if row is None or not str(row["sent_ref"]).isdigit():
+        if row is None or not ((sent_ref := str(row["sent_ref"])).isascii() and sent_ref.isdigit()):
             return None
-        return int(row["sent_ref"])
+        return int(sent_ref)
 
 
 def settle_sending(

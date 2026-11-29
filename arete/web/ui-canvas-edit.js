@@ -334,7 +334,8 @@ export function createGraphEditor(ctx) {
     const nid = uniqueId(step.id, taken);
     const anchor = graph.nodes.find((n) => n.id === anchorId) ?? null;
     const spot = dropCoords ?? findFreeSpot(graph, anchor);
-    const title = step.name || (step.id[0].toUpperCase() + step.id.slice(1).replace(/_/g, " "));
+    const stepId = String(step.id || "step");
+    const title = step.name || (stepId[0].toUpperCase() + stepId.slice(1).replace(/_/g, " "));
     graph.nodes.push({
       id: nid,
       kind: "step",

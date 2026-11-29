@@ -1,5 +1,6 @@
 export function cursor(value) {
-  const match = /^(\d+)\.(\d+)$/.exec(value ?? "");
+  if (typeof value !== "string") return null;
+  const match = /^(\d+)\.(\d+)$/.exec(value);
   return match ? [BigInt(match[1]), BigInt(match[2])] : null;
 }
 

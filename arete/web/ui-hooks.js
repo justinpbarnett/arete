@@ -2,6 +2,7 @@ import { sheet, toggleSheet, writable } from "./ui-keys.js";
 import { openPalette, register, pickerModes } from "./ui-palette.js";
 import { createList } from "./ui-list.js";
 import { fixture, fixtureRevision } from "./ui-actions.js";
+import { safeDecodeURIComponent } from "./ui-safe.js";
 
 const named = { enter: "Enter", escape: "Escape", esc: "Escape", tab: "Tab", comma: ",", space: " ", plus: "+" };
 const modifiers = { cmd: "metaKey", meta: "metaKey", ctrl: "ctrlKey", alt: "altKey", shift: "shiftKey" };
@@ -159,7 +160,7 @@ function readQuery() {
     const at = pair.indexOf("=");
     const name = at < 0 ? pair : pair.slice(0, at);
     let value = at < 0 ? "" : pair.slice(at + 1);
-    try { value = decodeURIComponent(value); } catch { value = pair.slice(at + 1); }
+    value = safeDecodeURIComponent(value);
     found.set(name, value);
   }
   return found;

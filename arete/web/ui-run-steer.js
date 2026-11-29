@@ -1,6 +1,7 @@
 import { h, Component } from "./vendor-preact.js";
 import htm from "./vendor-htm.js";
 import { askHash } from "./ui-data.js";
+import { safeHashPath } from "./ui-safe.js";
 import { prepareWrite, sendWrite } from "./ui-write.js";
 import { actions, dispatch } from "./ui-actions.js";
 import { notice } from "./ui-notice.js";
@@ -117,7 +118,10 @@ export class RunSteer extends Component {
       return html`<footer class="run-steer waiting" data-group="Waiting on you" aria-label="Run steering">
         <span class="strip-text run-steer-wait">◆ waits on ${target.label}</span>
         <span class="strip-actions">
-          <button type="button" data-act="open-triage" onClick=${() => { if (globalThis.location) globalThis.location.hash = target.href; }}>
+          <button type="button" data-act="open-triage" onClick=${() => {
+            const safe = safeHashPath(target.href);
+            if (safe && globalThis.location) globalThis.location.hash = safe;
+          }}>
             Open ${target.label} <kbd class="cap">gx</kbd></button>
           ${stopButton}
         </span>

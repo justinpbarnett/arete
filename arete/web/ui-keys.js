@@ -1,5 +1,6 @@
 import { signal, batch } from "./vendor-signals.js";
 import { parse } from "./ui-router.js";
+import { safeHashPath } from "./ui-safe.js";
 import { dismissMenu } from "./ui-menu.js";
 import { paletteKey, paletteRouteChanged } from "./ui-palette.js";
 import { notice } from "./ui-notice.js";
@@ -215,7 +216,8 @@ export function marks() {
 }
 
 function go(hash) {
-  if (hash && location.hash !== hash) location.hash = hash;
+  const safe = safeHashPath(hash);
+  if (safe && location.hash !== safe) location.hash = safe;
 }
 
 function openRow(row) {

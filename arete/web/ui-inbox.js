@@ -27,13 +27,15 @@ class EvidenceForm extends Operation {
     }
     this.setState({ busy: true, error: "" });
     try {
+      const rawName = String(file.name || item.name || "evidence");
+      const safeFilename = rawName.replace(/[^\x20-\x7e]/g, "_").trim() || "evidence";
       const response = await webFetch(`/api/v1/inbox/${encodeURIComponent(item.inbox_id)}/evidence`, {
         method: "POST",
         headers: {
           "X-Arete": "1",
           "Idempotency-Key": uploadKey(),
           "Content-Type": "application/octet-stream",
-          "X-Evidence-Filename": file.name || item.name || "evidence",
+          "X-Evidence-Filename": safeFilename,
         },
         body: file,
       });
@@ -138,8 +140,8 @@ export function InboxQueue({ snapshot, route, retry }) {
     ${loading ? html`<${Loading} what=${outbox ? "outbox" : "inbox"} />` : null}
     ${rows.length || (!loading && !unavailable.length) ? html`<${Rows} id=${route.screen} rows=${rows} open=${selectedInbox(route)}
       empty=${outbox ? "No deliveries waiting for review" : "Nothing needs you"} />` : null}
-    ${outbox ? html`<div class="ops-section ops-links"><a href="/#chat">Open the console in classic</a></div>`
-      : html`<div class="ops-section ops-links"><a href="/#triage">Full ticket triage in classic</a><a href="/#incidents">Incidents in classic</a></div>`}
+    ${outbox ? html`<div class="ops-section ops-links"><a href="#floor">Open floor</a></div>`
+      : html`<div class="ops-section ops-links"><a href="#triage">Open triage</a><a href="#floor">Open floor</a></div>`}
   </div>`;
 }
 

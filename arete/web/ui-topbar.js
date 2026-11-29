@@ -4,6 +4,7 @@ import { signal } from "./vendor-signals.js";
 import { openPalette } from "./ui-palette.js";
 import { onStreamEvent } from "./ui-live.js";
 import { webFetch } from "./ui-request.js";
+import { isSafeKey, stripUnsafeKeys } from "./ui-safe.js";
 
 const html = htm.bind(h);
 
@@ -108,9 +109,9 @@ export function lineStatus(line, inboxMap, liveRuns) {
 function applyInboxEvent(state, event) {
   const data = event?.data ?? {};
   const id = inboxKey(event);
-  if (!id) return state;
+  if (!isSafeKey(id)) return state;
   const prevMap = state.inbox ?? {};
-  const prevItem = prevMap[id];
+  const prevItem = Object.hasOwn(prevMap, id) ? prevMap[id] : undefined;
   const nextState = event.kind === "inbox.resolved" ? "resolved"
     : String(data.state ?? (event.kind === "inbox.raised" ? "open" : prevItem?.state ?? "open"));
   const nextPrio = normalizePriority(data.priority ?? prevItem?.priority);
@@ -162,12 +163,13 @@ function applyLineEvent(state, event) {
   const patch = {};
   if (fields && typeof fields === "object") {
     for (const [key, val] of Object.entries(fields)) {
+      if (!isSafeKey(key)) continue;
       patch[key] = val && typeof val === "object"
         ? ("new" in val ? val.new : "after" in val ? val.after : val)
         : val;
     }
   } else if (event?.data && typeof event.data === "object") {
-    Object.assign(patch, event.data);
+    Object.assign(patch, stripUnsafeKeys(event.data));
   }
   const exists = state.lines.some((line) => line.id === id);
   const lines = exists
@@ -180,11 +182,12 @@ function applyRunEvent(state, event) {
   const row = event?.data;
   const id = row?.id ?? (typeof event?.subject === "string" && event.subject.startsWith("run:")
     ? event.subject.slice(4) : "");
-  if (!id || typeof row?.status !== "string") return state;
+  if (!isSafeKey(id) || typeof row?.status !== "string") return state;
   const nextRuns = { ...state.liveRuns };
   const active = ["running", "waiting", "needs-info", "queued"].includes(row.status);
   if (active || ["failed", "interrupted"].includes(row.status)) {
-    nextRuns[id] = { ...(nextRuns[id] ?? {}), ...row, id };
+    const prevRun = Object.hasOwn(nextRuns, id) ? nextRuns[id] : {};
+    nextRuns[id] = { ...prevRun, ...stripUnsafeKeys(row), id };
   } else {
     delete nextRuns[id];
   }
@@ -275,7 +278,7 @@ export async function loadTopbar(signal) {
   const inbox = {};
   if (Array.isArray(inboxBody?.items)) {
     for (const item of inboxBody.items) {
-      if (item?.id) inbox[item.id] = item;
+      if (isSafeKey(item?.id)) inbox[item.id] = item;
     }
   } else {
     Object.assign(inbox, prev.inbox);
@@ -283,7 +286,7 @@ export async function loadTopbar(signal) {
   const liveRuns = {};
   if (Array.isArray(floor?.live)) {
     for (const run of floor.live) {
-      if (run?.id) liveRuns[run.id] = run;
+      if (isSafeKey(run?.id)) liveRuns[run.id] = run;
     }
   } else {
     Object.assign(liveRuns, prev.liveRuns);

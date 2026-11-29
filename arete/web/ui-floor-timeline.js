@@ -6,6 +6,7 @@ import {
   timelineTicks,
   timelineWindow,
 } from "./ui-floor-chart.js";
+import { clampFiniteInt, finiteNumber } from "./ui-safe.js";
 
 const html = htm.bind(h);
 
@@ -13,7 +14,7 @@ const LANE_BAR_CLS = { fault: "mf", waiting: "mny", running: "m-run", done: "m2"
 const LANE_WORD = { fault: "▲ fault", waiting: "◆ waited on you", running: "● running", done: "✓ done" };
 
 export function laneHeight(lanes = 1) {
-  return Math.max(30, Math.max(1, Number(lanes) || 1) * 6 + 12);
+  return Math.max(30, clampFiniteInt(lanes, 1, 1, 100) * 6 + 12);
 }
 
 export function FloorDisplaySwitch({ layout = "list", onChange }) {
@@ -32,8 +33,8 @@ export function FloorDisplaySwitch({ layout = "list", onChange }) {
 }
 
 export function TimelineAxis({ now = Date.now(), width = 520, height = 26 }) {
-  const w = Math.max(160, Number(width) || 520);
-  const hgt = Math.max(20, Number(height) || 26);
+  const w = Math.max(160, Math.min(4096, finiteNumber(width, 520)));
+  const hgt = Math.max(20, Math.min(512, finiteNumber(height, 26)));
   const win = timelineWindow(now);
   const xOf = (t) => ((t - win.start) / win.span) * w;
   const ticks = timelineTicks(win.now, w < 300 ? 360 : 240);
@@ -47,9 +48,9 @@ export function TimelineAxis({ now = Date.now(), width = 520, height = 26 }) {
 }
 
 export function TimelineLaneSvg({ line, timeline, now = Date.now(), width = 520 }) {
-  const w = Math.max(160, Number(width) || 520);
+  const w = Math.max(160, Math.min(4096, finiteNumber(width, 520)));
   const items = Array.isArray(timeline?.items) ? timeline.items : [];
-  const lanes = Math.max(1, Number(timeline?.lanes) || 1);
+  const lanes = clampFiniteInt(timeline?.lanes, 1, 1, 100);
   const hgt = laneHeight(lanes);
   const y0 = Math.max(4, Math.floor((hgt - lanes * 6) / 2));
   const win = timelineWindow(now);

@@ -131,7 +131,7 @@ export function stepPickerRows({ steps = [], typeFilter = null } = {}) {
   const sorted = [...filtered].sort((a, b) => rank(a.kind) - rank(b.kind) || String(a.id).localeCompare(String(b.id)));
   return sorted.map((step) => ({
     id: step.id,
-    title: step.name || titleCase(step.id.replace(/_/g, " ")),
+    title: step.name || titleCase(String(step.id ?? "").replace(/_/g, " ")),
     description: step.about || "",
     glyph: step.kind === "agent" ? "◆" : "▸",
     group: step.kind === "agent" ? "Agent" : "Script",
@@ -154,7 +154,7 @@ export function triggerPickerRows({ triggers = [] } = {}) {
     const hints = (trig.params ?? []).map((p) => p.hint ? `${p.name} (${p.hint})` : p.name).slice(0, 3).join(", ");
     return {
       id: trig.id,
-      title: trig.name || titleCase(trig.id.replace(/-/g, " ")),
+      title: trig.name || titleCase(String(trig.id ?? "").replace(/-/g, " ")),
       description: [trig.kind, hints].filter(Boolean).join(" · "),
       glyph: triggerGlyph(trig.id || trig.kind),
       group: "Triggers",
