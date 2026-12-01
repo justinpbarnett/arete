@@ -12,7 +12,7 @@ from .store.orchestration import digest
 
 # Explicit issue conventions. A mention of verification inside product prose is common.
 REQUIRED_IN_USE = re.compile(
-    r"(?im)^\s*(?:Answer:\s*)?(?:#{1,6}\s*)?(?:[-*]\s+)?(?:\*\*)?"
+    r"(?im)^[^\S\n]*(?:Answer:[^\S\n]*)?(?:#{1,6}[^\S\n]*)?(?:[-*][^\S\n]+)?(?:\*\*)?"
     r"(?:done when\s*:?\s*(?:\*\*)?[\s,]*in verif(?:y|ication)\b|"
     r"(?:in-use|behavio[u]?ral|in use) verification (?:is )?required\b|"
     r"required (?:in-use |behavio[u]?ral )?verification\b|verification required\b|(?:verify|test) in use\b|verify (?:that|using|with|in the browser)\b)"
