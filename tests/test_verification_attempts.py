@@ -1,3 +1,4 @@
+import time
 import unittest
 from contextlib import nullcontext
 from dataclasses import asdict
@@ -208,3 +209,25 @@ class VerificationAttemptsTests(unittest.TestCase):
                     self.assertEqual(actual["next_action"], "owner.ask")
                 with self.assertRaises(ValueError):
                     self.ctrl.decide_verification({"verification_id": self.ctrl.executing, "reason": "skip"})
+
+
+class RequiredInUsePatternTests(unittest.TestCase):
+    def test_blank_ticket_body_does_not_stall_the_in_use_check(self):
+        body = "\n" * 8000
+        started = time.monotonic()
+        self.assertIsNone(verification_attempts.REQUIRED_IN_USE.search(body))
+        self.assertLess(time.monotonic() - started, 0.3)
+
+    def test_line_conventions_still_require_behavior(self):
+        for text in (
+            "**Done when:** in verify, use the keyboard",
+            "Answer: Verify that this works in use.",
+            "- verify in use",
+            "## required verification",
+            "  * in-use verification is required",
+            "test in use",
+            "verify in the browser",
+            "done when:\n in verification",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNotNone(verification_attempts.REQUIRED_IN_USE.search(text))
