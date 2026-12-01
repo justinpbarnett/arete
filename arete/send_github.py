@@ -151,8 +151,8 @@ def parse_label_payload(body: str) -> dict[str, object]:
         raise ValueError(f"GitHub label payload must be JSON: {error}") from error
     if not isinstance(parsed, dict):
         raise ValueError("GitHub label payload must be a JSON object")
-    add = [str(lb) for lb in (parsed.get("add") or ()) if str(lb).strip()]
-    remove = [str(lb) for lb in (parsed.get("remove") or ()) if str(lb).strip()]
+    add = senders.string_list(parsed.get("add"), "GitHub label payload add")
+    remove = senders.string_list(parsed.get("remove"), "GitHub label payload remove")
     family = str(parsed.get("family") or "")
     if family not in ("", "state"):
         raise ValueError(f"unsupported label family: {family!r}")

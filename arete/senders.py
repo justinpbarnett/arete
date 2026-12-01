@@ -37,6 +37,14 @@ REGISTRY: dict[tuple[str, str], Sender] = {}
 _BUILTINS_LOADED = False
 
 
+def string_list(value: object, field: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list")
+    return [str(item) for item in value if str(item).strip()]
+
+
 def register(sender: Sender) -> Sender:
     REGISTRY[(sender.connector, sender.kind)] = sender
     return sender
