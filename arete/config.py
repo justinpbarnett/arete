@@ -635,6 +635,19 @@ def number_error(value, where: str, what: str, least, above, most, bound: str) -
     return ValueError(f"{where} must be {what}{' ' + bound if bound else ''}, not {value!r}")
 
 
+def count(value, where: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{where} must be a whole number, not {value!r}") from None
+
+
+def table(value, where: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be a table, not {value!r}")
+    return value
+
+
 def whole(value, where: str, *, least=None, above=None, most=None, bound: str = "") -> int:
     if type(value) is not int or not within(value, least, above, most):
         raise number_error(value, where, "a whole number", least, above, most, bound)
@@ -1513,12 +1526,15 @@ def load(path: Path | None = None, strict: bool = False, *, required: bool = Fal
         arete_repo=data.get("arete_repo", "arete"),
         zte_repo=data.get("zte_repo"),
         models=dict(data.get("models", {})),
-        miner_lookback_hours=float(data.get("miner", {}).get("lookback_hours", 24)),
-        miner_max_digest_chars=int(data.get("miner", {}).get("max_digest_chars", 90_000)),
-        max_parallel=max(1, int(data.get("max_parallel", 1))),
-        max_parallel_checks=max(1, int(data.get("max_parallel_checks", 2))),
-        dashboard_port=int(data.get("dashboard", {}).get("port", paths.DASHBOARD_PORT)),
-        dashboard_hook_port=int(data.get("dashboard", {}).get("hook_port", 0) or 0),
+        miner_lookback_hours=float(table(data.get("miner", {}), "[miner]").get("lookback_hours", 24)),
+        miner_max_digest_chars=count(table(data.get("miner", {}), "[miner]").get("max_digest_chars", 90_000),
+                                     "[miner] max_digest_chars"),
+        max_parallel=max(1, count(data.get("max_parallel", 1), "max_parallel")),
+        max_parallel_checks=max(1, count(data.get("max_parallel_checks", 2), "max_parallel_checks")),
+        dashboard_port=count(table(data.get("dashboard", {}), "[dashboard]").get("port", paths.DASHBOARD_PORT),
+                             "[dashboard] port"),
+        dashboard_hook_port=count(table(data.get("dashboard", {}), "[dashboard]").get("hook_port", 0) or 0,
+                                  "[dashboard] hook_port"),
         server_url=server_url(data),
         dashboard_owner=data.get("dashboard", {}).get("owner", ""),
         dashboard_https=dashboard_https(data.get("dashboard", {}).get("https", False)),
