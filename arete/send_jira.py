@@ -46,8 +46,8 @@ def parse_label_payload(body: str) -> dict[str, object]:
         raise ValueError(f"Jira label payload must be JSON: {error}") from error
     if not isinstance(parsed, dict):
         raise ValueError("Jira label payload must be a JSON object")
-    add = [str(lb) for lb in (parsed.get("add") or ()) if str(lb).strip()]
-    remove = [str(lb) for lb in (parsed.get("remove") or ()) if str(lb).strip()]
+    add = senders.string_list(parsed.get("add"), "Jira label payload add")
+    remove = senders.string_list(parsed.get("remove"), "Jira label payload remove")
     family = str(parsed.get("family") or "")
     if family not in ("", "state"):
         raise ValueError(f"unsupported label family: {family!r}")
@@ -275,7 +275,7 @@ def parse_issue_payload(body: str) -> dict[str, object]:
     title = str(parsed.get("title") or "").strip()
     if not title:
         raise ValueError("Jira issue payload requires a non-empty title")
-    labels = [str(lb) for lb in (parsed.get("labels") or ()) if str(lb).strip()]
+    labels = senders.string_list(parsed.get("labels"), "Jira issue payload labels")
     dest = parsed.get("destination") if isinstance(parsed.get("destination"), dict) else {}
     return {
         "title": title,
